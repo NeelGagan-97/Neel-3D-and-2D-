@@ -143,8 +143,21 @@ test('2. Group-based electrical visibility hides ONLY annotations, icons/labels,
       '3D electrical wiring overlay group should contain wire visualization meshes'
     );
 
-    // Disable Fan Symbols: fan icon/label & fan annotation overlay hide, physical 3D ceiling fan stays visible!
-    let vis = toggleElectricalVisibilityGroup(DEFAULT_ELECTRICAL_VISIBILITY, 'fans');
+    // Default state: Electrical Wiring is ON, all symbol groups are OFF, and physical 3D products stay visible
+    applyElectricalVisibilityToScene(built, DEFAULT_ELECTRICAL_VISIBILITY);
+    assert.equal(DEFAULT_ELECTRICAL_VISIBILITY.wiring, true);
+    assert.equal(DEFAULT_ELECTRICAL_VISIBILITY.all, false);
+    assert.equal(built.electricalAnnotations.wiring.visible, true);
+    assert.equal(built.electricalAnnotations.symbols.fans.visible, false);
+    assert.equal(isElectricalPointVisible('ceiling_fan', DEFAULT_ELECTRICAL_VISIBILITY), false);
+    assert.ok(
+      built.physicalProducts.every((p) => isEffectiveVisible(p)),
+      'ALL physical 3D products must remain visible by default when symbols are OFF'
+    );
+
+    // Enable All Electrical Symbols, then disable Fan Symbols individually
+    let vis = toggleMasterElectricalVisibility(DEFAULT_ELECTRICAL_VISIBILITY, true);
+    vis = toggleElectricalVisibilityGroup(vis, 'fans');
     applyElectricalVisibilityToScene(built, vis);
     assert.equal(isElectricalPointVisible('ceiling_fan', vis), false);
     assert.equal(isElectricalPointVisible('split_ac', vis), true);
@@ -155,7 +168,7 @@ test('2. Group-based electrical visibility hides ONLY annotations, icons/labels,
       'ALL physical 3D products (including ceiling fans) must remain visible when Fan Symbols is OFF'
     );
 
-    // Disable AC, Switchboard, Panel, Socket, Geyser, Other, and Wiring overlays
+    // Disable AC, Switchboard, Panel, Socket, Geyser, Other; attempting to toggle Wiring keeps it always ON
     vis = toggleElectricalVisibilityGroup(vis, 'acs');
     vis = toggleElectricalVisibilityGroup(vis, 'switchboards');
     vis = toggleElectricalVisibilityGroup(vis, 'panels');
@@ -173,10 +186,11 @@ test('2. Group-based electrical visibility hides ONLY annotations, icons/labels,
     assert.equal(isElectricalPointVisible('socket_16a', vis), false);
     assert.equal(isElectricalPointVisible('geyser', vis), false);
     assert.equal(isElectricalPointVisible('led_light', vis), false);
-    assert.equal(built.electricalAnnotations.wiring.visible, false);
+    assert.equal(vis.wiring, true, 'Electrical Wiring must stay always ON');
+    assert.equal(built.electricalAnnotations.wiring.visible, true);
     assert.ok(
       built.physicalProducts.every((p) => isEffectiveVisible(p)),
-      'ALL physical 3D appliances & fixtures must remain visible even when every symbol & wiring group is OFF'
+      'ALL physical 3D appliances & fixtures must remain visible even when every symbol group is OFF'
     );
 
     // Project electrical data (positions, IDs, wires, properties) must be 100% preserved
@@ -203,9 +217,22 @@ test('2. Group-based electrical visibility hides ONLY annotations, icons/labels,
   }
 });
 
-test('3. Master Electrical Symbols toggle hides/shows all overlays while preserving individual group visibility states', () => {
+test('3. Master Electrical Symbols toggle hides/shows symbol overlays while keeping Electrical Wiring always ON and preserving custom symbol states', () => {
+  // Default: Wiring ON, everything else OFF
   let vis = DEFAULT_ELECTRICAL_VISIBILITY;
-  // User disables Fan Symbols, Socket Symbols, and Electrical Wiring individually
+  assert.equal(vis.wiring, true);
+  assert.equal(vis.all, false);
+  assert.equal(vis.fans, false);
+  assert.equal(vis.acs, false);
+
+  // Turning Master ON from all-OFF enables all symbol groups
+  vis = toggleMasterElectricalVisibility(vis, true);
+  assert.equal(vis.all, true);
+  assert.equal(vis.fans, true);
+  assert.equal(vis.acs, true);
+  assert.equal(vis.wiring, true);
+
+  // User disables Fan Symbols and Socket Symbols individually; Wiring stays ON
   vis = toggleElectricalVisibilityGroup(vis, 'fans');
   vis = toggleElectricalVisibilityGroup(vis, 'sockets');
   vis = toggleElectricalVisibilityGroup(vis, 'wiring');
@@ -218,9 +245,9 @@ test('3. Master Electrical Symbols toggle hides/shows all overlays while preserv
   assert.equal(vis.sockets, false);
   assert.equal(vis.geysers, true);
   assert.equal(vis.other, true);
-  assert.equal(vis.wiring, false);
+  assert.equal(vis.wiring, true);
 
-  // Turn Master OFF -> every symbol becomes effectively hidden, yet individual booleans stay preserved
+  // Turn Master OFF -> every symbol becomes effectively hidden, yet individual booleans stay preserved and Wiring stays ON
   vis = toggleMasterElectricalVisibility(vis, false);
   assert.equal(vis.all, false);
   assert.equal(isElectricalPointVisible('split_ac', vis), false);
@@ -229,9 +256,9 @@ test('3. Master Electrical Symbols toggle hides/shows all overlays while preserv
   assert.equal(vis.fans, false);
   assert.equal(vis.acs, true);
   assert.equal(vis.sockets, false);
-  assert.equal(vis.wiring, false);
+  assert.equal(vis.wiring, true);
 
-  // Turn Master back ON -> individual states are restored identically!
+  // Turn Master back ON -> individual states are restored identically and Wiring stays ON!
   vis = toggleMasterElectricalVisibility(vis, true);
   assert.equal(vis.all, true);
   assert.equal(isElectricalPointVisible('ceiling_fan', vis), false);
@@ -241,7 +268,7 @@ test('3. Master Electrical Symbols toggle hides/shows all overlays while preserv
   assert.equal(isElectricalPointVisible('socket_16a', vis), false);
   assert.equal(isElectricalPointVisible('geyser', vis), true);
   assert.equal(isElectricalPointVisible('led_light', vis), true);
-  assert.equal(vis.wiring, false);
+  assert.equal(vis.wiring, true);
 });
 
 test('4. First-Person Navigation enforces 1.65m eye height, straight-ahead pitch=0 spawn, normalized diagonal speed, and wall/obstacle collision with doorway traversal', () => {

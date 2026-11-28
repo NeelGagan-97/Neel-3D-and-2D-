@@ -12,6 +12,7 @@ import {
   RoomZone,
   SiteConfig,
 } from '../types/design';
+import { ELECTRICAL_LIBRARY_BY_ID, normalizeManufacturerKey } from './electricalLibrary';
 
 export const FT_TO_M = 0.3048;
 export const M_TO_FT = 1 / FT_TO_M;
@@ -819,10 +820,9 @@ export function computeProjectMetrics(project: ProjectData): ProjectMetrics {
     rRow.loadWatts += pt.wattage;
 
     const cat = CATALOG_MAP[pt.itemType];
+    const libItem = pt.libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[pt.libraryItemId] : undefined;
     const unitPrice = Number(effectivePtCost.toFixed(2));
-    const boqKey = pt.productId
-      ? `${pt.itemType}::${pt.productId}::${pt.variantSku || ''}::${unitPrice}`
-      : pt.itemType;
+    const boqKey = buildPointBoqKey(pt, unitPrice);
     const existingBoq = boqMap.get(boqKey);
     if (existingBoq) {
       existingBoq.quantity += 1;
@@ -832,6 +832,11 @@ export function computeProjectMetrics(project: ProjectData): ProjectMetrics {
         existingBoq.quantity > 0
           ? Number((existingBoq.estimatedCost / existingBoq.quantity).toFixed(2))
           : 0;
+      if (existingBoq.linkedPointIds) {
+        existingBoq.linkedPointIds.push(pt.id);
+      } else {
+        existingBoq.linkedPointIds = [pt.id];
+      }
     } else {
       const mrp =
         typeof pt.mrp === 'number' && Number.isFinite(pt.mrp) && pt.mrp > 0
@@ -845,24 +850,33 @@ export function computeProjectMetrics(project: ProjectData): ProjectMetrics {
           : mrp !== null && unitPrice > 0 && mrp > unitPrice
             ? Number((((mrp - unitPrice) / mrp) * 100).toFixed(2))
             : null;
+      const resolvedProductName = pt.productId
+        ? pt.name
+        : pt.librarySubcategory || (libItem ? libItem.name : cat ? cat.productName : pt.name);
+      const resolvedCategory =
+        pt.libraryCategory || (libItem ? libItem.category : cat ? cat.boqCategory : pt.category);
       boqMap.set(boqKey, {
         id: boqKey,
         itemType: pt.itemType,
-        productName: pt.productId ? pt.name : cat ? cat.productName : pt.name,
-        category: cat ? cat.boqCategory : pt.category,
+        productName: resolvedProductName,
+        category: resolvedCategory,
         quantity: 1,
-        unit: pt.unit || 'Nos',
+        unit: pt.unit || libItem?.unit || 'Nos',
         unitPrice,
         mrp,
         discountPercent,
         gstPercent: pt.gstPercent ?? null,
         totalWattage: pt.wattage,
         estimatedCost: unitPrice,
+        linkedPointIds: [pt.id],
+        ...(pt.libraryItemId ? { libraryItemId: pt.libraryItemId } : {}),
         ...(pt.productId ? { productId: pt.productId } : {}),
+        ...(pt.manufacturerId ? { manufacturerId: pt.manufacturerId } : {}),
         ...(pt.manufacturer ? { manufacturer: pt.manufacturer } : {}),
         ...(pt.brand ? { brand: pt.brand } : {}),
         ...(pt.modelNumber ? { modelNumber: pt.modelNumber } : {}),
         ...(pt.specification ? { specification: pt.specification } : {}),
+        ...(pt.variantId ? { variantId: pt.variantId } : {}),
         ...(pt.variantSku ? { variantSku: pt.variantSku } : {}),
         ...(pt.variantLabel ? { variantLabel: pt.variantLabel } : {}),
         ...(pt.priceCapturedAt ? { priceCapturedAt: pt.priceCapturedAt } : {}),
@@ -909,6 +923,28 @@ export function computeProjectMetrics(project: ProjectData): ProjectMetrics {
     roomBreakdown: Array.from(roomMap.values()),
     boqRows,
   };
+}
+
+export function buildPointBoqKey(
+  pt: Pick<
+    ElectricalPoint,
+    'itemType' | 'libraryItemId' | 'productId' | 'manufacturerId' | 'manufacturer' | 'variantSku'
+  >,
+  unitPrice: number
+): string {
+  const mfrKey = pt.manufacturerId
+    ? String(pt.manufacturerId)
+    : pt.manufacturer && pt.manufacturer.trim()
+      ? normalizeManufacturerKey(pt.manufacturer)
+      : '';
+  if (!pt.productId && !pt.libraryItemId && !mfrKey && !pt.variantSku) {
+    return pt.itemType;
+  }
+  const baseKey = pt.libraryItemId || pt.itemType;
+  if (pt.productId) {
+    return `${baseKey}::${pt.productId}::${mfrKey}::${pt.variantSku || ''}::${unitPrice}`;
+  }
+  return `${baseKey}::${mfrKey}::${unitPrice}`;
 }
 
 export function findRoomAtPoint(rooms: RoomZone[], x: number, y: number): RoomZone | undefined {

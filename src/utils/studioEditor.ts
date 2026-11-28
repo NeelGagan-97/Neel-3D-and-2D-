@@ -1,3 +1,4 @@
+import { ELECTRICAL_LIBRARY_BY_ID } from '../data/electricalLibrary';
 import {
   CATALOG_MAP,
   ELECTRICAL_CATALOG,
@@ -2008,10 +2009,14 @@ export function placeElectricalPointInRoom(
   roomId: string,
   x: number,
   y: number,
-  options?: { z?: number; rotation?: number }
+  options?: { z?: number; rotation?: number; libraryItemId?: string }
 ): { project: ProjectData; point: ElectricalPoint } | null {
   const room = project.rooms.find((r) => r.id === roomId);
-  const cat = CATALOG_MAP[itemType];
+  const libItem = options?.libraryItemId
+    ? ELECTRICAL_LIBRARY_BY_ID[options.libraryItemId]
+    : undefined;
+  const effectiveItemType: ElectricalItemType = libItem?.itemType ?? itemType;
+  const cat = CATALOG_MAP[effectiveItemType];
   if (!room || !cat) return null;
 
   const pad = Math.min(0.18, room.width * 0.15, room.height * 0.15);
@@ -2024,14 +2029,25 @@ export function placeElectricalPointInRoom(
   const floor = getItemFloor(room);
   const existingIds = new Set(project.points.map((p) => p.id));
   const usedCodes = new Set(project.points.map((p) => p.code));
-  const code = generateNextPointCode(itemType, usedCodes);
+  let code: string;
+  if (libItem) {
+    let idx = 1;
+    let candidate = `${libItem.shortCode}-${String(idx).padStart(2, '0')}`;
+    while (usedCodes.has(candidate)) {
+      idx += 1;
+      candidate = `${libItem.shortCode}-${String(idx).padStart(2, '0')}`;
+    }
+    code = candidate;
+  } else {
+    code = generateNextPointCode(effectiveItemType, usedCodes);
+  }
 
   const newPoint: ElectricalPoint = {
     id: generateUniqueEntityId('pt', existingIds),
     floor,
     code,
-    name: `${cat.productName} — ${room.name}`,
-    itemType,
+    name: libItem ? libItem.name : `${cat.productName} — ${room.name}`,
+    itemType: effectiveItemType,
     category: cat.category,
     roomId: room.id,
     x: cx,
@@ -2039,15 +2055,25 @@ export function placeElectricalPointInRoom(
     z:
       typeof options?.z === 'number' && Number.isFinite(options.z)
         ? Number(Math.max(0.05, options.z).toFixed(2))
-        : cat.defaultMountHeight,
+        : libItem
+          ? libItem.defaultMountHeight
+          : cat.defaultMountHeight,
     rotation:
       typeof options?.rotation === 'number' && Number.isFinite(options.rotation)
         ? ((Math.round(options.rotation) % 360) + 360) % 360
         : 0,
-    wattage: cat.defaultWattage,
+    wattage: libItem ? libItem.defaultWattage : cat.defaultWattage,
     voltage: 230,
-    circuit: cat.defaultCircuit,
-    unitCost: cat.unitCost,
+    circuit: libItem ? libItem.defaultCircuit : cat.defaultCircuit,
+    unit: libItem ? libItem.unit : 'Nos',
+    unitCost: libItem ? 0 : cat.unitCost,
+    ...(libItem
+      ? {
+          libraryItemId: libItem.id,
+          libraryCategory: libItem.category,
+          librarySubcategory: libItem.name,
+        }
+      : {}),
   };
 
   return {

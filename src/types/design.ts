@@ -354,8 +354,14 @@ export interface ElectricalPoint {
   voltage: number;
   circuit: CircuitId | '';
   unitCost: number;
+  /** Optional link to 10-category Electrical Library item */
+  libraryItemId?: string;
+  libraryCategory?: string;
+  librarySubcategory?: string;
   /** Optional linked product catalogue record */
   productId?: string;
+  /** Canonical Supabase catalogue_manufacturers ID (UUID or slug) */
+  manufacturerId?: string | null;
   manufacturer?: string;
   brand?: string;
   modelNumber?: string;
@@ -364,6 +370,7 @@ export interface ElectricalPoint {
   mrp?: number | null;
   discountPercent?: number | null;
   gstPercent?: number | null;
+  variantId?: string | null;
   variantSku?: string;
   variantLabel?: string;
   priceCapturedAt?: string;
@@ -386,6 +393,18 @@ export interface RoomRowOverride {
 export interface BoqRowOverride {
   productName?: string;
   category?: string;
+  manufacturerId?: string | null;
+  manufacturer?: string;
+  productId?: string;
+  modelNumber?: string;
+  specification?: string;
+  variantId?: string | null;
+  variantSku?: string;
+  variantLabel?: string;
+  mrp?: number | null;
+  discountPercent?: number | null;
+  gstPercent?: number | null;
+  priceCapturedAt?: string;
   quantityDelta?: number;
   unitPrice?: number;
   wattageDelta?: number;
@@ -565,7 +584,9 @@ export interface RoomBreakdownRow {
 export interface BoqRow {
   id?: string;
   itemType: ElectricalItemType | 'custom';
+  libraryItemId?: string;
   productId?: string;
+  manufacturerId?: string | null;
   manufacturer?: string;
   brand?: string;
   modelNumber?: string;
@@ -574,6 +595,7 @@ export interface BoqRow {
   mrp?: number | null;
   discountPercent?: number | null;
   gstPercent?: number | null;
+  variantId?: string | null;
   variantSku?: string;
   variantLabel?: string;
   priceCapturedAt?: string;
@@ -583,6 +605,8 @@ export interface BoqRow {
   unitPrice?: number;
   totalWattage: number;
   estimatedCost: number;
+  /** IDs of linked 2D/3D Canvas ElectricalPoint records aggregated into this BOQ row */
+  linkedPointIds?: string[];
 }
 
 export interface ProjectMetrics {

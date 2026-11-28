@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ELECTRICAL_LIBRARY_BY_ID, findLibraryItemForPoint } from '../data/electricalLibrary';
 import { CATALOG_MAP, findRoomAtPoint, FT_TO_M, siteToMeters } from '../data/presets';
 import {
   ArchitecturalOpening,
@@ -58,6 +59,7 @@ import {
   validateRoomPlacement,
 } from '../utils/geometry';
 import { FURNITURE_MAP } from '../utils/studioEditor';
+import { ElectricalSymbolGlyph } from './ElectricalSymbolIcon';
 
 interface FloorPlan2DProps {
   project: ProjectData;
@@ -101,7 +103,13 @@ interface FloorPlan2DProps {
   onDuplicateOpening?: (openingId: string) => ArchitecturalOpening | null;
   onDuplicateFurniture?: (furnitureId: string) => FurnitureItem | null;
   onDuplicateWall?: (wallId: string) => void;
-  onPlacePointAt?: (itemType: ElectricalItemType, x: number, y: number, roomId: string) => void;
+  onPlacePointAt?: (
+    itemType: ElectricalItemType,
+    x: number,
+    y: number,
+    roomId: string,
+    libraryItemId?: string
+  ) => void;
   activeWireCategory?: WireCategory;
   allowInterFloorWiring?: boolean;
   onAddStaircase?: (x: number, y: number) => void;
@@ -1652,7 +1660,10 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
   const handle2DDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     if (previewOnly) return;
-    if (e.dataTransfer.types.includes('application/x-bluespace-electrical')) {
+    if (
+      e.dataTransfer.types.includes('application/x-bluespace-electrical') ||
+      e.dataTransfer.types.includes('application/x-bluespace-library-item')
+    ) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
     }
@@ -1660,9 +1671,13 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
   const handle2DDrop = (e: React.DragEvent<HTMLDivElement>) => {
     if (previewOnly || !onPlacePointAt) return;
-    const itemType = e.dataTransfer.getData('application/x-bluespace-electrical') as
+    const libraryItemId =
+      e.dataTransfer.getData('application/x-bluespace-library-item') || undefined;
+    const rawItemType = e.dataTransfer.getData('application/x-bluespace-electrical') as
       | ElectricalItemType
       | '';
+    const libItem = libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[libraryItemId] : undefined;
+    const itemType = (rawItemType || libItem?.itemType || '') as ElectricalItemType | '';
     if (!itemType) return;
     e.preventDefault();
     const raw = clientToRawMeters(e.clientX, e.clientY);
@@ -1677,11 +1692,17 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         isolatedRoom.y + pad,
         Math.min(isolatedRoom.y + Math.max(pad * 2, isolatedRoom.height - pad), snapped.y)
       );
-      onPlacePointAt(itemType, Number(cx.toFixed(2)), Number(cy.toFixed(2)), isolatedRoom.id);
+      onPlacePointAt(
+        itemType,
+        Number(cx.toFixed(2)),
+        Number(cy.toFixed(2)),
+        isolatedRoom.id,
+        libraryItemId
+      );
       return;
     }
     const targetRoom = findRoomAtPoint(project.rooms, snapped.x, snapped.y) ?? project.rooms[0];
-    onPlacePointAt(itemType, snapped.x, snapped.y, targetRoom?.id ?? '');
+    onPlacePointAt(itemType, snapped.x, snapped.y, targetRoom?.id ?? '', libraryItemId);
   };
 
   return (
@@ -3520,49 +3541,30 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     strokeDasharray="3,2"
                   />
                 )}
-                {pt.itemType === 'distribution_board' ? (
-                  <g>
-                    <rect
-                      x={previewOnly ? -6 : -10}
-                      y={previewOnly ? -4.5 : -7}
-                      width={previewOnly ? 12 : 20}
-                      height={previewOnly ? 9 : 14}
-                      rx="1.5"
-                      fill={isSelected ? '#00A8FF' : '#0D1528'}
-                      stroke={isSelected ? '#F5F7FA' : '#38BDF8'}
-                      strokeWidth={isSelected ? 2 : 1.6}
-                    />
-                    <line
-                      x1={previewOnly ? -6 : -10}
-                      y1={previewOnly ? 4.5 : 7}
-                      x2={previewOnly ? 6 : 10}
-                      y2={previewOnly ? -4.5 : -7}
-                      stroke={isSelected ? '#080F20' : '#38BDF8'}
-                      strokeWidth="1.4"
-                    />
-                  </g>
-                ) : pt.itemType === 'earthing_point' ? (
-                  <g>
+                {(() => {
+                  const libMeta = findLibraryItemForPoint(pt);
+                  if (libMeta) {
+                    return (
+                      <g transform={pt.rotation ? `rotate(${pt.rotation})` : undefined}>
+                        <ElectricalSymbolGlyph
+                          symbol={libMeta.symbol}
+                          scale={previewOnly ? 0.68 : 1}
+                          fill={isSelected ? '#0B2545' : '#0D1528'}
+                          stroke={isSelected ? '#FFFFFF' : stroke}
+                          accent={isSelected ? '#38BDF8' : isHighPower ? '#FF9D00' : '#38BDF8'}
+                        />
+                      </g>
+                    );
+                  }
+                  return (
                     <circle
-                      r={previewOnly ? 5 : 8.5}
-                      fill={isSelected ? '#16A34A' : '#0D1528'}
-                      stroke="#22C55E"
-                      strokeWidth={isSelected ? 2.2 : 1.6}
+                      r={radius}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth={isSelected || isActiveFind ? 2 : 1.5}
                     />
-                    {/* Standard IEC Earthing Symbol */}
-                    <line x1="0" y1="-4.5" x2="0" y2="0.5" stroke="#4ADE80" strokeWidth="1.4" />
-                    <line x1="-4.5" y1="0.5" x2="4.5" y2="0.5" stroke="#4ADE80" strokeWidth="1.4" />
-                    <line x1="-3" y1="2.8" x2="3" y2="2.8" stroke="#4ADE80" strokeWidth="1.3" />
-                    <line x1="-1.5" y1="5" x2="1.5" y2="5" stroke="#4ADE80" strokeWidth="1.2" />
-                  </g>
-                ) : (
-                  <circle
-                    r={radius}
-                    fill={fill}
-                    stroke={stroke}
-                    strokeWidth={isSelected || isActiveFind ? 2 : 1.5}
-                  />
-                )}
+                  );
+                })()}
                 {!previewOnly && (
                   <text
                     y={-12}
@@ -3591,7 +3593,10 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   </text>
                 )}
                 <title>
-                  {pt.name} ({pt.wattage}W · {pt.circuit}) — {CATALOG_MAP[pt.itemType]?.productName}
+                  {pt.name}
+                  {pt.manufacturer ? ` [${pt.manufacturer}]` : ''}
+                  {pt.modelNumber ? ` · ${pt.modelNumber}` : ''} ({pt.wattage}W · {pt.circuit}) —{' '}
+                  {pt.libraryCategory || CATALOG_MAP[pt.itemType]?.productName}
                 </title>
               </g>
             );

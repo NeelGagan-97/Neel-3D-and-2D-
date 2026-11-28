@@ -72,7 +72,13 @@ interface Viewport3DProps {
   showPins?: boolean;
   onSelectEntity?: (entity: SelectedEntity, additive?: boolean) => void;
   onSelectPoint?: (pointId: string, additive?: boolean) => void;
-  onPlacePointAt?: (itemType: ElectricalItemType, x: number, y: number, roomId: string) => void;
+  onPlacePointAt?: (
+    itemType: ElectricalItemType,
+    x: number,
+    y: number,
+    roomId: string,
+    libraryItemId?: string
+  ) => void;
   onDuplicatePoint?: (pointId: string) => ElectricalPoint | null;
   onMovePoint?: (pointId: string, x: number, y: number, roomId: string) => void;
   onDuplicateFurniture?: (furnitureId: string) => FurnitureItem | null;
@@ -213,7 +219,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
   const [electricalVisibility, setElectricalVisibility] = useState<ElectricalVisibilityState>(
     DEFAULT_ELECTRICAL_VISIBILITY
   );
-  const [visibilityPanelOpen, setVisibilityPanelOpen] = useState(true);
+  const [visibilityPanelOpen, setVisibilityPanelOpen] = useState(false);
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const skipFirstRebuildRef = useRef(true);
   const skipFirstCameraRef = useRef(true);
@@ -389,7 +395,8 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
     dropElectricalAtClient: (
       itemType: ElectricalItemType,
       clientX: number,
-      clientY: number
+      clientY: number,
+      libraryItemId?: string
     ) => void;
   } | null>(null);
 
@@ -1441,7 +1448,8 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
       const dropElectricalAtClient = (
         itemType: ElectricalItemType,
         clientX: number,
-        clientY: number
+        clientY: number,
+        libraryItemId?: string
       ) => {
         if (previewOnly || !onPlaceRef.current) return;
         const isolatedRoom = isolatedRoomIdRef.current
@@ -1450,7 +1458,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
         const targetFloor = isolatedRoom ? getItemFloor(isolatedRoom) : activeFloorRef.current;
         const target = projectClientToFloorMeters(clientX, clientY, targetFloor);
         if (!target) return;
-        onPlaceRef.current(itemType, target.x, target.y, target.roomId);
+        onPlaceRef.current(itemType, target.x, target.y, target.roomId, libraryItemId);
       };
 
       const beginDragFromPin = (pointId: string, floorNum: number, clientX: number, clientY: number) => {
@@ -2147,7 +2155,10 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
 
   const handle3DDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     if (previewOnly) return;
-    if (e.dataTransfer.types.includes('application/x-bluespace-electrical')) {
+    if (
+      e.dataTransfer.types.includes('application/x-bluespace-electrical') ||
+      e.dataTransfer.types.includes('application/x-bluespace-library-item')
+    ) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
     }
@@ -2155,12 +2166,14 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
 
   const handle3DDrop = (e: React.DragEvent<HTMLDivElement>) => {
     if (previewOnly) return;
+    const libraryItemId =
+      e.dataTransfer.getData('application/x-bluespace-library-item') || undefined;
     const itemType = e.dataTransfer.getData('application/x-bluespace-electrical') as
       | ElectricalItemType
       | '';
     if (!itemType) return;
     e.preventDefault();
-    engineRef.current?.dropElectricalAtClient(itemType, e.clientX, e.clientY);
+    engineRef.current?.dropElectricalAtClient(itemType, e.clientX, e.clientY, libraryItemId);
   };
 
   return (
@@ -2344,7 +2357,33 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
               </div>
 
               <div className="p-2 flex flex-col gap-1">
-                {/* Master Toggle */}
+                {/* Electrical Wiring — Top & Always ON */}
+                <div
+                  role="switch"
+                  aria-checked={true}
+                  aria-disabled={true}
+                  title="Electrical Wiring is always ON in 3D view"
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm bg-surface-container-high border border-primary/40 text-left select-none"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <span
+                      className="material-symbols-outlined text-[16px] shrink-0 text-primary"
+                      aria-hidden="true"
+                    >
+                      cable
+                    </span>
+                    <span className="font-label text-label-sm text-on-surface truncate">
+                      Electrical Wiring
+                    </span>
+                  </span>
+                  <span className="shrink-0 inline-flex items-center w-9 h-5 rounded-full p-0.5 bg-primary justify-end">
+                    <span className="w-4 h-4 rounded-full bg-studio-white shadow-sm" />
+                  </span>
+                </div>
+
+                <div className="my-0.5 border-t border-outline-variant" />
+
+                {/* Master Toggle for Electrical Symbols */}
                 <button
                   type="button"
                   role="switch"
@@ -2385,7 +2424,6 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
                     { key: 'sockets', label: 'Socket Symbols', icon: 'power' },
                     { key: 'geysers', label: 'Geyser Symbols', icon: 'water_heater' },
                     { key: 'other', label: 'Other Electrical Symbols', icon: 'lightbulb' },
-                    { key: 'wiring', label: 'Electrical Wiring', icon: 'cable' },
                   ] as const
                 ).map((item) => {
                   const groupOn = electricalVisibility[item.key];
@@ -2396,16 +2434,10 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
                       key={item.key}
                       type="button"
                       role="switch"
-                      aria-checked={groupOn}
-                      title={
-                        masterOn
-                          ? `Toggle ${item.label} overlay`
-                          : `Preserved state (${groupOn ? 'ON' : 'OFF'}) — Master toggle is OFF`
-                      }
+                      aria-checked={effectivelyVisible}
+                      title={`Toggle ${item.label} overlay`}
                       onClick={() => handleToggleGroupVisibility(item.key)}
-                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm hover:bg-surface-container-high text-left cursor-pointer transition-colors ${
-                        masterOn ? '' : 'opacity-55'
-                      }`}
+                      className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm hover:bg-surface-container-high text-left cursor-pointer transition-colors"
                     >
                       <span className="inline-flex items-center gap-2 min-w-0">
                         <span
@@ -2426,10 +2458,8 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
                       </span>
                       <span
                         className={`shrink-0 inline-flex items-center w-8 h-4 rounded-full p-0.5 transition-colors ${
-                          groupOn
-                            ? masterOn
-                              ? 'bg-primary justify-end'
-                              : 'bg-primary/50 justify-end'
+                          effectivelyVisible
+                            ? 'bg-primary justify-end'
                             : 'bg-outline justify-start'
                         }`}
                       >

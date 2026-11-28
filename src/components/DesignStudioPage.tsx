@@ -1,6 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import {
+  ELECTRICAL_LIBRARY_BY_ID,
+  ELECTRICAL_LIBRARY_ITEMS,
+  filterCatalogueProductsForSelection,
+  GENERIC_COMPANY_LABEL,
+  resolveManufacturerMatch,
+} from '../data/electricalLibrary';
+import {
   CATALOG_MAP,
   CIRCUITS,
   computeProjectMetrics,
@@ -23,6 +30,8 @@ import { ParsedImportPreview, projectStorage } from '../services/projectStorage'
 import { ProductCatalogueItem } from '../types/catalogue';
 import { ConvertTo2DResult } from '../utils/aiDrawingConverter';
 import { AiDrawingImporterModal } from './aiDrawing/AiDrawingImporterModal';
+import { ElectricalLibraryMenu } from './ElectricalLibraryMenu';
+import { SearchableCompanySelect } from './SearchableCompanySelect';
 import {
   ArchitecturalOpening,
   BuildingType,
@@ -360,6 +369,8 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   );
   const [allSelected, setAllSelected] = useState<boolean>(false);
   const [pendingPlaceItem, setPendingPlaceItem] = useState<ElectricalItemType | null>(null);
+  const [pendingPlaceLibraryId, setPendingPlaceLibraryId] = useState<string | null>(null);
+  const [inspectorShowAllCompanySkus, setInspectorShowAllCompanySkus] = useState<boolean>(false);
   const [pendingRoomModal, setPendingRoomModal] = useState<{
     x: number;
     y: number;
@@ -2064,6 +2075,11 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
       ).toFixed(2)
     );
 
+    const matchedMfr = resolveManufacturerMatch(
+      catalogueManufacturers,
+      product.manufacturerId,
+      product.manufacturer
+    );
     const newPoint: ElectricalPoint = {
       id: `pt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       floor: activeFloor,
@@ -2084,12 +2100,15 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
       mrp: product.mrp ?? null,
       discountPercent: product.discountPercent ?? null,
       productId: product.id,
-      manufacturer: product.manufacturer,
-      brand: product.brand || product.manufacturer,
+      manufacturerId: matchedMfr?.id || product.manufacturerId || matchedMfr?.slug || null,
+      manufacturer: matchedMfr?.name || product.manufacturer,
+      brand: product.brand || matchedMfr?.name || product.manufacturer,
       modelNumber: product.modelNumber,
       specification: product.specification,
       gstPercent: product.gstPercent ?? undefined,
+      variantId: product.variants?.[0]?.id ?? null,
       variantSku: product.sku || undefined,
+      variantLabel: product.variants?.[0]?.label,
       priceCapturedAt: new Date().toISOString(),
     };
 
@@ -2158,9 +2177,10 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     notify('Removed saved camera view');
   };
 
-  // --- Electrical helpers (preserved & multi-floor + room-isolation aware) ---
-  const handlePlaceElectrical = (itemType: ElectricalItemType) => {
-    const cat = CATALOG_MAP[itemType];
+  // --- Electrical helpers (preserved & multi-floor + room-isolation + 10-category library aware) ---
+  const handlePlaceElectrical = (itemType: ElectricalItemType, libraryItemId?: string) => {
+    const libItem = libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[libraryItemId] : undefined;
+    const effectiveType: ElectricalItemType = libItem?.itemType ?? itemType;
     const targetRoom =
       (isolatedRoom && getItemFloor(isolatedRoom) === activeFloor ? isolatedRoom : null) ??
       (selectedRoom && getItemFloor(selectedRoom) === activeFloor ? selectedRoom : null) ??
@@ -2170,33 +2190,43 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
         `Create at least one room on ${formatFloorLabel(activeFloor)} first, or click on the 2D floor plan to place electrical items.`,
         'warning'
       );
-      setPendingPlaceItem(itemType);
+      setPendingPlaceItem(effectiveType);
+      setPendingPlaceLibraryId(libraryItemId ?? null);
       setViewMode('2d');
       return;
     }
 
-    const existingCount = project.points.filter((p) => p.itemType === itemType).length + 1;
+    const existingCount =
+      project.points.filter((p) =>
+        libraryItemId ? p.libraryItemId === libraryItemId : p.itemType === effectiveType
+      ).length + 1;
     const offsetAngle = (existingCount * 1.35) % (Math.PI * 2);
     const rx = Math.min(targetRoom.width * 0.26, 0.75);
     const ry = Math.min(targetRoom.height * 0.26, 0.75);
     const px = Number((targetRoom.x + targetRoom.width / 2 + Math.cos(offsetAngle) * rx).toFixed(2));
     const py = Number((targetRoom.y + targetRoom.height / 2 + Math.sin(offsetAngle) * ry).toFixed(2));
 
-    const placed = placeElectricalPointInRoom(project, itemType, targetRoom.id, px, py);
+    const placed = placeElectricalPointInRoom(project, effectiveType, targetRoom.id, px, py, {
+      libraryItemId,
+    });
     if (!placed) return;
     const newPoint = placed.point;
 
     onUpdateProject((prev) => {
-      const res = placeElectricalPointInRoom(prev, itemType, targetRoom.id, px, py);
+      const res = placeElectricalPointInRoom(prev, effectiveType, targetRoom.id, px, py, {
+        libraryItemId,
+      });
       if (!res) return prev;
       return {
         ...res.project,
         points: [...prev.points, newPoint],
-        ...(prev.summaryOverrides?.deletedBoqKeys?.includes(itemType)
+        ...(prev.summaryOverrides?.deletedBoqKeys?.includes(effectiveType)
           ? {
               summaryOverrides: {
                 ...prev.summaryOverrides,
-                deletedBoqKeys: prev.summaryOverrides.deletedBoqKeys.filter((k) => k !== itemType),
+                deletedBoqKeys: prev.summaryOverrides.deletedBoqKeys.filter(
+                  (k) => k !== effectiveType
+                ),
               },
             }
           : {}),
@@ -2204,6 +2234,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     });
 
     setSelectedEntity({ kind: 'point', id: newPoint.id });
+    setInspectorShowAllCompanySkus(false);
     notify(`Placed ${newPoint.name} (${newPoint.wattage} W) in ${targetRoom.name}`);
   };
 
@@ -2211,69 +2242,98 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     itemType: ElectricalItemType,
     x: number,
     y: number,
-    roomId: string
+    roomId: string,
+    libraryItemId?: string
   ) => {
+    const resolvedLibId = libraryItemId ?? pendingPlaceLibraryId ?? undefined;
+    const libItem = resolvedLibId ? ELECTRICAL_LIBRARY_BY_ID[resolvedLibId] : undefined;
+    const effectiveType: ElectricalItemType = libItem?.itemType ?? itemType;
     const effectiveRoomId = isolatedRoom ? isolatedRoom.id : roomId;
     const targetRoom =
       floorProject.rooms.find((r) => r.id === effectiveRoomId) ?? floorProject.rooms[0];
 
     if (targetRoom) {
-      const placed = placeElectricalPointInRoom(project, itemType, targetRoom.id, x, y);
+      const placed = placeElectricalPointInRoom(project, effectiveType, targetRoom.id, x, y, {
+        libraryItemId: resolvedLibId,
+      });
       if (placed) {
         const newPoint = placed.point;
         onUpdateProject((prev) => ({
           ...prev,
           points: [...prev.points, newPoint],
-          ...(prev.summaryOverrides?.deletedBoqKeys?.includes(itemType)
+          ...(prev.summaryOverrides?.deletedBoqKeys?.includes(effectiveType)
             ? {
                 summaryOverrides: {
                   ...prev.summaryOverrides,
-                  deletedBoqKeys: prev.summaryOverrides.deletedBoqKeys.filter((k) => k !== itemType),
+                  deletedBoqKeys: prev.summaryOverrides.deletedBoqKeys.filter(
+                    (k) => k !== effectiveType
+                  ),
                 },
               }
             : {}),
         }));
         setSelectedEntity({ kind: 'point', id: newPoint.id });
         setPendingPlaceItem(null);
+        setPendingPlaceLibraryId(null);
+        setInspectorShowAllCompanySkus(false);
         notify(`Placed ${newPoint.name} (${newPoint.x}m, ${newPoint.y}m, Z=${newPoint.z}m)`);
         return;
       }
     }
 
-    const cat = CATALOG_MAP[itemType];
-    const existingCount = project.points.filter((p) => p.itemType === itemType).length + 1;
+    const cat = CATALOG_MAP[effectiveType];
+    const usedCodes = new Set(project.points.map((p) => p.code));
+    const codePrefix = libItem ? libItem.shortCode : cat.shortCode;
+    let idx = 1;
+    let code = `${codePrefix}-${String(idx).padStart(2, '0')}`;
+    while (usedCodes.has(code)) {
+      idx += 1;
+      code = `${codePrefix}-${String(idx).padStart(2, '0')}`;
+    }
     const newPoint: ElectricalPoint = {
       id: `pt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       floor: activeFloor,
-      code: `${cat.shortCode}-${String(existingCount).padStart(2, '0')}`,
-      name: `${cat.label.replace(/s$/, '')} — Site`,
-      itemType,
+      code,
+      name: libItem ? libItem.name : `${cat.label.replace(/s$/, '')} — Site`,
+      itemType: effectiveType,
       category: cat.category,
       roomId: '',
       x,
       y,
-      z: cat.defaultMountHeight,
+      z: libItem ? libItem.defaultMountHeight : cat.defaultMountHeight,
       rotation: 0,
-      wattage: cat.defaultWattage,
+      wattage: libItem ? libItem.defaultWattage : cat.defaultWattage,
       voltage: 230,
-      circuit: cat.defaultCircuit,
-      unitCost: cat.unitCost,
+      circuit: libItem ? libItem.defaultCircuit : cat.defaultCircuit,
+      unit: libItem ? libItem.unit : 'Nos',
+      unitCost: libItem ? 0 : cat.unitCost,
+      ...(libItem
+        ? {
+            libraryItemId: libItem.id,
+            libraryCategory: libItem.category,
+            librarySubcategory: libItem.name,
+          }
+        : {}),
     };
 
     onUpdateProject((prev) => ({
       ...prev,
       points: [...prev.points, newPoint],
-      ...(prev.summaryOverrides?.deletedBoqKeys?.includes(itemType)
+      ...(prev.summaryOverrides?.deletedBoqKeys?.includes(effectiveType)
         ? {
             summaryOverrides: {
               ...prev.summaryOverrides,
-              deletedBoqKeys: prev.summaryOverrides.deletedBoqKeys.filter((k) => k !== itemType),
+              deletedBoqKeys: prev.summaryOverrides.deletedBoqKeys.filter(
+                (k) => k !== effectiveType
+              ),
             },
           }
         : {}),
     }));
     setSelectedEntity({ kind: 'point', id: newPoint.id });
     setPendingPlaceItem(null);
+    setPendingPlaceLibraryId(null);
+    setInspectorShowAllCompanySkus(false);
     notify(`Placed ${newPoint.name} on ${formatFloorLabel(activeFloor)}`);
   };
 
@@ -3664,7 +3724,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 </div>
               </details>
 
-              {/* D. ELECTRICAL LIBRARY */}
+              {/* D. ELECTRICAL LIBRARY (10 Categories · 113 Standardized Products) */}
               <details
                 open={openDrawer === 'electrical'}
                 className="relative group bg-surface-container border border-outline-variant rounded-md"
@@ -3682,7 +3742,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                     bolt
                   </span>
                   <span className="font-label text-label-sm text-secondary uppercase tracking-wider whitespace-nowrap">
-                    D. Electrical Library ({ELECTRICAL_CATALOG.length})
+                    D. Electrical Library ({ELECTRICAL_LIBRARY_ITEMS.length})
                   </span>
                   <span
                     className="material-symbols-outlined text-on-surface-variant text-[16px] transition-transform duration-panel-toggle group-open:rotate-180"
@@ -3691,136 +3751,20 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                     expand_more
                   </span>
                 </summary>
-                <div className="absolute left-0 top-full mt-1 w-72 max-h-96 overflow-y-auto z-40 bg-surface-container border border-outline rounded-md shadow-2xl p-gutter-xs flex flex-col gap-1">
-                  {/* Central Multi-Brand Electrical Catalogue Launcher */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpenDrawer(null);
-                      setCatalogueOpen(true);
-                    }}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-sm bg-primary-container/35 border border-primary text-primary hover:bg-primary-container/50 text-left transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">
-                        inventory_2
-                      </span>
-                      <span className="font-label text-label-sm truncate">
-                        Central Product Catalogue
-                      </span>
-                    </div>
-                    <span className="font-mono text-[10px] shrink-0">
-                      {catalogueProducts.length > 0
-                        ? `${catalogueProducts.length} SKUs · ${catalogueManufacturers.length} Brands`
-                        : `${catalogueManufacturers.length} Brands`}
-                    </span>
-                  </button>
-
-                  {catalogueProducts.length > 0 && (
-                    <div className="p-1.5 rounded-sm bg-surface-container-low border border-outline-variant flex flex-col gap-1">
-                      <input
-                        type="text"
-                        value={libraryCatalogueSearch}
-                        onChange={(e) => setLibraryCatalogueSearch(e.target.value)}
-                        placeholder="Quick-search central catalogue SKUs..."
-                        className="w-full px-2 py-1 text-[11px] bg-surface border border-outline rounded-sm text-on-surface"
-                      />
-                      {libraryCatalogueSearch.trim() && (
-                        <div className="max-h-36 overflow-y-auto flex flex-col gap-1">
-                          {quickLibraryProducts.length === 0 ? (
-                            <span className="text-[10px] font-mono text-on-surface-variant px-1">
-                              No matching products
-                            </span>
-                          ) : (
-                            quickLibraryProducts.map((prod) => (
-                              <button
-                                key={prod.id}
-                                type="button"
-                                onClick={() => {
-                                  setOpenDrawer(null);
-                                  if (prod.category === 'Cables & Wires') {
-                                    handleAssignCableToCircuit(
-                                      prod,
-                                      (selectedPoint?.circuit ?? selectedWire?.circuit) || CIRCUITS[0]
-                                    );
-                                  } else {
-                                    handleAddCatalogueProductToProject(prod);
-                                  }
-                                }}
-                                className="w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-sm bg-surface border border-outline-variant hover:border-primary text-left cursor-pointer"
-                              >
-                                <div className="min-w-0">
-                                  <div className="text-[11px] text-on-surface truncate">
-                                    {prod.productName}
-                                  </div>
-                                  <div className="font-mono text-[9px] text-on-surface-variant truncate">
-                                    {prod.manufacturer} · {prod.category}
-                                  </div>
-                                </div>
-                                <span className="font-mono text-[10px] text-primary shrink-0">
-                                  {prod.unitPrice !== null ? `₹${prod.unitPrice}` : 'Spec'}
-                                </span>
-                              </button>
-                            ))
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {(!hasDbPoint || !hasEarthingPoint) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenDrawer(null);
-                        handleAddMissingDbAndEarthing();
-                      }}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-sm bg-secondary-container/30 border border-secondary text-secondary hover:bg-secondary-container/45 text-left transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="material-symbols-outlined text-[15px] shrink-0" aria-hidden="true">
-                          electrical_services
-                        </span>
-                        <span className="font-label text-label-sm truncate">
-                          Add Missing {!hasDbPoint && !hasEarthingPoint ? 'DB & Earthing' : !hasDbPoint ? 'Distribution Board' : 'Earthing Point'}
-                        </span>
-                      </div>
-                      <span className="font-mono text-[10px] shrink-0">GF</span>
-                    </button>
-                  )}
-
-                  <div className="my-0.5 border-t border-outline-variant" />
-
-                  {ELECTRICAL_CATALOG.map((item) => (
-                    <button
-                      key={item.itemType}
-                      type="button"
-                      draggable={true}
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData('application/x-bluespace-electrical', item.itemType);
-                        e.dataTransfer.effectAllowed = 'copy';
-                      }}
-                      title="Click to place or drag & drop directly onto 2D / 3D canvas"
-                      onClick={() => {
-                        setOpenDrawer(null);
-                        handlePlaceElectrical(item.itemType);
-                      }}
-                      className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm bg-surface-container-low border border-outline-variant hover:border-secondary text-left transition-colors cursor-grab active:cursor-grabbing"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="material-symbols-outlined text-secondary text-[15px] shrink-0" aria-hidden="true">
-                          {item.icon}
-                        </span>
-                        <span className="font-body text-body-sm text-on-surface truncate">
-                          {item.label}
-                        </span>
-                      </div>
-                      <span className="font-mono text-[10px] text-on-surface-variant shrink-0">
-                        {item.defaultWattage > 0 ? `${item.defaultWattage}W` : item.shortCode}
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                {openDrawer === 'electrical' && (
+                  <ElectricalLibraryMenu
+                    catalogueProductCount={catalogueProducts.length}
+                    catalogueManufacturerCount={catalogueManufacturers.length}
+                    hasDbPoint={hasDbPoint}
+                    hasEarthingPoint={hasEarthingPoint}
+                    onOpenCentralCatalogue={() => setCatalogueOpen(true)}
+                    onAddMissingDbAndEarthing={handleAddMissingDbAndEarthing}
+                    onSelectProduct={(item) =>
+                      handlePlaceElectrical(item.itemType, item.id)
+                    }
+                    onClose={() => setOpenDrawer(null)}
+                  />
+                )}
               </details>
 
               {/* E. WIRING, CABLE SIZES & VALIDATION */}
@@ -5957,41 +5901,50 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 </label>
               </div>
 
-              {/* Central Catalogue Product & Variant Linker (2D / 3D Component Selection -> Auto BOQ Snapshot) */}
-              {catalogueProducts.length > 0 && (() => {
+              {/* Company (Manufacturer), Model & Variant Linker (Supabase Central Catalogue -> Live BOQ Sync) */}
+              {(() => {
                 const linkedProd = selectedPoint.productId
                   ? catalogueProducts.find((p) => p.id === selectedPoint.productId)
                   : undefined;
-                const q = inspectorCatalogueSearch.trim().toLowerCase();
-                const matchingProds = catalogueProducts
-                  .filter((p) => {
-                    if (q) {
-                      return (
-                        p.productName.toLowerCase().includes(q) ||
-                        p.manufacturer.toLowerCase().includes(q) ||
-                        p.brand.toLowerCase().includes(q) ||
-                        p.modelNumber.toLowerCase().includes(q) ||
-                        (p.subcategory || '').toLowerCase().includes(q)
-                      );
-                    }
-                    return p.mappedItemType === selectedPoint.itemType;
-                  })
-                  .slice(0, 40);
-                const applyCatalogueSelection = (resolved: ProductCatalogueItem, variantLabel?: string) => {
+                const { matched: matchingProds, companyTotalCount, narrowedByLibraryItem } =
+                  filterCatalogueProductsForSelection(catalogueProducts, {
+                    manufacturerId: selectedPoint.manufacturerId,
+                    manufacturerName: selectedPoint.manufacturer,
+                    libraryItemId: selectedPoint.libraryItemId,
+                    itemType: selectedPoint.itemType,
+                    searchQuery: inspectorCatalogueSearch,
+                    includeAllCompanyProducts: inspectorShowAllCompanySkus,
+                    limit: 60,
+                  });
+
+                const applyCatalogueSelection = (
+                  resolved: ProductCatalogueItem,
+                  variantId?: string | null,
+                  variantLabel?: string
+                ) => {
+                  const matchedMfr = resolveManufacturerMatch(
+                    catalogueManufacturers,
+                    resolved.manufacturerId,
+                    resolved.manufacturer
+                  );
                   handleUpdateSelectedPoint(
                     {
-                      name: `${resolved.brand || resolved.manufacturer} ${resolved.productName}`.trim(),
+                      name: `${resolved.brand || matchedMfr?.name || resolved.manufacturer} ${resolved.productName}`.trim(),
                       productId: resolved.id,
-                      manufacturer: resolved.manufacturer,
-                      brand: resolved.brand || resolved.manufacturer,
+                      manufacturerId:
+                        matchedMfr?.id || resolved.manufacturerId || matchedMfr?.slug || null,
+                      manufacturer: matchedMfr?.name || resolved.manufacturer,
+                      brand: resolved.brand || matchedMfr?.name || resolved.manufacturer,
                       modelNumber: resolved.modelNumber,
                       specification: resolved.specification,
                       wattage: resolved.wattageW ?? selectedPoint.wattage,
-                      unit: resolved.unit || 'Nos',
+                      unit: resolved.unit || selectedPoint.unit || 'Nos',
                       unitCost: resolved.unitPrice ?? selectedPoint.unitCost,
+                      manualPriceOverride: null,
                       mrp: resolved.mrp ?? null,
                       discountPercent: resolved.discountPercent ?? null,
                       gstPercent: resolved.gstPercent ?? undefined,
+                      variantId: variantId ?? null,
                       variantSku: resolved.sku || undefined,
                       variantLabel,
                       priceCapturedAt: new Date().toISOString(),
@@ -5999,6 +5952,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                     true
                   );
                 };
+
                 const thumb = linkedProd
                   ? sanitizeSafeCatalogueImageUrl(linkedProd.imageUrl)
                   : undefined;
@@ -6007,7 +5961,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   <div className="p-2 rounded-sm bg-surface-container-low border border-outline-variant flex flex-col gap-1.5">
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-mono text-[10px] uppercase text-primary">
-                        Central Catalogue Product
+                        Company &amp; Model (Catalogue)
                       </span>
                       <button
                         type="button"
@@ -6017,60 +5971,155 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                         Browse All
                       </button>
                     </div>
-                    <input
-                      type="text"
-                      value={inspectorCatalogueSearch}
-                      onChange={(e) => setInspectorCatalogueSearch(e.target.value)}
-                      placeholder="Filter catalogue SKUs by brand/model..."
-                      className="w-full bg-surface border border-outline rounded-sm px-2 py-1 font-body text-[11px] text-on-surface"
-                    />
-                    <select
-                      aria-label="Link central catalogue product"
-                      value={selectedPoint.productId ?? ''}
-                      onChange={(e) => {
-                        const chosen = catalogueProducts.find((p) => p.id === e.target.value);
-                        if (!chosen) return;
-                        const resolved = resolveProductWithVariant(chosen);
-                        applyCatalogueSelection(resolved, chosen.variants?.[0]?.label);
-                      }}
-                      className="w-full bg-surface border border-outline rounded-sm px-1.5 py-1 font-body text-[11px] text-on-surface"
-                    >
-                      <option value="">
-                        {matchingProds.length > 0
-                          ? `Select product (${matchingProds.length} shown)...`
-                          : 'Type above to search 1,600+ SKUs...'}
-                      </option>
-                      {linkedProd && !matchingProds.some((p) => p.id === linkedProd.id) && (
-                        <option value={linkedProd.id}>
-                          {linkedProd.manufacturer} — {linkedProd.productName}
-                        </option>
-                      )}
-                      {matchingProds.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.manufacturer} — {p.productName}
-                          {p.unitPrice !== null ? ` (₹${p.unitPrice})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                    {linkedProd && linkedProd.variants && linkedProd.variants.length > 1 && (
-                      <select
-                        aria-label="Select product variant"
-                        value={selectedPoint.variantSku ?? linkedProd.variants[0]?.sku ?? ''}
-                        onChange={(e) => {
-                          const v = linkedProd.variants?.find((x) => x.sku === e.target.value);
-                          const resolved = resolveProductWithVariant(linkedProd, e.target.value);
-                          applyCatalogueSelection(resolved, v?.label);
-                        }}
-                        className="w-full bg-surface border border-outline rounded-sm px-1.5 py-1 font-mono text-[10px] text-on-surface"
-                      >
-                        {linkedProd.variants.map((v) => (
-                          <option key={v.sku} value={v.sku}>
-                            {v.label}
-                            {v.unitPrice !== null ? ` — ₹${v.unitPrice}` : ''}
-                          </option>
-                        ))}
-                      </select>
+
+                    {selectedPoint.libraryCategory && (
+                      <div className="font-mono text-[10px] text-on-surface-variant truncate">
+                        {selectedPoint.libraryCategory}
+                        {selectedPoint.librarySubcategory
+                          ? ` · ${selectedPoint.librarySubcategory}`
+                          : ''}
+                      </div>
                     )}
+
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">
+                        Company / Manufacturer
+                      </span>
+                      <SearchableCompanySelect
+                        manufacturers={catalogueManufacturers}
+                        manufacturerId={selectedPoint.manufacturerId}
+                        manufacturer={selectedPoint.manufacturer}
+                        ariaLabel="Select component company"
+                        placeholder={GENERIC_COMPANY_LABEL}
+                        compact
+                        onChange={(next) => {
+                          setInspectorShowAllCompanySkus(false);
+                          const sameCompany =
+                            (next.manufacturerId || '') === (selectedPoint.manufacturerId || '') &&
+                            (next.manufacturer || '').toLowerCase() ===
+                              (selectedPoint.manufacturer || '').toLowerCase();
+                          handleUpdateSelectedPoint(
+                            {
+                              manufacturerId: next.manufacturerId,
+                              manufacturer: next.manufacturer || undefined,
+                              brand: next.manufacturer || undefined,
+                              ...(!sameCompany
+                                ? {
+                                    productId: undefined,
+                                    modelNumber: undefined,
+                                    variantId: null,
+                                    variantSku: undefined,
+                                    variantLabel: undefined,
+                                    name:
+                                      selectedPoint.librarySubcategory ||
+                                      CATALOG_MAP[selectedPoint.itemType]?.productName ||
+                                      selectedPoint.name,
+                                  }
+                                : {}),
+                            },
+                            true
+                          );
+                        }}
+                      />
+                    </label>
+
+                    {catalogueProducts.length > 0 && (
+                      <>
+                        <input
+                          type="text"
+                          value={inspectorCatalogueSearch}
+                          onChange={(e) => setInspectorCatalogueSearch(e.target.value)}
+                          placeholder={
+                            selectedPoint.manufacturer
+                              ? `Search ${selectedPoint.manufacturer} models...`
+                              : 'Filter catalogue SKUs by brand/model...'
+                          }
+                          className="w-full bg-surface border border-outline rounded-sm px-2 py-1 font-body text-[11px] text-on-surface"
+                        />
+                        <select
+                          aria-label="Link central catalogue product"
+                          value={selectedPoint.productId ?? ''}
+                          onChange={(e) => {
+                            if (!e.target.value) {
+                              handleUpdateSelectedPoint(
+                                {
+                                  productId: undefined,
+                                  modelNumber: undefined,
+                                  variantId: null,
+                                  variantSku: undefined,
+                                  variantLabel: undefined,
+                                  name:
+                                    selectedPoint.librarySubcategory ||
+                                    CATALOG_MAP[selectedPoint.itemType]?.productName ||
+                                    selectedPoint.name,
+                                },
+                                true
+                              );
+                              return;
+                            }
+                            const chosen = catalogueProducts.find((p) => p.id === e.target.value);
+                            if (!chosen) return;
+                            const firstVar = chosen.variants?.[0];
+                            const resolved = resolveProductWithVariant(chosen, firstVar?.sku);
+                            applyCatalogueSelection(resolved, firstVar?.id ?? null, firstVar?.label);
+                          }}
+                          className="w-full bg-surface border border-outline rounded-sm px-1.5 py-1 font-body text-[11px] text-on-surface"
+                        >
+                          <option value="">
+                            {matchingProds.length > 0
+                              ? `Select model (${matchingProds.length} available)...`
+                              : selectedPoint.manufacturer
+                                ? `No catalogue models found for ${selectedPoint.manufacturer}`
+                                : 'Type above to search catalogue SKUs...'}
+                          </option>
+                          {linkedProd && !matchingProds.some((p) => p.id === linkedProd.id) && (
+                            <option value={linkedProd.id}>
+                              {linkedProd.manufacturer} — {linkedProd.productName}
+                            </option>
+                          )}
+                          {matchingProds.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.manufacturer} — {p.productName}
+                              {p.unitPrice !== null ? ` (₹${p.unitPrice})` : ''}
+                            </option>
+                          ))}
+                        </select>
+
+                        {selectedPoint.manufacturer &&
+                          narrowedByLibraryItem &&
+                          companyTotalCount > matchingProds.length && (
+                            <button
+                              type="button"
+                              onClick={() => setInspectorShowAllCompanySkus(true)}
+                              className="text-left font-mono text-[10px] text-secondary hover:underline cursor-pointer"
+                            >
+                              Show all {companyTotalCount} {selectedPoint.manufacturer} catalogue
+                              models
+                            </button>
+                          )}
+
+                        {linkedProd && linkedProd.variants && linkedProd.variants.length > 1 && (
+                          <select
+                            aria-label="Select product variant"
+                            value={selectedPoint.variantSku ?? linkedProd.variants[0]?.sku ?? ''}
+                            onChange={(e) => {
+                              const v = linkedProd.variants?.find((x) => x.sku === e.target.value);
+                              const resolved = resolveProductWithVariant(linkedProd, e.target.value);
+                              applyCatalogueSelection(resolved, v?.id ?? null, v?.label);
+                            }}
+                            className="w-full bg-surface border border-outline rounded-sm px-1.5 py-1 font-mono text-[10px] text-on-surface"
+                          >
+                            {linkedProd.variants.map((v) => (
+                              <option key={v.sku} value={v.sku}>
+                                {v.label}
+                                {v.unitPrice !== null ? ` — ₹${v.unitPrice}` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </>
+                    )}
+
                     {(selectedPoint.manufacturer || selectedPoint.modelNumber) && (
                       <div className="flex items-start gap-2 pt-1 border-t border-outline-variant/60 font-mono text-[10px]">
                         {thumb && (
@@ -6094,7 +6143,8 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                             {selectedPoint.discountPercent
                               ? ` · ${selectedPoint.discountPercent}% off`
                               : ''}
-                            {selectedPoint.gstPercent !== undefined
+                            {selectedPoint.gstPercent !== undefined &&
+                            selectedPoint.gstPercent !== null
                               ? ` · GST ${selectedPoint.gstPercent}%`
                               : ''}
                           </span>
@@ -6109,22 +6159,6 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   </div>
                 );
               })()}
-
-              {/* Fallback metadata card when catalogue has 0 products */}
-              {catalogueProducts.length === 0 &&
-                (selectedPoint.manufacturer || selectedPoint.modelNumber) && (
-                  <div className="p-2 rounded-sm bg-surface-container-low border border-outline-variant flex flex-col gap-0.5 font-mono text-[10px]">
-                    <span className="text-primary">
-                      {selectedPoint.brand || selectedPoint.manufacturer}
-                    </span>
-                    {selectedPoint.modelNumber && (
-                      <span className="text-on-surface-variant">Model: {selectedPoint.modelNumber}</span>
-                    )}
-                    {selectedPoint.specification && (
-                      <span className="text-on-surface-variant">{selectedPoint.specification}</span>
-                    )}
-                  </div>
-                )}
 
               <label className="flex flex-col gap-1">
                 <span className="font-label text-[11px] text-on-surface-variant">

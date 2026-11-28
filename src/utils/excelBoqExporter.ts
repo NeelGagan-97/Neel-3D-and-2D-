@@ -103,7 +103,7 @@ export function buildExcelBoqSheets(
     [],
     [
       'Product Category',
-      'Manufacturer',
+      'Company',
       'Brand',
       'Product Name',
       'Model',
@@ -353,7 +353,7 @@ export function buildExcelBoqSheets(
       'Floor',
       'Elevation (m)',
       'Product Category',
-      'Manufacturer',
+      'Company',
       'Product Name',
       'Model',
       'Circuit(s)',

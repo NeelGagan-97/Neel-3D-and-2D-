@@ -1,4 +1,5 @@
-import { CATALOG_MAP, M_TO_FT, siteToMeters } from '../data/presets';
+import { ELECTRICAL_LIBRARY_BY_ID, GENERIC_COMPANY_LABEL } from '../data/electricalLibrary';
+import { buildPointBoqKey, CATALOG_MAP, M_TO_FT, siteToMeters } from '../data/presets';
 import {
   BuildingType,
   CableMaterial,
@@ -3895,19 +3896,28 @@ function buildBoqRowsForSubset(
       pt.manualPriceOverride >= 0
         ? pt.manualPriceOverride
         : pt.unitCost;
-    const boqRowKey = pt.productId
-      ? `${pt.itemType}::${pt.productId}::${pt.variantSku || ''}::${Number(effectivePtCost.toFixed(2))}`
-      : pt.itemType;
+    const boqRowKey = buildPointBoqKey(pt, Number(effectivePtCost.toFixed(2)));
     const boqEdit = boqEdits?.[boqRowKey] ?? boqEdits?.[pt.itemType];
     const { price, source, note } = resolveBoqPointRate(pt, boqEdit?.unitPrice);
     const catMeta = CATALOG_MAP[pt.itemType];
-    const category = catMeta ? catMeta.boqCategory : pt.category;
-    const manufacturer = pt.manufacturer?.trim() || 'Not specified';
-    const brand = pt.brand?.trim() || (pt.manufacturer?.trim() ? pt.manufacturer.trim() : 'Not specified');
-    const productName = pt.productId ? pt.name : catMeta?.productName ?? pt.name;
-    const model = pt.modelNumber?.trim() || 'Not specified';
-    const spec = resolveBoqPointSpec(pt);
-    const unit = pt.unit?.trim() || 'Nos';
+    const libItem = pt.libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[pt.libraryItemId] : undefined;
+    const category =
+      boqEdit?.category?.trim() ||
+      pt.libraryCategory ||
+      (libItem ? libItem.category : catMeta ? catMeta.boqCategory : pt.category);
+    const manufacturer =
+      boqEdit?.manufacturer?.trim() || pt.manufacturer?.trim() || GENERIC_COMPANY_LABEL;
+    const brand =
+      pt.brand?.trim() ||
+      (manufacturer !== GENERIC_COMPANY_LABEL ? manufacturer : GENERIC_COMPANY_LABEL);
+    const productName =
+      boqEdit?.productName?.trim() ||
+      (pt.productId
+        ? pt.name
+        : pt.librarySubcategory || (libItem ? libItem.name : catMeta?.productName ?? pt.name));
+    const model = boqEdit?.modelNumber?.trim() || pt.modelNumber?.trim() || 'Not specified';
+    const spec = boqEdit?.specification?.trim() || resolveBoqPointSpec(pt);
+    const unit = pt.unit?.trim() || libItem?.unit || 'Nos';
     const mrp =
       typeof pt.mrp === 'number' && Number.isFinite(pt.mrp) && pt.mrp > 0
         ? Number(pt.mrp.toFixed(2))
@@ -3931,9 +3941,10 @@ function buildBoqRowsForSubset(
 
     const key = [
       category,
-      manufacturer,
+      pt.manufacturerId || manufacturer,
       model,
       productName,
+      pt.variantSku || '',
       unit,
       pt.wattage,
       price ?? 'NA',
@@ -4203,8 +4214,8 @@ export function computeReconciledBoq(
     rows.push({
       kind: 'manual',
       productCategory: row.category || 'Custom',
-      manufacturer: row.manufacturer?.trim() || 'Manual Entry',
-      brand: row.brand?.trim() || row.manufacturer?.trim() || 'Manual Entry',
+      manufacturer: row.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
+      brand: row.brand?.trim() || row.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
       productName: row.productName,
       model: row.modelNumber?.trim() || 'Not specified',
       specification:

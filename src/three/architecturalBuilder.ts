@@ -47,14 +47,14 @@ export type ElectricalSymbolGroupKey =
 export type ElectricalVisibilityToggleGroup = ElectricalSymbolGroupKey | 'wiring';
 
 export const DEFAULT_ELECTRICAL_VISIBILITY: ElectricalVisibilityState = {
-  all: true,
-  fans: true,
-  acs: true,
-  switchboards: true,
-  panels: true,
-  sockets: true,
-  geysers: true,
-  other: true,
+  all: false,
+  fans: false,
+  acs: false,
+  switchboards: false,
+  panels: false,
+  sockets: false,
+  geysers: false,
+  other: false,
   wiring: true,
 };
 
@@ -93,39 +93,73 @@ export function isElectricalPointVisible(
 }
 
 /**
- * Master toggle hides/shows all electrical symbols, floating labels, and wiring overlays
- * while strictly preserving every individual group's ON/OFF state.
+ * Master toggle hides/shows all electrical symbols and floating labels
+ * while keeping Electrical Wiring always ON and preserving custom group selections.
  */
 export function toggleMasterElectricalVisibility(
   prev: ElectricalVisibilityState,
   enabled?: boolean
 ): ElectricalVisibilityState {
   const nextAll = enabled ?? !prev.all;
+  const anySymbolEnabled =
+    prev.fans ||
+    prev.acs ||
+    prev.switchboards ||
+    prev.panels ||
+    prev.sockets ||
+    prev.geysers ||
+    prev.other;
+
+  if (nextAll && !anySymbolEnabled) {
+    return {
+      ...prev,
+      all: true,
+      fans: true,
+      acs: true,
+      switchboards: true,
+      panels: true,
+      sockets: true,
+      geysers: true,
+      other: true,
+      wiring: true,
+    };
+  }
+
   return {
     ...prev,
     all: nextAll,
+    wiring: true,
   };
 }
 
 /**
- * Toggles a single electrical symbol/wiring overlay group without affecting physical 3D products
- * or other groups' visibility states.
+ * Toggles a single electrical symbol overlay group without affecting physical 3D products.
+ * Electrical Wiring remains always ON.
  */
 export function toggleElectricalVisibilityGroup(
   prev: ElectricalVisibilityState,
   group: ElectricalVisibilityToggleGroup,
   enabled?: boolean
 ): ElectricalVisibilityState {
+  if (group === 'wiring') {
+    return {
+      ...prev,
+      wiring: true,
+    };
+  }
   const nextValue = enabled ?? !prev[group];
   return {
     ...prev,
+    all: nextValue ? true : prev.all,
     [group]: nextValue,
+    wiring: true,
   };
 }
 
 /**
  * Applies group-based electrical visibility instantaneously to the dedicated electrical annotation
  * and wiring overlay groups ONLY — never modifying physical 3D appliance or building meshes.
+ * Electrical Wiring stays always ON even when electrical symbol overlays are OFF.
  */
 export function applyElectricalVisibilityToScene(
   built: BuiltSceneHandles | null | undefined,
@@ -133,15 +167,15 @@ export function applyElectricalVisibilityToScene(
 ): void {
   if (!built?.electricalAnnotations) return;
   const { root, symbols, wiring } = built.electricalAnnotations;
-  root.visible = visibility.all;
-  symbols.fans.visible = visibility.fans;
-  symbols.acs.visible = visibility.acs;
-  symbols.switchboards.visible = visibility.switchboards;
-  symbols.panels.visible = visibility.panels;
-  symbols.sockets.visible = visibility.sockets;
-  symbols.geysers.visible = visibility.geysers;
-  symbols.other.visible = visibility.other;
-  wiring.visible = visibility.wiring;
+  root.visible = true;
+  symbols.fans.visible = visibility.all && visibility.fans;
+  symbols.acs.visible = visibility.all && visibility.acs;
+  symbols.switchboards.visible = visibility.all && visibility.switchboards;
+  symbols.panels.visible = visibility.all && visibility.panels;
+  symbols.sockets.visible = visibility.all && visibility.sockets;
+  symbols.geysers.visible = visibility.all && visibility.geysers;
+  symbols.other.visible = visibility.all && visibility.other;
+  wiring.visible = true;
 }
 
 export interface SceneResourceStats {

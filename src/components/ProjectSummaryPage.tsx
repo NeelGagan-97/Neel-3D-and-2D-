@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ELECTRICAL_LIBRARY_BY_ID,
+  ELECTRICAL_LIBRARY_CATEGORIES,
+  ELECTRICAL_LIBRARY_ITEMS,
+  filterCatalogueProductsForSelection,
+  GENERIC_COMPANY_LABEL,
+  resolveManufacturerMatch,
+} from '../data/electricalLibrary';
+import {
   computeProjectMetrics,
   ELECTRICAL_CATALOG,
   formatINR,
@@ -7,11 +15,12 @@ import {
 } from '../data/presets';
 import {
   hydrateCentralCatalogue,
+  loadCatalogueManufacturers,
   loadCatalogueProducts,
   resolveProductWithVariant,
   subscribeCentralCatalogue,
 } from '../services/productCatalogueStorage';
-import { ProductCatalogueItem } from '../types/catalogue';
+import { ManufacturerReference, ProductCatalogueItem } from '../types/catalogue';
 import {
   BoqRow,
   BoqRowOverride,
@@ -23,6 +32,10 @@ import {
   ScreenId,
   WireCategory,
 } from '../types/design';
+import {
+  syncBoqCatalogueProductToProject,
+  syncBoqCompanyChangeToProject,
+} from '../utils/boqSync';
 import {
   computeBuildingElectricalSummary,
   computeReconciledBoq,
@@ -37,6 +50,7 @@ import { downloadFloorPlanPdf } from '../utils/exporters';
 import { FloorPlan2D } from './FloorPlan2D';
 import { Navbar } from './Navbar';
 import { PdfExportModal } from './PdfExportModal';
+import { SearchableCompanySelect } from './SearchableCompanySelect';
 import { Viewport3D } from './Viewport3D';
 
 interface ProjectSummaryPageProps {
@@ -90,6 +104,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   const [centralCatalogueProducts, setCentralCatalogueProducts] = useState<ProductCatalogueItem[]>(
     () => loadCatalogueProducts()
   );
+  const [centralCatalogueManufacturers, setCentralCatalogueManufacturers] = useState<
+    ManufacturerReference[]
+  >(() => loadCatalogueManufacturers());
   const [boqCatalogueOpen, setBoqCatalogueOpen] = useState(false);
   const [boqCatalogueQuery, setBoqCatalogueQuery] = useState('');
   const [boqVariantByProduct, setBoqVariantByProduct] = useState<Record<string, string>>({});
@@ -97,9 +114,11 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   useEffect(() => {
     const unsub = subscribeCentralCatalogue(() => {
       setCentralCatalogueProducts(loadCatalogueProducts());
+      setCentralCatalogueManufacturers(loadCatalogueManufacturers());
     });
     hydrateCentralCatalogue().then((res) => {
       setCentralCatalogueProducts(res.products);
+      setCentralCatalogueManufacturers(res.manufacturers);
     });
     return unsub;
   }, []);
@@ -181,6 +200,10 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           key,
           productName: ed?.productName ?? live.productName,
           category: ed?.category ?? live.category,
+          manufacturerId:
+            ed?.manufacturerId !== undefined ? ed.manufacturerId : live.manufacturerId,
+          manufacturer:
+            ed?.manufacturer !== undefined ? ed.manufacturer : live.manufacturer,
           quantity,
           unitPrice,
           totalWattage: Math.max(0, live.totalWattage + (ed?.wattageDelta ?? 0)),
@@ -263,7 +286,13 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   };
 
   const uniqueBoqCategories = useMemo(
-    () => Array.from(new Set(ELECTRICAL_CATALOG.map((c) => c.boqCategory))),
+    () =>
+      Array.from(
+        new Set([
+          ...ELECTRICAL_LIBRARY_CATEGORIES.map((c) => c.name),
+          ...ELECTRICAL_CATALOG.map((c) => c.boqCategory),
+        ])
+      ),
     []
   );
 
@@ -468,6 +497,78 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     );
   };
 
+  const handleChangeBoqCompany = (
+    row: MergedBoqRow,
+    choice: { manufacturerId: string | null; manufacturer: string }
+  ) => {
+    onUpdateProject(
+      (prev) =>
+        syncBoqCompanyChangeToProject(
+          prev,
+          {
+            key: row.key,
+            isCustom: row.isCustom,
+            linkedPointIds: row.linkedPointIds,
+            libraryItemId: row.libraryItemId,
+            itemType: row.itemType,
+            productId: row.productId,
+            manufacturerId: row.manufacturerId,
+            manufacturer: row.manufacturer,
+            variantSku: row.variantSku,
+            unitPrice: row.unitPrice,
+            quantity: row.quantity,
+          },
+          choice,
+          centralCatalogueManufacturers
+        ),
+      true
+    );
+    const label = choice.manufacturer?.trim() || GENERIC_COMPANY_LABEL;
+    notify(
+      row.isCustom
+        ? `Updated company for "${row.productName}" to ${label}.`
+        : `Updated company for "${row.productName}" to ${label} and synced with 2D/3D canvas.`
+    );
+  };
+
+  const handleSelectBoqCatalogueModel = (
+    row: MergedBoqRow,
+    productId: string,
+    variantSku?: string
+  ) => {
+    const rawProduct = centralCatalogueProducts.find((p) => p.id === productId);
+    if (!rawProduct) return;
+    const chosenSku = variantSku ?? rawProduct.variants?.[0]?.sku;
+    onUpdateProject(
+      (prev) =>
+        syncBoqCatalogueProductToProject(
+          prev,
+          {
+            key: row.key,
+            isCustom: row.isCustom,
+            linkedPointIds: row.linkedPointIds,
+            libraryItemId: row.libraryItemId,
+            itemType: row.itemType,
+            productId: row.productId,
+            manufacturerId: row.manufacturerId,
+            manufacturer: row.manufacturer,
+            variantSku: row.variantSku,
+            unitPrice: row.unitPrice,
+            quantity: row.quantity,
+          },
+          rawProduct,
+          chosenSku,
+          centralCatalogueManufacturers
+        ),
+      true
+    );
+    notify(
+      `Linked "${rawProduct.manufacturer} ${rawProduct.productName}" to BOQ${
+        row.isCustom ? '' : ' & 2D/3D canvas'
+      }.`
+    );
+  };
+
   const handleDeleteBoqRow = (row: MergedBoqRow) => {
     onUpdateProject(
       (prev) => {
@@ -495,22 +596,26 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     notify(`Removed "${row.productName}" from Bill of Quantities (BOQ).`);
   };
 
-  const handleAddBoqRow = (libraryItemType?: ElectricalItemType) => {
-    const cat = libraryItemType
-      ? ELECTRICAL_CATALOG.find((c) => c.itemType === libraryItemType)
-      : undefined;
+  const handleAddBoqRow = (libraryIdOrType?: string) => {
+    const libItem = libraryIdOrType ? ELECTRICAL_LIBRARY_BY_ID[libraryIdOrType] : undefined;
+    const cat =
+      !libItem && libraryIdOrType
+        ? ELECTRICAL_CATALOG.find((c) => c.itemType === (libraryIdOrType as ElectricalItemType))
+        : undefined;
     onUpdateProject(
       (prev) => {
         const cur: ProjectSummaryOverrides = prev.summaryOverrides ?? {};
-        const initialUnitPrice = cat ? cat.unitCost : 0;
+        const initialUnitPrice = libItem ? 0 : cat ? cat.unitCost : 0;
         const newRow: BoqRow = {
           id: `custom-boq-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-          itemType: cat ? cat.itemType : 'custom',
-          productName: cat ? cat.productName : 'New Electrical Item',
-          category: cat ? cat.boqCategory : 'Lighting',
+          itemType: libItem ? libItem.itemType : cat ? cat.itemType : 'custom',
+          ...(libItem ? { libraryItemId: libItem.id } : {}),
+          productName: libItem ? libItem.name : cat ? cat.productName : 'New Electrical Item',
+          category: libItem ? libItem.category : cat ? cat.boqCategory : 'Lighting',
+          unit: libItem ? libItem.unit : 'Nos',
           quantity: 1,
           unitPrice: initialUnitPrice,
-          totalWattage: cat ? cat.defaultWattage : 0,
+          totalWattage: libItem ? libItem.defaultWattage : cat ? cat.defaultWattage : 0,
           estimatedCost: initialUnitPrice,
         };
         return {
@@ -524,9 +629,11 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
       true
     );
     notify(
-      cat
-        ? `Added "${cat.productName}" from Electrical Library to BOQ.`
-        : 'Added new editable row to Bill of Quantities (BOQ).'
+      libItem
+        ? `Added "${libItem.name}" (${libItem.category}) from Electrical Library to BOQ.`
+        : cat
+          ? `Added "${cat.productName}" from Electrical Library to BOQ.`
+          : 'Added new editable row to Bill of Quantities (BOQ).'
     );
   };
 
@@ -538,6 +645,11 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     const chosenVariant = variantSku
       ? rawProduct.variants?.find((v) => v.sku === variantSku)
       : rawProduct.variants?.[0];
+    const matchedMfr = resolveManufacturerMatch(
+      centralCatalogueManufacturers,
+      resolved.manufacturerId,
+      resolved.manufacturer
+    );
     const unitPrice = resolved.unitPrice !== null ? Number(resolved.unitPrice.toFixed(2)) : 0;
     onUpdateProject(
       (prev) => {
@@ -546,11 +658,12 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           id: `cat-boq-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           itemType: resolved.mappedItemType ?? 'custom',
           productId: resolved.id,
-          manufacturer: resolved.manufacturer,
-          brand: resolved.brand || resolved.manufacturer,
+          manufacturerId: matchedMfr?.id || resolved.manufacturerId || matchedMfr?.slug || null,
+          manufacturer: matchedMfr?.name || resolved.manufacturer,
+          brand: resolved.brand || matchedMfr?.name || resolved.manufacturer,
           modelNumber: resolved.modelNumber,
           specification: resolved.specification,
-          productName: `${resolved.brand || resolved.manufacturer} ${resolved.productName}`.trim(),
+          productName: `${resolved.brand || matchedMfr?.name || resolved.manufacturer} ${resolved.productName}`.trim(),
           category: resolved.category,
           unit: resolved.unit || 'Nos',
           quantity: 1,
@@ -558,6 +671,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           mrp: resolved.mrp ?? null,
           discountPercent: resolved.discountPercent ?? null,
           gstPercent: resolved.gstPercent ?? null,
+          variantId: chosenVariant?.id ?? null,
           variantSku: resolved.sku || undefined,
           variantLabel: chosenVariant?.label,
           priceCapturedAt: new Date().toISOString(),
@@ -650,6 +764,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
       formatSafeCsvRow([
         'Product Name',
         'Category',
+        'Company',
         'Quantity',
         'Price/Unit (INR)',
         'Total Wattage (W)',
@@ -661,6 +776,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
         formatSafeCsvRow([
           b.productName,
           b.category,
+          b.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
           b.quantity,
           b.unitPrice,
           b.totalWattage,
@@ -671,6 +787,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     lines.push(
       formatSafeCsvRow([
         'TOTAL CONNECTED SYSTEM SUMMARY',
+        '',
         '',
         effectiveTotalPoints,
         '',
@@ -686,12 +803,14 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           '',
           '',
           '',
+          '',
           reconciledBoq.totalGstConfigured,
         ])
       );
       lines.push(
         formatSafeCsvRow([
           'GRAND TOTAL (INCL. CONFIGURED GST)',
+          '',
           '',
           '',
           '',
@@ -1313,15 +1432,26 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                 value=""
                 onChange={(e) => {
                   if (!e.target.value) return;
-                  handleAddBoqRow(e.target.value as ElectricalItemType);
+                  handleAddBoqRow(e.target.value);
                 }}
-                className="bg-surface-container-high border border-outline rounded-sm px-2 py-1 font-label text-label-sm text-on-surface hover:border-primary focus:border-primary focus:outline-none cursor-pointer no-print"
+                className="bg-surface-container-high border border-outline rounded-sm px-2 py-1 font-label text-label-sm text-on-surface hover:border-primary focus:border-primary focus:outline-none cursor-pointer no-print max-w-[230px]"
               >
-                <option value="">+ From Electrical Library</option>
-                {ELECTRICAL_CATALOG.map((item) => (
-                  <option key={item.itemType} value={item.itemType} className="bg-surface-container text-on-surface">
-                    {item.label} — {item.productName} ({item.defaultWattage}W)
-                  </option>
+                <option value="">+ From Electrical Library ({ELECTRICAL_LIBRARY_ITEMS.length})</option>
+                {ELECTRICAL_LIBRARY_CATEGORIES.map((cat) => (
+                  <optgroup key={cat.id} label={`${cat.order}. ${cat.name}`}>
+                    {ELECTRICAL_LIBRARY_ITEMS.filter((it) => it.categoryId === cat.id).map(
+                      (item) => (
+                        <option
+                          key={item.id}
+                          value={item.id}
+                          className="bg-surface-container text-on-surface"
+                        >
+                          {item.name}
+                          {item.defaultWattage > 0 ? ` (${item.defaultWattage}W)` : ''}
+                        </option>
+                      )
+                    )}
+                  </optgroup>
                 ))}
               </select>
               <button
@@ -1450,8 +1580,8 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           )}
 
           <datalist id="boq-product-suggestions">
-            {ELECTRICAL_CATALOG.map((item) => (
-              <option key={item.itemType} value={item.productName} />
+            {ELECTRICAL_LIBRARY_ITEMS.map((item) => (
+              <option key={item.id} value={item.name} />
             ))}
           </datalist>
 
@@ -1459,7 +1589,6 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             {uniqueBoqCategories.map((cat) => (
               <option key={cat} value={cat} />
             ))}
-            <option value="Wiring & Conduits" />
           </datalist>
 
           <div className="w-full overflow-x-auto bg-surface-container border border-outline-variant rounded-lg">
@@ -1468,6 +1597,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                 <tr className="border-b border-outline bg-surface-container-high">
                   <th scope="col" className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface-variant">Product Name</th>
                   <th scope="col" className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface-variant">Category</th>
+                  <th scope="col" className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface-variant">Company</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Quantity</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Price/Unit (₹)</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Wattage (W)</th>
@@ -1480,135 +1610,221 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
               <tbody className="divide-y divide-outline-variant">
                 {boqRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-gutter-lg py-gutter-xl text-center font-body text-body-md text-on-surface-variant">
+                    <td colSpan={8} className="px-gutter-lg py-gutter-xl text-center font-body text-body-md text-on-surface-variant">
                       No electrical library items placed in 2D/3D yet. Place items from D. Electrical Library in Design Studio or pick from <span className="text-primary font-label">+ From Electrical Library</span> above.
                     </td>
                   </tr>
                 ) : (
-                  boqRows.map((row, idx) => (
-                    <tr key={row.key} className="hover:bg-surface-container-high/70 transition-colors duration-state-change">
-                      <td className="px-gutter-md py-2">
-                        <input
-                          type="text"
-                          list="boq-product-suggestions"
-                          aria-label={`Product name row ${idx + 1}`}
-                          value={row.productName}
-                          onChange={(e) => handleUpdateBoqRow(row, 'productName', e.target.value)}
-                          className="w-full min-w-[180px] bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-body text-body-md text-on-surface"
-                        />
-                        {(row.manufacturer ||
-                          row.specification ||
-                          row.unit ||
-                          row.discountPercent ||
-                          row.gstPercent !== undefined) && (
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-on-surface-variant">
-                            {row.manufacturer && (
-                              <span className="text-primary">{row.manufacturer}</span>
-                            )}
-                            {row.modelNumber && <span>SKU: {row.modelNumber}</span>}
-                            {row.unit && <span>Unit: {row.unit}</span>}
-                            {row.discountPercent ? (
-                              <span className="text-emerald-400">
-                                Disc: {row.discountPercent}%
-                              </span>
-                            ) : null}
-                            {row.gstPercent !== undefined && row.gstPercent !== null && (
-                              <span className="text-secondary">GST: {row.gstPercent}%</span>
-                            )}
-                            {row.specification && (
-                              <span className="truncate max-w-[260px]" title={row.specification}>
-                                {row.specification}
-                              </span>
-                            )}
+                  boqRows.map((row, idx) => {
+                    const hasSelectedCompany = Boolean(
+                      row.manufacturerId ||
+                        (row.manufacturer &&
+                          row.manufacturer.trim() &&
+                          row.manufacturer.trim() !== GENERIC_COMPANY_LABEL &&
+                          row.manufacturer.trim() !== 'Not specified')
+                    );
+                    const companyModels = hasSelectedCompany
+                      ? filterCatalogueProductsForSelection(centralCatalogueProducts, {
+                          manufacturerId: row.manufacturerId,
+                          manufacturerName: row.manufacturer,
+                          libraryItemId: row.libraryItemId,
+                          itemType: row.itemType === 'custom' ? undefined : row.itemType,
+                          limit: 40,
+                        }).matched
+                      : [];
+                    const linkedCatalogueProd = row.productId
+                      ? centralCatalogueProducts.find((p) => p.id === row.productId)
+                      : undefined;
+
+                    return (
+                      <tr key={row.key} className="hover:bg-surface-container-high/70 transition-colors duration-state-change">
+                        <td className="px-gutter-md py-2">
+                          <input
+                            type="text"
+                            list="boq-product-suggestions"
+                            aria-label={`Product name row ${idx + 1}`}
+                            value={row.productName}
+                            onChange={(e) => handleUpdateBoqRow(row, 'productName', e.target.value)}
+                            className="w-full min-w-[180px] bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-body text-body-md text-on-surface"
+                          />
+                          {hasSelectedCompany && companyModels.length > 0 && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 no-print">
+                              <select
+                                aria-label={`Select model for ${row.productName}`}
+                                value={row.productId ?? ''}
+                                onChange={(e) => {
+                                  if (!e.target.value) return;
+                                  handleSelectBoqCatalogueModel(row, e.target.value);
+                                }}
+                                className="max-w-[230px] bg-surface border border-outline-variant hover:border-primary rounded-sm px-1.5 py-0.5 font-mono text-[10px] text-on-surface cursor-pointer"
+                              >
+                                <option value="">
+                                  Select {row.manufacturer} model ({companyModels.length})...
+                                </option>
+                                {linkedCatalogueProd &&
+                                  !companyModels.some((p) => p.id === linkedCatalogueProd.id) && (
+                                    <option value={linkedCatalogueProd.id}>
+                                      {linkedCatalogueProd.productName}
+                                    </option>
+                                  )}
+                                {companyModels.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.productName}
+                                    {p.unitPrice !== null ? ` (₹${p.unitPrice})` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                              {linkedCatalogueProd &&
+                                linkedCatalogueProd.variants &&
+                                linkedCatalogueProd.variants.length > 1 && (
+                                  <select
+                                    aria-label={`Select variant for ${row.productName}`}
+                                    value={
+                                      row.variantSku ?? linkedCatalogueProd.variants[0]?.sku ?? ''
+                                    }
+                                    onChange={(e) =>
+                                      handleSelectBoqCatalogueModel(
+                                        row,
+                                        linkedCatalogueProd.id,
+                                        e.target.value
+                                      )
+                                    }
+                                    className="max-w-[170px] bg-surface border border-outline-variant hover:border-primary rounded-sm px-1.5 py-0.5 font-mono text-[10px] text-secondary cursor-pointer"
+                                  >
+                                    {linkedCatalogueProd.variants.map((v) => (
+                                      <option key={v.sku} value={v.sku}>
+                                        {v.label}
+                                        {v.unitPrice !== null ? ` — ₹${v.unitPrice}` : ''}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                            </div>
+                          )}
+                          {(row.modelNumber ||
+                            row.specification ||
+                            row.unit ||
+                            row.discountPercent ||
+                            (row.gstPercent !== undefined && row.gstPercent !== null)) && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-on-surface-variant">
+                              {row.modelNumber && <span>SKU: {row.modelNumber}</span>}
+                              {row.variantLabel && (
+                                <span className="text-primary">{row.variantLabel}</span>
+                              )}
+                              {row.unit && <span>Unit: {row.unit}</span>}
+                              {row.discountPercent ? (
+                                <span className="text-emerald-400">
+                                  Disc: {row.discountPercent}%
+                                </span>
+                              ) : null}
+                              {row.gstPercent !== undefined && row.gstPercent !== null && (
+                                <span className="text-secondary">GST: {row.gstPercent}%</span>
+                              )}
+                              {row.specification && (
+                                <span className="truncate max-w-[260px]" title={row.specification}>
+                                  {row.specification}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-gutter-md py-2">
+                          <input
+                            type="text"
+                            list="boq-category-suggestions"
+                            aria-label={`Category for ${row.productName}`}
+                            value={row.category}
+                            onChange={(e) => handleUpdateBoqRow(row, 'category', e.target.value)}
+                            className="w-full min-w-[140px] bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-body text-body-sm text-on-surface-variant focus:text-on-surface"
+                          />
+                        </td>
+                        <td className="px-gutter-md py-2 min-w-[165px]">
+                          <SearchableCompanySelect
+                            manufacturers={centralCatalogueManufacturers}
+                            manufacturerId={row.manufacturerId}
+                            manufacturer={row.manufacturer}
+                            ariaLabel={`Company for ${row.productName}`}
+                            placeholder={GENERIC_COMPANY_LABEL}
+                            onChange={(choice) => handleChangeBoqCompany(row, choice)}
+                          />
+                        </td>
+                        <td className="px-gutter-sm py-2">
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            aria-label={`Quantity for ${row.productName}`}
+                            value={row.quantity}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onChange={(e) =>
+                              handleUpdateBoqRow(row, 'quantity', e.target.value === '' ? 0 : Number(e.target.value))
+                            }
+                            className="w-20 ml-auto block bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-on-surface text-right tabular-nums"
+                          />
+                        </td>
+                        <td className="px-gutter-sm py-2">
+                          <div className="flex items-center justify-end gap-1">
+                            <span className="font-mono text-mono-sm text-on-surface-variant">₹</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={50}
+                              aria-label={`Price per unit for ${row.productName}`}
+                              value={row.unitPrice}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onChange={(e) =>
+                                handleUpdateBoqRow(row, 'unitPrice', e.target.value === '' ? 0 : Number(e.target.value))
+                              }
+                              className="w-24 bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-on-surface text-right tabular-nums"
+                            />
                           </div>
-                        )}
-                      </td>
-                      <td className="px-gutter-md py-2">
-                        <input
-                          type="text"
-                          list="boq-category-suggestions"
-                          aria-label={`Category for ${row.productName}`}
-                          value={row.category}
-                          onChange={(e) => handleUpdateBoqRow(row, 'category', e.target.value)}
-                          className="w-full min-w-[140px] bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-body text-body-sm text-on-surface-variant focus:text-on-surface"
-                        />
-                      </td>
-                      <td className="px-gutter-sm py-2">
-                        <input
-                          type="number"
-                          min={0}
-                          step={1}
-                          aria-label={`Quantity for ${row.productName}`}
-                          value={row.quantity}
-                          onFocus={(e) => e.currentTarget.select()}
-                          onChange={(e) =>
-                            handleUpdateBoqRow(row, 'quantity', e.target.value === '' ? 0 : Number(e.target.value))
-                          }
-                          className="w-20 ml-auto block bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-on-surface text-right tabular-nums"
-                        />
-                      </td>
-                      <td className="px-gutter-sm py-2">
-                        <div className="flex items-center justify-end gap-1">
-                          <span className="font-mono text-mono-sm text-on-surface-variant">₹</span>
-                          <input
-                            type="number"
-                            min={0}
-                            step={50}
-                            aria-label={`Price per unit for ${row.productName}`}
-                            value={row.unitPrice}
-                            onFocus={(e) => e.currentTarget.select()}
-                            onChange={(e) =>
-                              handleUpdateBoqRow(row, 'unitPrice', e.target.value === '' ? 0 : Number(e.target.value))
-                            }
-                            className="w-24 bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-on-surface text-right tabular-nums"
-                          />
-                        </div>
-                      </td>
-                      <td className="px-gutter-sm py-2">
-                        <div className="flex items-center justify-end gap-1">
-                          <input
-                            type="number"
-                            min={0}
-                            step={10}
-                            aria-label={`Wattage for ${row.productName}`}
-                            value={row.totalWattage}
-                            onFocus={(e) => e.currentTarget.select()}
-                            onChange={(e) =>
-                              handleUpdateBoqRow(row, 'totalWattage', e.target.value === '' ? 0 : Number(e.target.value))
-                            }
-                            className={`w-24 bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-secondary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-right tabular-nums ${
-                              row.totalWattage > 0 ? 'text-secondary' : 'text-on-surface-variant'
-                            }`}
-                          />
-                          <span className="font-mono text-mono-sm text-on-surface-variant">W</span>
-                        </div>
-                      </td>
-                      <td
-                        className="px-gutter-md py-2 font-mono text-mono-md text-on-surface text-right tabular-nums whitespace-nowrap"
-                        title={`${row.quantity} × ${formatINR(row.unitPrice)}`}
-                      >
-                        {formatINR(row.estimatedCost)}
-                      </td>
-                      <td className="px-gutter-sm py-2 text-center no-print">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteBoqRow(row)}
-                          title={`Delete ${row.productName} row`}
-                          aria-label={`Delete ${row.productName} row`}
-                          className="inline-flex items-center justify-center w-8 h-8 rounded-sm border border-transparent text-on-surface-variant hover:text-error hover:border-error/60 hover:bg-error/10 transition-colors cursor-pointer"
+                        </td>
+                        <td className="px-gutter-sm py-2">
+                          <div className="flex items-center justify-end gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              step={10}
+                              aria-label={`Wattage for ${row.productName}`}
+                              value={row.totalWattage}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onChange={(e) =>
+                                handleUpdateBoqRow(row, 'totalWattage', e.target.value === '' ? 0 : Number(e.target.value))
+                              }
+                              className={`w-24 bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-secondary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-right tabular-nums ${
+                                row.totalWattage > 0 ? 'text-secondary' : 'text-on-surface-variant'
+                              }`}
+                            />
+                            <span className="font-mono text-mono-sm text-on-surface-variant">W</span>
+                          </div>
+                        </td>
+                        <td
+                          className="px-gutter-md py-2 font-mono text-mono-md text-on-surface text-right tabular-nums whitespace-nowrap"
+                          title={`${row.quantity} × ${formatINR(row.unitPrice)}`}
                         >
-                          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                            delete
-                          </span>
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                          {formatINR(row.estimatedCost)}
+                        </td>
+                        <td className="px-gutter-sm py-2 text-center no-print">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBoqRow(row)}
+                            title={`Delete ${row.productName} row`}
+                            aria-label={`Delete ${row.productName} row`}
+                            className="inline-flex items-center justify-center w-8 h-8 rounded-sm border border-transparent text-on-surface-variant hover:text-error hover:border-error/60 hover:bg-error/10 transition-colors cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                              delete
+                            </span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
               <tfoot>
                 <tr className="border-t border-outline bg-surface-container-high">
-                  <td colSpan={2} className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface">
+                  <td colSpan={3} className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface">
                     Total Connected System Summary
                   </td>
                   <td className="px-gutter-sm py-gutter-md font-mono text-mono-md text-primary text-right tabular-nums">
@@ -1628,7 +1844,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                 {reconciledBoq.totalGstConfigured > 0 && (
                   <>
                     <tr className="border-t border-outline-variant bg-surface-container-low">
-                      <td colSpan={5} className="px-gutter-md py-gutter-sm font-label text-label-sm text-on-surface-variant">
+                      <td colSpan={6} className="px-gutter-md py-gutter-sm font-label text-label-sm text-on-surface-variant">
                         Configured GST Total
                       </td>
                       <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-on-surface-variant text-right tabular-nums">
@@ -1637,7 +1853,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                       <td className="no-print" />
                     </tr>
                     <tr className="border-t border-outline bg-surface-container-high">
-                      <td colSpan={5} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface">
+                      <td colSpan={6} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface">
                         Grand Total (Incl. Configured GST)
                       </td>
                       <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-primary text-right tabular-nums">
