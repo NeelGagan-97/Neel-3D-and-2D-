@@ -166,6 +166,9 @@ REVOKE ALL ON TABLE public.catalogue_import_jobs FROM PUBLIC, anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.catalogue_manufacturers TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.catalogue_products TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.catalogue_import_jobs TO authenticated;
+GRANT ALL ON TABLE public.catalogue_manufacturers TO service_role;
+GRANT ALL ON TABLE public.catalogue_products TO service_role;
+GRANT ALL ON TABLE public.catalogue_import_jobs TO service_role;
 
 ALTER TABLE public.catalogue_manufacturers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.catalogue_products ENABLE ROW LEVEL SECURITY;

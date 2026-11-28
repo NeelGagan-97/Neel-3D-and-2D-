@@ -1,4 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config();
+dotenv.config({ path: '.env.local', override: false });
 import express, { Request, Response } from 'express';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';

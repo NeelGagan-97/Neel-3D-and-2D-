@@ -7,6 +7,10 @@ import {
   getCauveryImportStatus,
   getCentralCatalogueData,
 } from '../src/server/cauveryCatalogueImporter';
+import {
+  getCloudProjectEnvDiagnostics,
+  readCatalogueMigrationSql,
+} from '../src/server/supabaseProjectProvisioner';
 import { sanitizeSafeCatalogueImageUrl } from '../src/utils/urlSecurity';
 import {
   CATALOGUE_CATEGORIES,
@@ -379,5 +383,49 @@ test('hydrateCentralCatalogue gracefully ignores HTML SPA fallback from static h
     assert.equal(fetchCalls, 2);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('Supabase provisioner reads additive 004 catalogue migration SQL and detects DDL automation methods', async () => {
+  const sql = await readCatalogueMigrationSql();
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.catalogue_manufacturers/i);
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.catalogue_products/i);
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.catalogue_import_jobs/i);
+  assert.match(sql, /ENABLE ROW LEVEL SECURITY/i);
+  assert.match(sql, /public\.is_approved_admin\(\)/i);
+
+  const saved = {
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_DB_URL: process.env.SUPABASE_DB_URL,
+    SUPABASE_DB_PASSWORD: process.env.SUPABASE_DB_PASSWORD,
+    SUPABASE_ACCESS_TOKEN: process.env.SUPABASE_ACCESS_TOKEN,
+    DATABASE_URL: process.env.DATABASE_URL,
+    POSTGRES_URL: process.env.POSTGRES_URL,
+    POSTGRES_URL_NON_POOLING: process.env.POSTGRES_URL_NON_POOLING,
+    SUPABASE_DATABASE_URL: process.env.SUPABASE_DATABASE_URL,
+    SUPABASE_POSTGRES_URL: process.env.SUPABASE_POSTGRES_URL,
+    POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD,
+    SUPABASE_PAT: process.env.SUPABASE_PAT,
+    SUPABASE_MANAGEMENT_TOKEN: process.env.SUPABASE_MANAGEMENT_TOKEN,
+  };
+
+  try {
+    for (const k of Object.keys(saved)) delete process.env[k];
+    process.env.SUPABASE_URL = 'https://exampleproj.supabase.co';
+    assert.equal(getCloudProjectEnvDiagnostics().ddlAutomationMethod, 'none');
+
+    process.env.SUPABASE_ACCESS_TOKEN = 'sbp_test_token';
+    assert.equal(getCloudProjectEnvDiagnostics().ddlAutomationMethod, 'supabase-management-api');
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+
+    process.env.SUPABASE_DB_PASSWORD = 'test-password';
+    const pwDiag = getCloudProjectEnvDiagnostics();
+    assert.equal(pwDiag.ddlAutomationMethod, 'postgres-direct');
+    assert.ok(pwDiag.dbUrl.includes('db.exampleproj.supabase.co:5432/postgres'));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

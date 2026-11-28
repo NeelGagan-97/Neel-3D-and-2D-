@@ -4,11 +4,32 @@ import { createClient } from '@supabase/supabase-js';
 import { Client as PgClient } from 'pg';
 
 export const PROJECT_ASSETS_BUCKET = 'project-assets';
+export const CATALOGUE_IMAGES_BUCKET = 'catalogue-images';
 export const REQUIRED_PROJECT_TABLES = [
   'user_projects',
   'project_versions',
   'project_attachments',
 ] as const;
+
+export const REQUIRED_CATALOGUE_TABLES = [
+  'catalogue_manufacturers',
+  'catalogue_products',
+  'catalogue_import_jobs',
+] as const;
+
+export interface CatalogueSchemaProvisioningStatus {
+  configured: boolean;
+  provisioned: boolean;
+  ddlAutomationMethod: 'postgres-direct' | 'supabase-management-api' | 'none';
+  tablesReady: Record<(typeof REQUIRED_CATALOGUE_TABLES)[number], boolean>;
+  storageBucketReady: boolean;
+  missingEnvVars: string[];
+  migrationFile: string;
+  appliedSql: boolean;
+  lastCheckedAt: string;
+  message: string;
+  error?: string | null;
+}
 
 export const ALLOWED_PROJECT_ASSET_MIME_TYPES = [
   'application/pdf',
@@ -47,11 +68,49 @@ const MIGRATION_PATH = path.resolve(
   '005_cloud_project_storage.sql'
 );
 
+const CATALOGUE_MIGRATION_PATH = path.resolve(
+  process.cwd(),
+  'supabase',
+  'migrations',
+  '004_central_electrical_catalogue.sql'
+);
+
 let cachedStatus: CloudProvisioningStatus | null = null;
 let inFlightProvision: Promise<CloudProvisioningStatus> | null = null;
+let inFlightCatalogueSchemaProvision: Promise<CatalogueSchemaProvisioningStatus> | null = null;
 
 function readEnv(key: string): string {
-  return String(process.env[key] || '').trim();
+  const direct = process.env[key];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const target = key.trim().toUpperCase();
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.trim().toUpperCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
+function listDetectedSupabaseEnvKeyNames(): string[] {
+  return Object.keys(process.env)
+    .filter((k) => {
+      const upper = k.trim().toUpperCase();
+      return (
+        (upper.startsWith('SUPABASE_') || upper.startsWith('VITE_SUPABASE_')) &&
+        Boolean(String(process.env[k] || '').trim())
+      );
+    })
+    .map((k) => k.trim())
+    .sort();
+}
+
+function buildDirectDbUrlFromPassword(supabaseUrl: string, dbPassword: string): string {
+  const projectRef = extractSupabaseProjectRef(supabaseUrl);
+  if (!projectRef || !dbPassword) return '';
+  const url = new URL(`postgresql://postgres@db.${projectRef}.supabase.co:5432/postgres`);
+  url.password = dbPassword;
+  url.searchParams.set('sslmode', 'require');
+  return url.toString();
 }
 
 export function extractSupabaseProjectRef(supabaseUrl: string): string | null {
@@ -75,13 +134,29 @@ export function getCloudProjectEnvDiagnostics(): {
   serverSupabaseConfigured: boolean;
   ddlAutomationMethod: 'postgres-direct' | 'supabase-management-api' | 'none';
   missingEnvVars: string[];
+  detectedSupabaseEnvKeys: string[];
 } {
   const viteUrl = readEnv('VITE_SUPABASE_URL');
   const viteAnon = readEnv('VITE_SUPABASE_ANON_KEY') || readEnv('VITE_SUPABASE_PUBLISHABLE_KEY');
   const supabaseUrl = readEnv('SUPABASE_URL') || viteUrl;
   const serviceRoleKey = readEnv('SUPABASE_SERVICE_ROLE_KEY');
-  const dbUrl = readEnv('SUPABASE_DB_URL') || readEnv('DATABASE_URL');
-  const accessToken = readEnv('SUPABASE_ACCESS_TOKEN');
+  const dbPassword = readEnv('SUPABASE_DB_PASSWORD') || readEnv('POSTGRES_PASSWORD');
+  const dbUrl =
+    readEnv('SUPABASE_DB_URL') ||
+    readEnv('DATABASE_URL') ||
+    readEnv('POSTGRES_URL_NON_POOLING') ||
+    readEnv('POSTGRES_URL') ||
+    readEnv('SUPABASE_DATABASE_URL') ||
+    readEnv('SUPABASE_POSTGRES_URL') ||
+    buildDirectDbUrlFromPassword(supabaseUrl, dbPassword);
+  const accessToken =
+    readEnv('SUPABASE_TOKEN') ||
+    readEnv('SUPABASE_MANAGEMENT_TOKEN') ||
+    readEnv('SUPABASE_MANAGEMENT_API_TOKEN') ||
+    readEnv('SUPABASE_PERSONAL_ACCESS_TOKEN') ||
+    readEnv('SUPABASE_PAT') ||
+    readEnv('SUPABASE_API_TOKEN') ||
+    readEnv('SUPABASE_ACCESS_TOKEN');
 
   const browserSupabaseConfigured = Boolean(viteUrl && viteAnon);
   const serverSupabaseConfigured = Boolean(supabaseUrl && serviceRoleKey);
@@ -109,11 +184,16 @@ export function getCloudProjectEnvDiagnostics(): {
     serverSupabaseConfigured,
     ddlAutomationMethod,
     missingEnvVars: Array.from(new Set(missingEnvVars)),
+    detectedSupabaseEnvKeys: listDetectedSupabaseEnvKeyNames(),
   };
 }
 
 export async function readCloudProjectMigrationSql(): Promise<string> {
   return fs.readFile(MIGRATION_PATH, 'utf8');
+}
+
+export async function readCatalogueMigrationSql(): Promise<string> {
+  return fs.readFile(CATALOGUE_MIGRATION_PATH, 'utf8');
 }
 
 async function executeSqlViaPostgres(dbUrl: string, sql: string): Promise<void> {
@@ -126,6 +206,7 @@ async function executeSqlViaPostgres(dbUrl: string, sql: string): Promise<void> 
   await client.connect();
   try {
     await client.query(sql);
+    await client.query("NOTIFY pgrst, 'reload schema';");
   } finally {
     await client.end().catch(() => {});
   }
@@ -147,7 +228,7 @@ async function executeSqlViaManagementApi(
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ query: sql }),
+    body: JSON.stringify({ query: `${sql}\nNOTIFY pgrst, 'reload schema';` }),
     signal: AbortSignal.timeout(30_000),
   });
   if (!resp.ok) {
@@ -418,4 +499,197 @@ export async function ensureCloudProjectStorageProvisioned(): Promise<CloudProvi
   });
 
   return inFlightProvision;
+}
+
+async function inspectLiveCatalogueObjects(
+  supabaseUrl: string,
+  serviceRoleKey: string
+): Promise<{
+  tablesReady: Record<(typeof REQUIRED_CATALOGUE_TABLES)[number], boolean>;
+  storageBucketReady: boolean;
+}> {
+  const sb = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  const tablesReady: Record<(typeof REQUIRED_CATALOGUE_TABLES)[number], boolean> = {
+    catalogue_manufacturers: false,
+    catalogue_products: false,
+    catalogue_import_jobs: false,
+  };
+
+  for (const table of REQUIRED_CATALOGUE_TABLES) {
+    const { error } = await sb.from(table).select('id').limit(1);
+    tablesReady[table] = !error;
+  }
+
+  let storageBucketReady = false;
+  const { data: buckets, error: bucketErr } = await sb.storage.listBuckets();
+  if (!bucketErr && Array.isArray(buckets)) {
+    storageBucketReady = buckets.some(
+      (b) => b.id === CATALOGUE_IMAGES_BUCKET || b.name === CATALOGUE_IMAGES_BUCKET
+    );
+  }
+
+  return { tablesReady, storageBucketReady };
+}
+
+async function ensureCatalogueImagesBucket(
+  supabaseUrl: string,
+  serviceRoleKey: string
+): Promise<boolean> {
+  const sb = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { data: buckets, error: listErr } = await sb.storage.listBuckets();
+  if (listErr) {
+    throw new Error(`Unable to list Supabase Storage buckets: ${listErr.message}`);
+  }
+  const exists = Array.isArray(buckets)
+    ? buckets.some((b) => b.id === CATALOGUE_IMAGES_BUCKET || b.name === CATALOGUE_IMAGES_BUCKET)
+    : false;
+
+  if (!exists) {
+    const { error: createErr } = await sb.storage.createBucket(CATALOGUE_IMAGES_BUCKET, {
+      public: true,
+      fileSizeLimit: 5 * 1024 * 1024,
+      allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/gif'],
+    });
+    if (createErr && !/already exists/i.test(createErr.message)) {
+      throw new Error(
+        `Unable to create storage bucket "${CATALOGUE_IMAGES_BUCKET}": ${createErr.message}`
+      );
+    }
+  }
+  return true;
+}
+
+/**
+ * Ensures the central electrical catalogue schema (supabase/migrations/004_central_electrical_catalogue.sql)
+ * and public `catalogue-images` Storage bucket exist in Supabase.
+ * Automatically executes the additive SQL migration when SUPABASE_DB_URL / DATABASE_URL /
+ * SUPABASE_DB_PASSWORD or SUPABASE_ACCESS_TOKEN is present in server-side process.env.
+ */
+export async function ensureCatalogueSchemaProvisioned(): Promise<CatalogueSchemaProvisioningStatus> {
+  if (inFlightCatalogueSchemaProvision) return inFlightCatalogueSchemaProvision;
+
+  const task: Promise<CatalogueSchemaProvisioningStatus> = (async (): Promise<CatalogueSchemaProvisioningStatus> => {
+    const diag = getCloudProjectEnvDiagnostics();
+    const now = new Date().toISOString();
+    const migrationFile = 'supabase/migrations/004_central_electrical_catalogue.sql';
+
+    if (!diag.serverSupabaseConfigured) {
+      return {
+        configured: false,
+        provisioned: false,
+        ddlAutomationMethod: diag.ddlAutomationMethod,
+        tablesReady: {
+          catalogue_manufacturers: false,
+          catalogue_products: false,
+          catalogue_import_jobs: false,
+        },
+        storageBucketReady: false,
+        missingEnvVars: diag.missingEnvVars,
+        migrationFile,
+        appliedSql: false,
+        lastCheckedAt: now,
+        message: 'Server Supabase credentials (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) are not configured.',
+        error: null,
+      };
+    }
+
+    try {
+      const precheck = await inspectLiveCatalogueObjects(diag.supabaseUrl, diag.serviceRoleKey);
+      if (!precheck.storageBucketReady) {
+        await ensureCatalogueImagesBucket(diag.supabaseUrl, diag.serviceRoleKey);
+      }
+
+      const allTablesAlreadyReady = REQUIRED_CATALOGUE_TABLES.every((t) => precheck.tablesReady[t]);
+      let appliedSql = false;
+
+      if (!allTablesAlreadyReady) {
+        if (diag.ddlAutomationMethod === 'postgres-direct' && diag.dbUrl) {
+          const sql = await readCatalogueMigrationSql();
+          await executeSqlViaPostgres(diag.dbUrl, sql);
+          appliedSql = true;
+        } else if (diag.ddlAutomationMethod === 'supabase-management-api' && diag.accessToken) {
+          const sql = await readCatalogueMigrationSql();
+          await executeSqlViaManagementApi(diag.supabaseUrl, diag.accessToken, sql);
+          appliedSql = true;
+        } else {
+          const postBucket = await inspectLiveCatalogueObjects(diag.supabaseUrl, diag.serviceRoleKey);
+          return {
+            configured: true,
+            provisioned: false,
+            ddlAutomationMethod: 'none',
+            tablesReady: postBucket.tablesReady,
+            storageBucketReady: postBucket.storageBucketReady,
+            missingEnvVars: ['SUPABASE_DB_URL (or SUPABASE_ACCESS_TOKEN)'],
+            migrationFile,
+            appliedSql: false,
+            lastCheckedAt: new Date().toISOString(),
+            message:
+              'Supabase catalogue tables do not exist yet, and automatic SQL execution requires SUPABASE_DB_URL (or SUPABASE_DB_PASSWORD) or SUPABASE_ACCESS_TOKEN on the server.',
+            error: null,
+          };
+        }
+      }
+
+      let verified = await inspectLiveCatalogueObjects(diag.supabaseUrl, diag.serviceRoleKey);
+      if (appliedSql) {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const ready =
+            REQUIRED_CATALOGUE_TABLES.every((t) => verified.tablesReady[t]) &&
+            verified.storageBucketReady;
+          if (ready) break;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          verified = await inspectLiveCatalogueObjects(diag.supabaseUrl, diag.serviceRoleKey);
+        }
+      }
+      const provisioned =
+        REQUIRED_CATALOGUE_TABLES.every((t) => verified.tablesReady[t]) && verified.storageBucketReady;
+
+      return {
+        configured: true,
+        provisioned,
+        ddlAutomationMethod: diag.ddlAutomationMethod,
+        tablesReady: verified.tablesReady,
+        storageBucketReady: verified.storageBucketReady,
+        missingEnvVars: provisioned ? [] : diag.missingEnvVars,
+        migrationFile,
+        appliedSql,
+        lastCheckedAt: new Date().toISOString(),
+        message: provisioned
+          ? appliedSql
+            ? 'Applied supabase/migrations/004_central_electrical_catalogue.sql and verified all catalogue tables and Storage bucket.'
+            : 'Supabase catalogue tables and Storage bucket are active and verified.'
+          : 'Migration executed, but PostgREST has not yet confirmed all required catalogue tables.',
+        error: provisioned ? null : 'One or more catalogue tables could not be verified after DDL execution.',
+      };
+    } catch (err) {
+      const safeError = err instanceof Error ? err.message : 'Catalogue schema provisioning failed.';
+      return {
+        configured: true,
+        provisioned: false,
+        ddlAutomationMethod: diag.ddlAutomationMethod,
+        tablesReady: {
+          catalogue_manufacturers: false,
+          catalogue_products: false,
+          catalogue_import_jobs: false,
+        },
+        storageBucketReady: false,
+        missingEnvVars: diag.missingEnvVars,
+        migrationFile,
+        appliedSql: false,
+        lastCheckedAt: new Date().toISOString(),
+        message: 'Automatic Supabase catalogue schema provisioning encountered an error.',
+        error: safeError,
+      };
+    }
+  })().finally(() => {
+    inFlightCatalogueSchemaProvision = null;
+  });
+
+  inFlightCatalogueSchemaProvision = task;
+  return task;
 }

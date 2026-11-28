@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { Client as PgClient } from 'pg';
+import {
+  ensureCatalogueSchemaProvisioned,
+  getCloudProjectEnvDiagnostics,
+} from './supabaseProjectProvisioner';
 import type {
   CatalogueCategory,
   CatalogueImportErrorRecord,
@@ -26,12 +29,6 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const SNAPSHOT_FILE = path.join(DATA_DIR, 'catalogue-snapshot.json');
 const IMPORT_STATE_FILE = path.join(DATA_DIR, 'cauvery-import-state.json');
 const IMAGES_DIR = path.join(DATA_DIR, 'catalogue-images');
-const CATALOGUE_MIGRATION_FILE = path.resolve(
-  process.cwd(),
-  'supabase',
-  'migrations',
-  '004_central_electrical_catalogue.sql'
-);
 
 export const SAFE_IMAGE_FILENAME_RE = /^[a-f0-9]{16,64}\.(jpg|jpeg|png|webp|gif)$/i;
 
@@ -1482,6 +1479,7 @@ export interface CatalogueSupabaseDiagnostics {
     missingImageRefs: number;
     localImageFilesOnDisk: number;
   };
+  ddlAutomationMethod: 'postgres-direct' | 'supabase-management-api' | 'none';
   checkedAt: string;
 }
 
@@ -1561,6 +1559,7 @@ export async function getCatalogueSupabaseDiagnostics(): Promise<CatalogueSupaba
       missingImageRefs,
       localImageFilesOnDisk,
     },
+    ddlAutomationMethod: getCloudProjectEnvDiagnostics().ddlAutomationMethod,
     checkedAt: new Date().toISOString(),
   };
 
@@ -1927,66 +1926,24 @@ export async function migrateLocalCatalogueToSupabase(
     products: updatedProducts,
   });
 
-  // 4c. Ensure catalogue tables exist (auto-apply 004_central_electrical_catalogue.sql if DDL creds exist)
-  const tableCheck = await sb.from('catalogue_manufacturers').select('id').limit(1);
-  if (tableCheck.error) {
-    const dbUrl = (process.env.SUPABASE_DB_URL || process.env.DATABASE_URL || '').trim();
-    const accessToken = (process.env.SUPABASE_ACCESS_TOKEN || '').trim();
-    const sbUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-    let provisionedSql = false;
-    try {
-      const migrationSql = await fs.readFile(CATALOGUE_MIGRATION_FILE, 'utf8');
-      if (dbUrl) {
-        const isLocalHost = /localhost|127\.0\.0\.1/i.test(dbUrl);
-        const pgClient = new PgClient({
-          connectionString: dbUrl,
-          ssl: isLocalHost ? false : { rejectUnauthorized: false },
-          connectionTimeoutMillis: 15_000,
-        });
-        await pgClient.connect();
-        try {
-          await pgClient.query(migrationSql);
-          await pgClient.query("NOTIFY pgrst, 'reload schema';");
-          provisionedSql = true;
-        } finally {
-          await pgClient.end().catch(() => {});
-        }
-      } else if (accessToken && sbUrl) {
-        const match = new URL(sbUrl).hostname.match(/^([a-z0-9-]{6,40})\.supabase\.(co|in|net)$/i);
-        if (match?.[1]) {
-          const resp = await fetch(
-            `https://api.supabase.com/v1/projects/${encodeURIComponent(match[1])}/database/query`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ query: `${migrationSql}\nNOTIFY pgrst, 'reload schema';` }),
-              signal: AbortSignal.timeout(30_000),
-            }
-          );
-          if (resp.ok) provisionedSql = true;
-        }
-      }
-    } catch {
-      // Fall through to honest missing-schema error below
-    }
-
-    if (!provisionedSql) {
-      return {
-        ok: false,
-        manufacturersUpserted: 0,
-        productsUpserted: 0,
-        imagesUploadedToStorage,
-        imagesAlreadyInStorage,
-        imagesFailed,
-        verifiedProductsInDb: 0,
-        verifiedManufacturersInDb: 0,
-        error:
-          'Supabase catalogue tables (catalogue_manufacturers, catalogue_products, catalogue_import_jobs) have not been created yet. All product images have been uploaded to Supabase Storage; run supabase/migrations/004_central_electrical_catalogue.sql in the Supabase SQL Editor (or provide SUPABASE_DB_URL / SUPABASE_ACCESS_TOKEN) and re-run migration.',
-      };
-    }
+  // 4c. Ensure catalogue tables exist via the central Supabase provisioner
+  //     (applies supabase/migrations/004_central_electrical_catalogue.sql automatically when DDL credentials exist)
+  const schemaStatus = await ensureCatalogueSchemaProvisioned();
+  if (!schemaStatus.provisioned) {
+    return {
+      ok: false,
+      manufacturersUpserted: 0,
+      productsUpserted: 0,
+      imagesUploadedToStorage,
+      imagesAlreadyInStorage,
+      imagesFailed,
+      verifiedProductsInDb: 0,
+      verifiedManufacturersInDb: 0,
+      error:
+        schemaStatus.error ||
+        schemaStatus.message ||
+        'Supabase catalogue tables (catalogue_manufacturers, catalogue_products, catalogue_import_jobs) have not been created yet. Run supabase/migrations/004_central_electrical_catalogue.sql in the Supabase SQL Editor or provide SUPABASE_DB_URL / SUPABASE_ACCESS_TOKEN.',
+    };
   }
 
   // 5. Upsert all manufacturers and products into Supabase PostgreSQL
@@ -2125,9 +2082,7 @@ export async function ensureCatalogueMigratedToSupabaseOnStartup(): Promise<Cata
       return catalogueMigrationTracker;
     }
 
-    const hasDdlCreds = Boolean(
-      (process.env.SUPABASE_DB_URL || process.env.DATABASE_URL || process.env.SUPABASE_ACCESS_TOKEN || '').trim()
-    );
+    const hasDdlCreds = diag.ddlAutomationMethod !== 'none';
     const tablesExist =
       diag.tables.catalogue_products.exists && diag.tables.catalogue_manufacturers.exists;
 

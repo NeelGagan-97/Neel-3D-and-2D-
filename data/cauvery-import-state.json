@@ -11,11 +11,11 @@
   "skippedDuplicatesCount": 0,
   "failedCount": 0,
   "manufacturersCount": 42,
-  "imagesUploadedCount": 0,
+  "imagesUploadedCount": 4335,
   "imagesFailedCount": 0,
-  "storageBackend": "local-store",
+  "storageBackend": "supabase",
   "errors": [],
   "startedAt": "2026-11-27T19:13:53.729Z",
-  "updatedAt": "2026-11-27T19:14:04.501Z",
-  "completedAt": "2026-11-27T19:14:04.501Z"
+  "updatedAt": "2026-11-28T12:04:45.037Z",
+  "completedAt": "2026-11-28T12:04:45.037Z"
 }
