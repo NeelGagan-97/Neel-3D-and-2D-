@@ -43,6 +43,9 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const AI_DRAWING_MODEL = 'gemini-4-hydrogen';
 const AI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const DEFAULT_KIMI_VISION_MODEL = 'moonshot-v1-32k-vision-preview';
+const DEFAULT_KIMI_API_BASE_URL = 'https://api.moonshot.ai/v1';
+const AI_PROVIDER_TIMEOUT_MS = 90_000;
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded raster limit
 const MAX_SAMPLE_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB per symbol sample
 const MAX_SYMBOLS_PER_REQUEST = 80;
@@ -61,8 +64,10 @@ function extractProviderErrorStatus(err: unknown): number {
     const msg = typeof (err as { message?: unknown }).message === 'string'
       ? (err as { message: string }).message
       : '';
+    if (/\b504\b|TIMEOUT|timed out|AbortError/i.test(msg)) return 504;
     if (/\b503\b|UNAVAILABLE|overloaded|high demand/i.test(msg)) return 503;
     if (/\b429\b|RESOURCE_EXHAUSTED|rate limit/i.test(msg)) return 429;
+    if (/\b401\b|UNAUTHENTICATED|invalid_api_key|incorrect api key/i.test(msg)) return 401;
     if (/\b403\b|PERMISSION_DENIED/i.test(msg)) return 403;
     if (/\b400\b|INVALID_ARGUMENT|API_KEY_INVALID/i.test(msg)) return 400;
   }
@@ -75,6 +80,25 @@ function isRetryableProviderStatus(status: number): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
+          (timeoutErr as Error & { status?: number; code?: string }).status = 504;
+          (timeoutErr as Error & { status?: number; code?: string }).code = 'AI_TIMEOUT';
+          reject(timeoutErr);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function runWithTransientRetry<T>(
@@ -108,6 +132,403 @@ function getConfiguredGeminiApiKey(): string | null {
     return null;
   }
   return raw;
+}
+
+function isSafeHttpsExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface KimiProviderConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+function getConfiguredKimiConfig(): KimiProviderConfig | null {
+  const raw = (process.env.KIMI_API_KEY || process.env.MOONSHOT_API_KEY || '').trim();
+  if (!raw || raw === 'MY_KIMI_API_KEY' || raw.length < 10) {
+    return null;
+  }
+  const rawBase = (process.env.KIMI_API_BASE_URL || DEFAULT_KIMI_API_BASE_URL).trim().replace(/\/+$/, '');
+  const baseUrl = isSafeHttpsExternalUrl(rawBase) ? rawBase : DEFAULT_KIMI_API_BASE_URL;
+  const model = (process.env.KIMI_VISION_MODEL || DEFAULT_KIMI_VISION_MODEL).trim() || DEFAULT_KIMI_VISION_MODEL;
+  return { apiKey: raw, baseUrl, model };
+}
+
+export interface ResolvedAiDrawingProvider {
+  configured: boolean;
+  provider: 'gemini' | 'kimi' | 'none';
+  availableProviders: Array<'gemini' | 'kimi'>;
+  model: string;
+  geminiApiKey: string | null;
+  kimiConfig: KimiProviderConfig | null;
+}
+
+export function resolveAiDrawingProvider(): ResolvedAiDrawingProvider {
+  const geminiApiKey = getConfiguredGeminiApiKey();
+  const kimiConfig = getConfiguredKimiConfig();
+  const availableProviders: Array<'gemini' | 'kimi'> = [];
+  if (geminiApiKey) availableProviders.push('gemini');
+  if (kimiConfig) availableProviders.push('kimi');
+
+  const preferred = (process.env.AI_DRAWING_PROVIDER || 'auto').trim().toLowerCase();
+
+  if (preferred === 'kimi') {
+    if (kimiConfig) {
+      return {
+        configured: true,
+        provider: 'kimi',
+        availableProviders,
+        model: kimiConfig.model,
+        geminiApiKey,
+        kimiConfig,
+      };
+    }
+    return {
+      configured: false,
+      provider: 'none',
+      availableProviders,
+      model: (process.env.KIMI_VISION_MODEL || DEFAULT_KIMI_VISION_MODEL).trim() || DEFAULT_KIMI_VISION_MODEL,
+      geminiApiKey,
+      kimiConfig,
+    };
+  }
+
+  if (preferred === 'gemini') {
+    if (geminiApiKey) {
+      return {
+        configured: true,
+        provider: 'gemini',
+        availableProviders,
+        model: AI_DRAWING_MODEL,
+        geminiApiKey,
+        kimiConfig,
+      };
+    }
+    return {
+      configured: false,
+      provider: 'none',
+      availableProviders,
+      model: AI_DRAWING_MODEL,
+      geminiApiKey,
+      kimiConfig,
+    };
+  }
+
+  // auto mode: prefer Gemini when configured, or Kimi when Kimi is the configured provider
+  if (geminiApiKey) {
+    return {
+      configured: true,
+      provider: 'gemini',
+      availableProviders,
+      model: AI_DRAWING_MODEL,
+      geminiApiKey,
+      kimiConfig,
+    };
+  }
+  if (kimiConfig) {
+    return {
+      configured: true,
+      provider: 'kimi',
+      availableProviders,
+      model: kimiConfig.model,
+      geminiApiKey,
+      kimiConfig,
+    };
+  }
+
+  return {
+    configured: false,
+    provider: 'none',
+    availableProviders,
+    model: AI_DRAWING_MODEL,
+    geminiApiKey: null,
+    kimiConfig: null,
+  };
+}
+
+function extractJsonObjectFromText(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced && fenced[1]) {
+      return JSON.parse(fenced[1].trim());
+    }
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error('Malformed JSON output from vision model.');
+  }
+}
+
+async function invokeKimiVisionAnalysis(
+  kimi: KimiProviderConfig,
+  promptText: string,
+  mimeType: 'image/png' | 'image/jpeg',
+  cleanBase64: string,
+  sampleImages: Array<{ id: string; code: string; name: string; base64: string; mime: 'image/png' | 'image/jpeg' }>
+): Promise<string> {
+  const contentParts: Array<Record<string, unknown>> = [
+    {
+      type: 'text',
+      text:
+        promptText +
+        '\n\nRETURN ONLY VALID RAW JSON matching keys: summary, warnings, titleBlock, legendEntries, walls, rooms, openings, columns, staircases, furniture, symbols, wiringPaths, dimensions, textLabels. Do not wrap in prose.',
+    },
+    {
+      type: 'image_url',
+      image_url: {
+        url: `data:${mimeType};base64,${cleanBase64}`,
+      },
+    },
+  ];
+
+  for (const sym of sampleImages) {
+    contentParts.push({
+      type: 'text',
+      text: `Reference symbol image for id="${sym.id}", code="${sym.code}", name="${sym.name}":`,
+    });
+    contentParts.push({
+      type: 'image_url',
+      image_url: {
+        url: `data:${sym.mime};base64,${sym.base64}`,
+      },
+    });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AI_PROVIDER_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${kimi.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${kimi.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: kimi.model,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a precision CAD and MEP architectural drawing extractor. Return strictly valid JSON with normalized coordinates in [0, 1].',
+          },
+          {
+            role: 'user',
+            content: contentParts,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const err = new Error(`Kimi Vision API returned HTTP ${res.status}`);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
+    }
+
+    const payload = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
+    };
+    const msgContent = payload.choices?.[0]?.message?.content;
+    if (typeof msgContent === 'string') return msgContent;
+    if (Array.isArray(msgContent)) {
+      return msgContent.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('\n');
+    }
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyProviderLiveConnection(
+  resolved: ResolvedAiDrawingProvider
+): Promise<{ ok: boolean; statusCode: string; httpStatus: number; message: string }> {
+  if (!resolved.configured || resolved.provider === 'none') {
+    return {
+      ok: false,
+      statusCode: 'AI_NOT_CONFIGURED',
+      httpStatus: 503,
+      message:
+        'No server Vision AI API key is configured. Configure GEMINI_API_KEY or KIMI_API_KEY on the server environment to enable automatic AI drawing analysis.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    if (resolved.provider === 'kimi' && resolved.kimiConfig) {
+      const res = await fetch(`${resolved.kimiConfig.baseUrl}/models`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${resolved.kimiConfig.apiKey}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        return {
+          ok: true,
+          statusCode: 'READY',
+          httpStatus: 200,
+          message: `Kimi Vision AI (${resolved.model}) connection verified and ready.`,
+        };
+      }
+      if (res.status === 401) {
+        return {
+          ok: false,
+          statusCode: 'AI_AUTH_FAILED',
+          httpStatus: 401,
+          message: 'Kimi API key authentication failed (HTTP 401). Check KIMI_API_KEY on the server.',
+        };
+      }
+      if (res.status === 403) {
+        return {
+          ok: false,
+          statusCode: 'AI_PERMISSION_DENIED',
+          httpStatus: 403,
+          message: 'Kimi API key lacks required model permissions (HTTP 403).',
+        };
+      }
+      return {
+        ok: false,
+        statusCode: 'AI_PROVIDER_ERROR',
+        httpStatus: 502,
+        message: `Kimi Vision API returned HTTP ${res.status} during connection verification.`,
+      };
+    }
+
+    if (resolved.provider === 'gemini' && resolved.geminiApiKey) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(AI_DRAWING_MODEL)}`,
+        {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': resolved.geminiApiKey,
+            'User-Agent': 'aistudio-build',
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        }
+      );
+      if (res.ok) {
+        return {
+          ok: true,
+          statusCode: 'READY',
+          httpStatus: 200,
+          message: `Vision AI (${resolved.model}) connection verified and ready.`,
+        };
+      }
+      if (res.status === 400 || res.status === 401) {
+        return {
+          ok: false,
+          statusCode: 'AI_AUTH_FAILED',
+          httpStatus: 401,
+          message: 'Gemini API key authentication failed. Verify GEMINI_API_KEY in server secrets.',
+        };
+      }
+      if (res.status === 403) {
+        return {
+          ok: false,
+          statusCode: 'AI_PERMISSION_DENIED',
+          httpStatus: 403,
+          message: 'Gemini API key permission denied (HTTP 403). Verify key access and billing.',
+        };
+      }
+      return {
+        ok: false,
+        statusCode: 'AI_PROVIDER_ERROR',
+        httpStatus: 502,
+        message: `Gemini API returned HTTP ${res.status} during connection verification.`,
+      };
+    }
+
+    return {
+      ok: false,
+      statusCode: 'AI_NOT_CONFIGURED',
+      httpStatus: 503,
+      message: 'Vision AI provider is not configured on the server.',
+    };
+  } catch {
+    return {
+      ok: false,
+      statusCode: 'AI_PROVIDER_ERROR',
+      httpStatus: 502,
+      message: 'Timed out or could not reach the upstream Vision AI provider during verification.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function applyAiDrawingCorsHeaders(req: Request, res: Response): void {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const allowListRaw = (process.env.ALLOWED_CORS_ORIGINS || '').trim();
+  const appUrlOrigin = (() => {
+    try {
+      return process.env.APP_URL ? new URL(process.env.APP_URL).origin : '';
+    } catch {
+      return '';
+    }
+  })();
+
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization');
+  res.setHeader('Access-Control-Max-Age', '86400');
+
+  if (!origin) return;
+
+  if (allowListRaw === '*') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return;
+  }
+
+  const allowedOrigins = new Set(
+    allowListRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  if (appUrlOrigin) allowedOrigins.add(appUrlOrigin);
+
+  const reqHost = req.headers.host || '';
+  const sameOriginHttp = reqHost ? `http://${reqHost}` : '';
+  const sameOriginHttps = reqHost ? `https://${reqHost}` : '';
+  if (sameOriginHttp) allowedOrigins.add(sameOriginHttp);
+  if (sameOriginHttps) allowedOrigins.add(sameOriginHttps);
+
+  if (allowedOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
 }
 
 function isAllowedRasterMime(mime: unknown): mime is 'image/png' | 'image/jpeg' {
@@ -584,16 +1005,55 @@ function buildAnalysisPrompt(
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '38mb' }));
 
-  app.get('/api/ai-drawing/status', (_req: Request, res: Response) => {
-    const apiKey = getConfiguredGeminiApiKey();
+  app.use('/api/ai-drawing', (req: Request, res: Response, next) => {
+    applyAiDrawingCorsHeaders(req, res);
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/ai-drawing/status', async (req: Request, res: Response) => {
+    const resolved = resolveAiDrawingProvider();
+    const shouldVerify = req.query.verify === 'true' || req.query.verify === '1';
+
+    if (shouldVerify) {
+      const check = await verifyProviderLiveConnection(resolved);
+      res.status(check.ok ? 200 : check.httpStatus).json({
+        configured: resolved.configured && check.ok,
+        provider: resolved.provider,
+        availableProviders: resolved.availableProviders,
+        model: resolved.model,
+        statusCode: check.statusCode,
+        verified: true,
+        message: check.message,
+      });
+      return;
+    }
+
     res.json({
-      configured: Boolean(apiKey),
-      model: AI_DRAWING_MODEL,
-      message: apiKey
-        ? 'Vision AI analysis is configured and ready.'
-        : 'Server GEMINI_API_KEY is not configured. Upload, PDF preview, symbol mapping, manual review, and calibration remain available; configure GEMINI_API_KEY on the server to run automatic AI drawing analysis.',
+      configured: resolved.configured,
+      provider: resolved.provider,
+      availableProviders: resolved.availableProviders,
+      model: resolved.model,
+      statusCode: resolved.configured ? 'READY' : 'AI_NOT_CONFIGURED',
+      message: resolved.configured
+        ? resolved.provider === 'kimi'
+          ? `Kimi Vision AI (${resolved.model}) is configured and ready.`
+          : 'Vision AI analysis is configured and ready.'
+        : 'Server Vision AI key (GEMINI_API_KEY or KIMI_API_KEY) is not configured. Upload, PDF preview, symbol mapping, manual review, and calibration remain available; configure GEMINI_API_KEY or KIMI_API_KEY on the server to run automatic AI drawing analysis.',
+    });
+  });
+
+  app.all('/api/ai-drawing/status', (req: Request, res: Response) => {
+    res.setHeader('Allow', 'GET, OPTIONS');
+    res.status(405).json({
+      ok: false,
+      code: 'AI_METHOD_NOT_ALLOWED',
+      error: `HTTP ${req.method} is not allowed on /api/ai-drawing/status. Use GET.`,
     });
   });
 
@@ -703,69 +1163,127 @@ export function createApp() {
 
       // Check API key ONLY after validating inputs so bad payloads return 400 cleanly
       // and missing server configuration returns a truthful 503 (never fake AI data).
-      const apiKey = getConfiguredGeminiApiKey();
-      if (!apiKey) {
+      const resolved = resolveAiDrawingProvider();
+      if (!resolved.configured || resolved.provider === 'none') {
         res.status(503).json({
           ok: false,
           code: 'AI_NOT_CONFIGURED',
           error:
-            'Automatic AI drawing analysis requires GEMINI_API_KEY to be configured on the server environment. You can still calibrate scale and trace or place objects manually in the review editor.',
+            'Automatic AI drawing analysis requires GEMINI_API_KEY or KIMI_API_KEY to be configured on the server environment. You can still calibrate scale and trace or place objects manually in the review editor.',
         });
         return;
       }
 
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: { 'User-Agent': 'aistudio-build' },
-        },
-      });
-
       const sanitizedVectorContext = sanitizeVectorContext(body.vectorContext);
+      const promptText = buildAnalysisPrompt(metadata, sanitizedSymbols, sanitizedVectorContext);
+      const sampleImageRefs = sanitizedSymbols
+        .filter((s): s is typeof s & { sampleBase64: string; sampleMime: 'image/png' | 'image/jpeg' } =>
+          Boolean(s.sampleBase64 && s.sampleMime)
+        )
+        .map((s) => ({
+          id: s.id,
+          code: s.code,
+          name: s.name,
+          base64: s.sampleBase64,
+          mime: s.sampleMime,
+        }));
 
-      const parts: Part[] = [
-        { text: buildAnalysisPrompt(metadata, sanitizedSymbols, sanitizedVectorContext) },
-        {
-          inlineData: {
-            mimeType,
-            data: mainImgCheck.cleanBase64,
+      const buildGeminiAttempts = () => {
+        if (!resolved.geminiApiKey) return [];
+        const ai = new GoogleGenAI({
+          apiKey: resolved.geminiApiKey,
+          httpOptions: {
+            headers: { 'User-Agent': 'aistudio-build' },
           },
-        },
-      ];
-
-      for (const sym of sanitizedSymbols) {
-        if (sym.sampleBase64 && sym.sampleMime) {
+        });
+        const parts: Part[] = [
+          { text: promptText },
+          {
+            inlineData: {
+              mimeType,
+              data: mainImgCheck.cleanBase64,
+            },
+          },
+        ];
+        for (const sym of sampleImageRefs) {
           parts.push({
             text: `Reference symbol image for id="${sym.id}", code="${sym.code}", name="${sym.name}":`,
           });
           parts.push({
             inlineData: {
-              mimeType: sym.sampleMime,
-              data: sym.sampleBase64,
+              mimeType: sym.mime,
+              data: sym.base64,
             },
           });
         }
-      }
+        const invokeGemini = (modelName: string, thinkingLevel?: ThinkingLevel) =>
+          withTimeout(
+            ai.models
+              .generateContent({
+                model: modelName,
+                contents: [{ role: 'user', parts }],
+                config: {
+                  responseMimeType: 'application/json',
+                  responseSchema: ANALYSIS_RESPONSE_SCHEMA,
+                  ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+                },
+              })
+              .then((r) => ({ text: r.text || '', provider: 'gemini' as const })),
+            AI_PROVIDER_TIMEOUT_MS,
+            modelName
+          );
+        return [
+          { label: AI_DRAWING_MODEL, run: () => invokeGemini(AI_DRAWING_MODEL, ThinkingLevel.HIGH) },
+          { label: AI_DRAWING_MODEL, run: () => invokeGemini(AI_DRAWING_MODEL, ThinkingLevel.MEDIUM) },
+          { label: AI_FALLBACK_MODEL, run: () => invokeGemini(AI_FALLBACK_MODEL) },
+        ];
+      };
 
-      const invokeModel = (modelName: string, thinkingLevel?: ThinkingLevel) =>
-        ai.models.generateContent({
-          model: modelName,
-          contents: [{ role: 'user', parts }],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: ANALYSIS_RESPONSE_SCHEMA,
-            ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+      const buildKimiAttempts = () => {
+        if (!resolved.kimiConfig) return [];
+        const kimiCfg = resolved.kimiConfig;
+        return [
+          {
+            label: kimiCfg.model,
+            run: async () => ({
+              text: await invokeKimiVisionAnalysis(
+                kimiCfg,
+                promptText,
+                mimeType,
+                mainImgCheck.cleanBase64,
+                sampleImageRefs
+              ),
+              provider: 'kimi' as const,
+            }),
           },
-        });
+          {
+            label: kimiCfg.model,
+            run: async () => ({
+              text: await invokeKimiVisionAnalysis(
+                kimiCfg,
+                promptText,
+                mimeType,
+                mainImgCheck.cleanBase64,
+                sampleImageRefs
+              ),
+              provider: 'kimi' as const,
+            }),
+          },
+        ];
+      };
 
-      const { result: response, label: usedModel } = await runWithTransientRetry([
-        { label: AI_DRAWING_MODEL, run: () => invokeModel(AI_DRAWING_MODEL, ThinkingLevel.HIGH) },
-        { label: AI_DRAWING_MODEL, run: () => invokeModel(AI_DRAWING_MODEL, ThinkingLevel.MEDIUM) },
-        { label: AI_FALLBACK_MODEL, run: () => invokeModel(AI_FALLBACK_MODEL) },
-      ]);
+      const attempts: Array<{
+        label: string;
+        run: () => Promise<{ text: string; provider: 'gemini' | 'kimi' }>;
+      }> =
+        resolved.provider === 'kimi'
+          ? [...buildKimiAttempts(), ...buildGeminiAttempts()]
+          : [...buildGeminiAttempts(), ...buildKimiAttempts()];
 
-      const rawText = response.text;
-      if (!rawText) {
+      const { result: providerOutcome, label: usedModel } = await runWithTransientRetry(attempts);
+
+      const rawText = providerOutcome.text;
+      if (!rawText || !rawText.trim()) {
         res.status(502).json({
           ok: false,
           code: 'AI_EMPTY_RESPONSE',
@@ -776,7 +1294,7 @@ export function createApp() {
 
       let parsed: unknown;
       try {
-        parsed = JSON.parse(rawText);
+        parsed = extractJsonObjectFromText(rawText);
       } catch {
         res.status(502).json({
           ok: false,
@@ -788,6 +1306,7 @@ export function createApp() {
 
       res.json({
         ok: true,
+        provider: providerOutcome.provider,
         model: usedModel,
         analyzedAt: new Date().toISOString(),
         rawAnalysis: parsed,
@@ -795,31 +1314,43 @@ export function createApp() {
     } catch (err: unknown) {
       const status = extractProviderErrorStatus(err);
       const safeStatus =
-        status === 503
-          ? 503
-          : status === 429
-            ? 429
-            : status === 403
-              ? 403
-              : status >= 400 && status < 500
-                ? 400
-                : 502;
+        status === 504
+          ? 504
+          : status === 503
+            ? 503
+            : status === 429
+              ? 429
+              : status === 401
+                ? 401
+                : status === 403
+                  ? 403
+                  : status >= 400 && status < 500
+                    ? 400
+                    : 502;
       const code =
-        safeStatus === 503
-          ? 'AI_SERVICE_UNAVAILABLE'
-          : safeStatus === 429
-            ? 'AI_RATE_LIMITED'
-            : safeStatus === 403
-              ? 'AI_PERMISSION_DENIED'
-              : 'AI_PROVIDER_ERROR';
+        safeStatus === 504
+          ? 'AI_TIMEOUT'
+          : safeStatus === 503
+            ? 'AI_SERVICE_UNAVAILABLE'
+            : safeStatus === 429
+              ? 'AI_RATE_LIMITED'
+              : safeStatus === 401
+                ? 'AI_AUTH_FAILED'
+                : safeStatus === 403
+                  ? 'AI_PERMISSION_DENIED'
+                  : 'AI_PROVIDER_ERROR';
       const errMessage =
-        safeStatus === 503
-          ? 'The AI vision service is temporarily experiencing high demand (503). Automatic retries were attempted — please wait a few seconds and try again, or proceed to manual calibration and tracing.'
-          : safeStatus === 429
-            ? 'AI vision provider rate limit reached (429). Please wait a moment and try again.'
-            : safeStatus === 403
-              ? 'AI vision API key permission denied (403). Please verify your API key in Settings > Secrets.'
-              : 'AI drawing analysis failed while contacting the vision provider. Please retry or crop the drawing region and try again.';
+        safeStatus === 504
+          ? 'The AI vision request timed out (504). Try cropping the drawing more tightly or retry.'
+          : safeStatus === 503
+            ? 'The AI vision service is temporarily experiencing high demand (503). Automatic retries were attempted — please wait a few seconds and try again, or proceed to manual calibration and tracing.'
+            : safeStatus === 429
+              ? 'AI vision provider rate limit reached (429). Please wait a moment and try again.'
+              : safeStatus === 401
+                ? 'AI vision API key authentication failed (401). Verify GEMINI_API_KEY or KIMI_API_KEY on the server.'
+                : safeStatus === 403
+                  ? 'AI vision API key permission denied (403). Verify your server API key permissions.'
+                  : 'AI drawing analysis failed while contacting the vision provider. Please retry or crop the drawing region and try again.';
       console.error('[ai-drawing/analyze] provider error status:', status);
       res.status(safeStatus).json({
         ok: false,
@@ -827,6 +1358,149 @@ export function createApp() {
         error: errMessage,
       });
     }
+  });
+
+  app.all('/api/ai-drawing/analyze', (req: Request, res: Response) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    res.status(405).json({
+      ok: false,
+      code: 'AI_METHOD_NOT_ALLOWED',
+      error: `HTTP ${req.method} is not allowed on /api/ai-drawing/analyze. Use POST with Content-Type: application/json.`,
+    });
+  });
+
+  // ─── Local, API-Free Intelligent Architectural Conversion Endpoints ───────────────────
+  const LOCAL_CONVERTER_SCRIPT = path.resolve(__dirname, 'scripts', 'local_architectural_converter.py');
+  const MAX_LOCAL_UPLOAD_BYTES = 25 * 1024 * 1024;
+  const ALLOWED_LOCAL_EXT_RE = /^\.(jpe?g|png|bmp|tiff?|webp|gif|heic|heif|pdf|svg|eps|ps|dwg|dxf|dwfx?|dgn|plt|hpgl|hpg|ifc|rvt)$/i;
+  const ALLOWED_LOCAL_UNITS = new Set(['mm', 'cm', 'm', 'in', 'ft']);
+
+  app.use('/api/local-importer', (req: Request, res: Response, next) => {
+    applyAiDrawingCorsHeaders(req, res);
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/local-importer/capabilities', async (_req: Request, res: Response) => {
+    try {
+      const { stdout } = await execFileAsync('python3', [LOCAL_CONVERTER_SCRIPT, 'capabilities'], {
+        timeout: 10_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(stdout.trim());
+      res.json(parsed);
+    } catch (err: unknown) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Local architectural conversion engine is unavailable.',
+      });
+    }
+  });
+
+  async function handleLocalImporterRequest(
+    mode: 'inspect' | 'convert',
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    let tempDir: string | null = null;
+    try {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ ok: false, code: 'INVALID_REQUEST', error: 'Request body must be JSON.' });
+        return;
+      }
+
+      const rawName = sanitizeText(body.fileName, 180);
+      const safeOriginalName = path.basename(rawName || 'drawing.bin');
+      const ext = path.extname(safeOriginalName).toLowerCase();
+      const rawBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64.trim() : '';
+      if (!rawBase64) {
+        res.status(400).json({ ok: false, code: 'MISSING_FILE', error: 'Uploaded file data is missing.' });
+        return;
+      }
+
+      const cleanedB64 = rawBase64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+      const approxBytes = Math.floor((cleanedB64.length * 3) / 4);
+      if (approxBytes <= 0 || approxBytes > MAX_LOCAL_UPLOAD_BYTES) {
+        res.status(400).json({
+          ok: false,
+          code: 'FILE_TOO_LARGE',
+          error: `Uploaded file must be between 1 byte and ${Math.round(MAX_LOCAL_UPLOAD_BYTES / (1024 * 1024))} MB.`,
+        });
+        return;
+      }
+
+      const fileBuffer = Buffer.from(cleanedB64, 'base64');
+      if (fileBuffer.byteLength <= 0 || fileBuffer.byteLength > MAX_LOCAL_UPLOAD_BYTES) {
+        res.status(400).json({ ok: false, code: 'INVALID_FILE', error: 'Uploaded file payload is empty or oversized.' });
+        return;
+      }
+
+      const pageNumber = Math.max(1, Math.min(200, Math.floor(Number(body.pageNumber) || 1)));
+      const rawUnit = typeof body.defaultUnit === 'string' ? body.defaultUnit.trim().toLowerCase() : 'm';
+      const defaultUnit = ALLOWED_LOCAL_UNITS.has(rawUnit) ? rawUnit : 'm';
+
+      // Safe isolated temp file using fixed name + validated extension (zero user path interpolation)
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bs-local-imp-'));
+      const safeExt = ALLOWED_LOCAL_EXT_RE.test(ext) ? ext : '.bin';
+      const inputPath = path.resolve(tempDir, `input${safeExt}`);
+      if (!inputPath.startsWith(tempDir + path.sep)) {
+        res.status(400).json({ ok: false, code: 'INVALID_PATH', error: 'Invalid upload filename.' });
+        return;
+      }
+      await fs.writeFile(inputPath, fileBuffer);
+
+      const { stdout } = await execFileAsync(
+        'python3',
+        [LOCAL_CONVERTER_SCRIPT, mode, inputPath, safeOriginalName, String(pageNumber), defaultUnit],
+        {
+          timeout: mode === 'convert' ? 50_000 : 25_000,
+          maxBuffer: 42 * 1024 * 1024,
+        }
+      );
+
+      const result = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      if (!result.ok) {
+        const code = String(result.code || 'CONVERSION_FAILED');
+        const status =
+          code === 'UNSUPPORTED_FORMAT' ||
+          code.startsWith('TOOLING_UNAVAILABLE') ||
+          code === 'DGN_UNSUPPORTED_VERSION' ||
+          code === 'DWF_INCOMPATIBLE'
+            ? 422
+            : 400;
+        res.status(status).json(result);
+        return;
+      }
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error && err.message.includes('ETIMEDOUT')
+          ? 'Local drawing conversion timed out. Try a smaller page or lower-resolution export.'
+          : 'Failed to process uploaded drawing with the local conversion engine.';
+      res.status(500).json({
+        ok: false,
+        code: 'LOCAL_ENGINE_ERROR',
+        error: msg,
+        suggestions: ['DXF (.dxf)', 'PDF (.pdf)', 'SVG (.svg)', 'PNG (.png)', 'JPG (.jpg)', 'IFC (.ifc)'],
+      });
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  app.post('/api/local-importer/inspect', (req: Request, res: Response) => {
+    void handleLocalImporterRequest('inspect', req, res);
+  });
+
+  app.post('/api/local-importer/convert', (req: Request, res: Response) => {
+    void handleLocalImporterRequest('convert', req, res);
   });
 
   // Catch oversized JSON body errors cleanly as JSON instead of HTML stack trace

@@ -822,9 +822,10 @@ export const HomePage: React.FC<HomePageProps> = ({
         onConfirmImport={handleConfirmSafeImport}
       />
 
-      {/* AI Drawing to 2D Importer Modal */}
+      {/* Upload File & Intelligent Architectural Conversion Importer Modal */}
       <AiDrawingImporterModal
         isOpen={showAiDrawingModal}
+        initialStep={2}
         onClose={() => setShowAiDrawingModal(false)}
         onImportComplete={(result) => {
           const res = onImportProject(projectStorage.exportNativeBluespace(result.project));

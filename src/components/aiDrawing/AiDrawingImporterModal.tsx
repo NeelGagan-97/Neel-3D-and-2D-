@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cpu,
@@ -12,6 +13,7 @@ import {
   Loader2,
   RotateCw,
   Ruler,
+  ShieldCheck,
   Sparkles,
   Upload,
   X,
@@ -47,25 +49,33 @@ import {
   fetchAiDrawingStatus,
 } from '../../services/aiDrawingClient';
 import {
+  fetchLocalImporterCapabilities,
+  inspectUploadedDrawingLocal,
+  LocalImporterCapabilities,
+  runLocalArchitecturalConversion,
+  SUPPORTED_UPLOAD_ACCEPT_ATTR,
+} from '../../services/localImporterClient';
+import {
   createCompactReferenceOverlayDataUrl,
   cropLegendSymbolDataUrl,
   extractBase64FromDataUrl,
   optimizeDrawingForAiAnalysis,
-  renderPdfFilePage,
   renderPreprocessedDrawing,
-  renderRasterImageFile,
-  validateDrawingUploadBytes,
 } from '../../utils/pdfImageRenderer';
 import {
+  buildModelFromLocalConversion,
   buildVectorSeedModel,
   computeTwoPointCalibration,
   ConvertTo2DResult,
+  createConfirmedNativeUnitCalibration,
   createEmptyIntermediateModel,
   createUncalibratedConfig,
+  deduplicateAndClassifyWallCandidates,
   evaluateReconstructionCompleteness,
   generateEditable2DProjectFromModel,
   mergeVectorAndAiModels,
   normalizeAiAnalysisResponse,
+  recalculateRoomBoundariesFromWalls,
 } from '../../utils/aiDrawingConverter';
 import {
   buildAiVectorContext,
@@ -81,16 +91,17 @@ interface AiDrawingImporterModalProps {
   onClose: () => void;
   activeProject?: ProjectData | null;
   activeFloor?: number;
+  initialStep?: number;
   onImportComplete: (result: ConvertTo2DResult) => void;
   onNotify?: (type: 'success' | 'warning' | 'error' | 'info', message: string) => void;
 }
 
 const STEPS = [
   { id: 1, title: '1. Project Info' },
-  { id: 2, title: '2. Upload Drawing' },
+  { id: 2, title: '2. Upload & Convert' },
   { id: 3, title: '3. Symbol Mapping' },
-  { id: 4, title: '4. AI Analysis & Scale' },
-  { id: 5, title: '5. Review & Generate 2D' },
+  { id: 4, title: '4. Conversion & Scale' },
+  { id: 5, title: '5. Preview, Edit & 2D CAD' },
 ] as const;
 
 const DRAWING_TYPES: AiDrawingType[] = [
@@ -114,10 +125,12 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
   onClose,
   activeProject,
   activeFloor = 1,
+  initialStep,
   onImportComplete,
   onNotify,
 }) => {
-  const [step, setStep] = useState<number>(1);
+  const [step, setStep] = useState<number>(initialStep ?? 1);
+  const wasOpenRef = useRef(false);
   const [metadata, setMetadata] = useState<DrawingProjectMetadata>(() => ({
     projectName: activeProject ? `${activeProject.name} (2D Import)` : 'Imported 2D Floor Plan',
     drawingType: 'Combined Architectural & Electrical',
@@ -135,8 +148,14 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
   const [source, setSource] = useState<UploadedDrawingSource | null>(null);
   const [vectorExtraction, setVectorExtraction] = useState<PdfVectorExtractionResult | null>(null);
   const [isLoadingFile, setIsLoadingFile] = useState(false);
+  const [isConvertingLocal, setIsConvertingLocal] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<{
+    message: string;
+    detectedFormat?: string;
+    code?: string;
+    suggestions?: string[];
+  } | null>(null);
 
   // Symbol definitions & reusable templates
   const [symbolMappings, setSymbolMappings] = useState<SymbolMappingDefinition[]>(() =>
@@ -148,14 +167,17 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
   const [isCroppingLegend, setIsCroppingLegend] = useState(false);
   const [pendingCroppedSample, setPendingCroppedSample] = useState<string | null>(null);
 
-  // AI provider & CAD export capabilities
+  // Local API-free engine + optional external Vision AI & CAD export capabilities
+  const [localCapabilities, setLocalCapabilities] = useState<LocalImporterCapabilities | null>(null);
   const [providerStatus, setProviderStatus] = useState<AiDrawingProviderStatus | null>(null);
+  const [isCheckingProvider, setIsCheckingProvider] = useState(false);
   const [cadCapabilities, setCadCapabilities] = useState<CadCapabilitiesResponse | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisErrorCode, setAnalysisErrorCode] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Calibration, intermediate model, layers, and review canvas state
+  // Calibration, intermediate model, undo/redo history, layers, and review canvas state
   const [calibration, setCalibration] = useState<CalibrationConfig>(() =>
     createUncalibratedConfig(1000, 750, 'm')
   );
@@ -168,15 +190,94 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
   const [calError, setCalError] = useState<string | null>(null);
 
   const [model, setModel] = useState<IntermediateDrawingModel>(() => createEmptyIntermediateModel(1));
+  const [historyPast, setHistoryPast] = useState<IntermediateDrawingModel[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<IntermediateDrawingModel[]>([]);
   const [layers, setLayers] = useState<DrawingLayerState[]>(() => createDefaultDrawingLayers());
   const [reviewMode, setReviewMode] = useState<ReviewCanvasMode>('select');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Fetch backend AI availability & CAD export capabilities when modal opens
+  const resetModelWithHistory = (next: IntermediateDrawingModel) => {
+    setModel(next);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+  };
+
+  const handleModelChange = (
+    next: IntermediateDrawingModel,
+    options?: { recordHistory?: boolean }
+  ) => {
+    const shouldRecord = options?.recordHistory !== false;
+    if (shouldRecord) {
+      setHistoryPast((prev) => [...prev.slice(-39), model]);
+      setHistoryFuture([]);
+    }
+    setModel(next);
+  };
+
+  const handleUndo = () => {
+    if (historyPast.length === 0) return;
+    const previous = historyPast[historyPast.length - 1];
+    setHistoryPast((prev) => prev.slice(0, -1));
+    setHistoryFuture((prev) => [model, ...prev.slice(0, 39)]);
+    setModel(previous);
+  };
+
+  const handleRedo = () => {
+    if (historyFuture.length === 0) return;
+    const next = historyFuture[0];
+    setHistoryFuture((prev) => prev.slice(1));
+    setHistoryPast((prev) => [...prev.slice(-39), model]);
+    setModel(next);
+  };
+
+  const handleRecheckProvider = async () => {
+    setIsCheckingProvider(true);
+    try {
+      const status = await fetchAiDrawingStatus(undefined, { verify: true });
+      setProviderStatus(status);
+      onNotify?.(
+        status.configured ? 'success' : 'warning',
+        status.message
+      );
+    } finally {
+      setIsCheckingProvider(false);
+    }
+  };
+
+  // Keyboard shortcuts for Undo (Ctrl/Cmd+Z) and Redo (Ctrl+Y / Cmd+Shift+Z) in Step 5
   useEffect(() => {
+    if (!isOpen || step !== 5) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  // Fetch local API-free engine + backend capabilities when modal opens
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      setStep(initialStep ?? 1);
+    }
+    wasOpenRef.current = isOpen;
     if (!isOpen) return;
     const ctrl = new AbortController();
+    fetchLocalImporterCapabilities(ctrl.signal)
+      .then((caps) => setLocalCapabilities(caps))
+      .catch(() => {});
     fetchAiDrawingStatus(ctrl.signal)
       .then((status) => setProviderStatus(status))
       .catch(() => {});
@@ -189,7 +290,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [isOpen]);
+  }, [isOpen, initialStep]);
 
   // Keep target floor synced if modal re-opens on a different floor
   useEffect(() => {
@@ -275,31 +376,34 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
 
   const handleSelectFile = async (file: File) => {
     setUploadError(null);
+    setAnalysisError(null);
     setIsLoadingFile(true);
     try {
-      const headBytes = new Uint8Array(await file.slice(0, 64).arrayBuffer());
-      const validation = validateDrawingUploadBytes(headBytes, {
-        name: file.name,
-        type: file.type,
-        size: file.size,
+      const inspectRes = await inspectUploadedDrawingLocal({
+        file,
+        pageNumber: 1,
+        defaultUnit: metadata.measurementUnit,
       });
-      if (!validation.valid || !validation.mimeType) {
-        setUploadError(validation.error || 'Unsupported file.');
+
+      if (!inspectRes.ok) {
+        setUploadError({
+          message: inspectRes.error,
+          detectedFormat: inspectRes.detectedFormat,
+          code: inspectRes.code,
+          suggestions: inspectRes.suggestions,
+        });
+        onNotify?.('error', inspectRes.error);
         return;
       }
 
       // Preserve original File reference untouched
       originalFileRef.current = file;
 
-      const rendered =
-        validation.mimeType === 'application/pdf'
-          ? await renderPdfFilePage(file, 1)
-          : await renderRasterImageFile(file);
-
+      // For PDFs, optionally keep client-side vector pre-extraction synced for hybrid fallback
       let extractedVectors: PdfVectorExtractionResult | null = null;
-      if (validation.mimeType === 'application/pdf') {
+      if (inspectRes.detectedFormat === 'PDF') {
         try {
-          extractedVectors = await extractPdfVectorData(file, rendered.pageNumber, {
+          extractedVectors = await extractPdfVectorData(file, inspectRes.pageNumber, {
             rotationDeg: 0,
             cropRect: null,
             defaultUnit: metadata.measurementUnit,
@@ -308,44 +412,25 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
           extractedVectors = null;
         }
       }
-      // For scanned PDFs or raster PNG/JPG uploads, run pixel-level CV wall pre-detection
-      if (!extractedVectors || extractedVectors.sourceKind !== 'vector-pdf') {
-        try {
-          const rasterWalls = await detectRasterWallsFromDataUrl(
-            rendered.dataUrl,
-            validation.mimeType === 'application/pdf' ? 'scanned-pdf' : 'raster-image',
-            rendered.pageNumber
-          );
-          if (rasterWalls.wallSegments.length > 0) {
-            extractedVectors = extractedVectors
-              ? {
-                  ...extractedVectors,
-                  wallSegments: rasterWalls.wallSegments,
-                  angledSegmentCount: rasterWalls.angledSegmentCount,
-                  warnings: [
-                    ...extractedVectors.warnings,
-                    `${rasterWalls.wallSegments.length} raster CV candidate wall segments traced from scanned drawing (${rasterWalls.angledSegmentCount} angled).`,
-                  ],
-                }
-              : rasterWalls;
-          }
-        } catch {
-          // Keep null or scanned-pdf stub if raster CV fails
-        }
-      }
       setVectorExtraction(extractedVectors);
 
       const newSource: UploadedDrawingSource = {
         id: `src-${Date.now()}`,
         originalFileName: file.name,
-        mimeType: validation.mimeType,
+        mimeType: file.type || (inspectRes.detectedFormat === 'PDF' ? 'application/pdf' : 'image/png'),
         fileSizeBytes: file.size,
-        pageCount: rendered.pageCount,
-        selectedPage: rendered.pageNumber,
-        imageWidthPx: rendered.widthPx,
-        imageHeightPx: rendered.heightPx,
-        originalPageDataUrl: rendered.dataUrl,
-        preparedImageDataUrl: rendered.dataUrl,
+        detectedFormat: inspectRes.detectedFormat,
+        formatCategory: inspectRes.formatCategory,
+        isVectorNative: inspectRes.isVectorNative,
+        nativeUnit: inspectRes.nativeUnit ?? null,
+        nativeSpanMeters: inspectRes.nativeSpanMeters ?? null,
+        unsupportedElements: inspectRes.unsupportedElements,
+        pageCount: inspectRes.pageCount,
+        selectedPage: inspectRes.pageNumber,
+        imageWidthPx: inspectRes.widthPx,
+        imageHeightPx: inspectRes.heightPx,
+        originalPageDataUrl: inspectRes.previewDataUrl,
+        preparedImageDataUrl: inspectRes.previewDataUrl,
         rotationDeg: 0,
         brightness: 100,
         contrast: 100,
@@ -354,37 +439,35 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
       };
 
       setSource(newSource);
+      // Never silently assume scale — always start explicitly uncalibrated until user confirms
       setCalibration(
-        createUncalibratedConfig(rendered.widthPx, rendered.heightPx, metadata.measurementUnit)
+        createUncalibratedConfig(inspectRes.widthPx, inspectRes.heightPx, metadata.measurementUnit)
       );
-      setModel(
-        extractedVectors && extractedVectors.wallSegments.length > 0
-          ? buildVectorSeedModel(extractedVectors, symbolMappings)
-          : createEmptyIntermediateModel(rendered.pageNumber)
-      );
+      resetModelWithHistory(createEmptyIntermediateModel(inspectRes.pageNumber));
       setAnalysisError(null);
 
-      // Update default project name & detected scale if untouched
+      // Update default project name if untouched
       setMetadata((prev) => ({
         ...prev,
         projectName:
           prev.projectName === 'Imported 2D Floor Plan'
-            ? file.name.replace(/\.(pdf|png|jpe?g)$/i, '')
+            ? file.name.replace(/\.[^.]+$/i, '')
             : prev.projectName,
+        measurementUnit: inspectRes.nativeUnit || prev.measurementUnit,
         scaleLabel: prev.scaleLabel || extractedVectors?.titleBlock.scaleText || '',
       }));
 
+      const modeLabel = inspectRes.isVectorNative ? 'Native Vector / CAD' : 'Raster Image / Scan';
       onNotify?.(
         'success',
-        extractedVectors && extractedVectors.sourceKind === 'vector-pdf'
-          ? `Loaded vector PDF "${file.name}": ${extractedVectors.wallSegments.length} vector wall segments (${extractedVectors.angledSegmentCount} angled, ${extractedVectors.curvedSegmentCount} curved), ${extractedVectors.columns?.length ?? 0} columns & ${extractedVectors.textItems.length} text annotations extracted.`
-          : extractedVectors && extractedVectors.wallSegments.length > 0
-            ? `Loaded "${file.name}": traced ${extractedVectors.wallSegments.length} candidate raster CV wall segments (${extractedVectors.angledSegmentCount} angled) ready for Vision AI & review.`
-            : `Loaded "${file.name}" (${rendered.pageCount} page${rendered.pageCount > 1 ? 's' : ''}).`
+        `Detected ${inspectRes.detectedFormat} (${modeLabel}, ${inspectRes.pageCount} page${inspectRes.pageCount > 1 ? 's' : ''}). Click "Intelligent Architectural Conversion" to reconstruct editable 2D CAD.`
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load drawing file.';
-      setUploadError(msg);
+      setUploadError({
+        message: msg,
+        suggestions: ['DXF (.dxf)', 'PDF (.pdf)', 'SVG (.svg)', 'PNG (.png)', 'JPG (.jpg)', 'IFC (.ifc)'],
+      });
       onNotify?.('error', msg);
     } finally {
       setIsLoadingFile(false);
@@ -393,49 +476,165 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
 
   const handleChangePdfPage = async (targetPage: number) => {
     const file = originalFileRef.current;
-    if (!file || !source || source.mimeType !== 'application/pdf') return;
+    if (!file || !source || source.pageCount <= 1) return;
     const clamped = Math.max(1, Math.min(source.pageCount, targetPage));
     if (clamped === source.selectedPage) return;
 
     setIsLoadingFile(true);
     try {
-      const rendered = await renderPdfFilePage(file, clamped);
+      const inspectRes = await inspectUploadedDrawingLocal({
+        file,
+        pageNumber: clamped,
+        defaultUnit: metadata.measurementUnit,
+      });
+      if (!inspectRes.ok) {
+        onNotify?.('error', inspectRes.error);
+        return;
+      }
       let extractedVectors: PdfVectorExtractionResult | null = null;
-      try {
-        extractedVectors = await extractPdfVectorData(file, rendered.pageNumber, {
-          rotationDeg: 0,
-          cropRect: null,
-          defaultUnit: metadata.measurementUnit,
-        });
-      } catch {
-        extractedVectors = null;
+      if (inspectRes.detectedFormat === 'PDF') {
+        try {
+          extractedVectors = await extractPdfVectorData(file, inspectRes.pageNumber, {
+            rotationDeg: 0,
+            cropRect: null,
+            defaultUnit: metadata.measurementUnit,
+          });
+        } catch {
+          extractedVectors = null;
+        }
       }
       setVectorExtraction(extractedVectors);
       setSource({
         ...source,
-        selectedPage: rendered.pageNumber,
-        imageWidthPx: rendered.widthPx,
-        imageHeightPx: rendered.heightPx,
-        originalPageDataUrl: rendered.dataUrl,
-        preparedImageDataUrl: rendered.dataUrl,
+        selectedPage: inspectRes.pageNumber,
+        pageCount: inspectRes.pageCount,
+        imageWidthPx: inspectRes.widthPx,
+        imageHeightPx: inspectRes.heightPx,
+        originalPageDataUrl: inspectRes.previewDataUrl,
+        preparedImageDataUrl: inspectRes.previewDataUrl,
+        isVectorNative: inspectRes.isVectorNative,
+        unsupportedElements: inspectRes.unsupportedElements,
         rotationDeg: 0,
         brightness: 100,
         contrast: 100,
         cropRect: null,
       });
       setCalibration(
-        createUncalibratedConfig(rendered.widthPx, rendered.heightPx, metadata.measurementUnit)
+        createUncalibratedConfig(inspectRes.widthPx, inspectRes.heightPx, metadata.measurementUnit)
       );
-      setModel(
-        extractedVectors && extractedVectors.sourceKind === 'vector-pdf'
-          ? buildVectorSeedModel(extractedVectors, symbolMappings)
-          : createEmptyIntermediateModel(rendered.pageNumber)
-      );
+      resetModelWithHistory(createEmptyIntermediateModel(inspectRes.pageNumber));
     } catch {
-      onNotify?.('error', 'Could not render the selected PDF page.');
+      onNotify?.('error', 'Could not render the selected drawing page.');
     } finally {
       setIsLoadingFile(false);
     }
+  };
+
+  const handleRunLocalConversion = async () => {
+    if (!source) return;
+    abortControllerRef.current?.abort();
+    const ctrl = new AbortController();
+    abortControllerRef.current = ctrl;
+
+    setIsConvertingLocal(true);
+    setAnalysisError(null);
+    setAnalysisErrorCode(null);
+
+    try {
+      const hasRasterAdjustment =
+        source.rotationDeg !== 0 ||
+        source.brightness !== 100 ||
+        source.contrast !== 100 ||
+        Boolean(source.cropRect);
+
+      // Preserve original vector/CAD/BIM file directly unless the user rotated/adjusted raster brightness/contrast
+      const res = await runLocalArchitecturalConversion({
+        file: !hasRasterAdjustment ? originalFileRef.current : null,
+        preparedImageDataUrl: hasRasterAdjustment || !originalFileRef.current ? source.preparedImageDataUrl : undefined,
+        fileName: source.originalFileName,
+        pageNumber: source.selectedPage,
+        defaultUnit: metadata.measurementUnit,
+        signal: ctrl.signal,
+      });
+
+      if (!res.ok) {
+        setAnalysisError(res.error);
+        setAnalysisErrorCode(res.code);
+        onNotify?.('error', res.error);
+        return;
+      }
+
+      const converted = buildModelFromLocalConversion({
+        detectedFormat: res.detectedFormat,
+        pageNumber: res.pageNumber,
+        isVectorNative: res.isVectorNative,
+        unsupportedElements: res.unsupportedElements,
+        rawModel: res.model,
+      });
+
+      setSource((prev) =>
+        prev
+          ? {
+              ...prev,
+              detectedFormat: res.detectedFormat,
+              formatCategory: res.formatCategory,
+              isVectorNative: res.isVectorNative,
+              nativeUnit: res.nativeUnit ?? prev.nativeUnit,
+              nativeSpanMeters: res.nativeSpanMeters ?? prev.nativeSpanMeters,
+              unsupportedElements: converted.unsupportedElements ?? res.unsupportedElements,
+              imageWidthPx: res.widthPx || prev.imageWidthPx,
+              imageHeightPx: res.heightPx || prev.imageHeightPx,
+              preparedImageDataUrl: hasRasterAdjustment ? prev.preparedImageDataUrl : res.previewDataUrl || prev.preparedImageDataUrl,
+            }
+          : prev
+      );
+
+      resetModelWithHistory(converted);
+
+      if (converted.titleBlock.scaleText && !metadata.scaleLabel) {
+        setMetadata((prev) => ({ ...prev, scaleLabel: converted.titleBlock.scaleText || '' }));
+      }
+
+      onNotify?.(
+        'success',
+        `Intelligent Architectural Conversion complete (${res.detectedFormat}, local API-free): ${converted.walls.length} walls, ${converted.rooms.length} rooms, ${converted.openings.length} doors/windows, ${converted.staircases.length} staircases, ${converted.dimensions.length} dimensions. Please confirm scale before converting to 2D CAD.`
+      );
+      setStep(5);
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setAnalysisError('Conversion was cancelled.');
+        setAnalysisErrorCode('CANCELLED');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Local architectural conversion failed.';
+      setAnalysisError(msg);
+      setAnalysisErrorCode('LOCAL_CONVERSION_ERROR');
+      onNotify?.('error', msg);
+    } finally {
+      setIsConvertingLocal(false);
+    }
+  };
+
+  const handleConfirmNativeScale = () => {
+    if (!source || !source.nativeSpanMeters) return;
+    const res = createConfirmedNativeUnitCalibration({
+      widthMeters: source.nativeSpanMeters.widthMeters,
+      heightMeters: source.nativeSpanMeters.heightMeters,
+      unit: source.nativeSpanMeters.unit,
+      imageWidthPx: source.imageWidthPx,
+      imageHeightPx: source.imageHeightPx,
+      sourceLabel: source.detectedFormat || 'CAD/BIM',
+    });
+    if (!res.ok) {
+      setCalError(res.error);
+      onNotify?.('warning', res.error);
+      return;
+    }
+    setCalibration(res.calibration);
+    setCalError(null);
+    setPendingCalPoints(null);
+    setReviewMode('select');
+    onNotify?.('success', res.calibration.note);
   };
 
   const applyImagePreprocessing = async (next: {
@@ -455,21 +654,35 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
         imageWidthPx: processed.widthPx,
         imageHeightPx: processed.heightPx,
       });
-      // Re-align vector PDF extraction whenever rotation or crop changes
+      // Re-align vector PDF or raster CV extraction whenever rotation, crop, or contrast changes
       const file = originalFileRef.current;
+      let updatedExtraction: PdfVectorExtractionResult | null = null;
       if (file && source.mimeType === 'application/pdf') {
         try {
-          const updatedVec = await extractPdfVectorData(file, source.selectedPage, {
+          updatedExtraction = await extractPdfVectorData(file, source.selectedPage, {
             rotationDeg: next.rotationDeg,
             cropRect: next.cropRect,
             defaultUnit: metadata.measurementUnit,
           });
-          setVectorExtraction(updatedVec);
-          if (updatedVec.sourceKind === 'vector-pdf') {
-            setModel(buildVectorSeedModel(updatedVec, symbolMappings));
-          }
         } catch {
-          // Keep previous vector extraction if re-extraction fails
+          updatedExtraction = null;
+        }
+      }
+      if (!updatedExtraction || updatedExtraction.sourceKind !== 'vector-pdf') {
+        try {
+          updatedExtraction = await detectRasterWallsFromDataUrl(
+            processed.dataUrl,
+            source.mimeType === 'application/pdf' ? 'scanned-pdf' : 'raster-image',
+            source.selectedPage
+          );
+        } catch {
+          updatedExtraction = null;
+        }
+      }
+      if (updatedExtraction) {
+        setVectorExtraction(updatedExtraction);
+        if (updatedExtraction.wallSegments.length > 0) {
+          resetModelWithHistory(buildVectorSeedModel(updatedExtraction, symbolMappings));
         }
       }
     } catch {
@@ -515,6 +728,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
 
     setIsAnalyzing(true);
     setAnalysisError(null);
+    setAnalysisErrorCode(null);
 
     try {
       const optimized = await optimizeDrawingForAiAnalysis(source.preparedImageDataUrl, 2400);
@@ -563,7 +777,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
         response.analyzedAt
       );
       const fused = mergeVectorAndAiModels(vectorExtraction, normalized, symbolMappings);
-      setModel(fused);
+      resetModelWithHistory(fused);
 
       if (fused.titleBlock.scaleText && !metadata.scaleLabel) {
         setMetadata((prev) => ({ ...prev, scaleLabel: fused.titleBlock.scaleText || '' }));
@@ -571,25 +785,54 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
 
       onNotify?.(
         'success',
-        `Reconstruction complete: ${fused.walls.length} walls, ${fused.rooms.length} rooms, ${fused.openings.length} openings, ${(fused.furniture ?? []).length} furniture, ${fused.symbols.length} symbols detected.`
+        `Reconstruction complete (${response.model}): ${fused.walls.length} walls, ${fused.rooms.length} rooms, ${fused.openings.length} openings, ${(fused.furniture ?? []).length} furniture, ${fused.symbols.length} symbols detected.`
       );
       setStep(5);
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setAnalysisError('AI analysis was cancelled.');
+        setAnalysisErrorCode('CANCELLED');
         return;
       }
+      const code = err instanceof AiDrawingApiError ? err.code : 'AI_ANALYSIS_FAILED';
       const message =
         err instanceof AiDrawingApiError
           ? err.message
           : err instanceof Error
           ? err.message
           : 'AI drawing analysis failed.';
+      setAnalysisErrorCode(code);
       setAnalysisError(message);
       onNotify?.('error', message);
     } finally {
       setIsAnalyzing(false);
     }
+  };
+
+  const handleDeduplicateWalls = () => {
+    const { walls: cleanedWalls, removedDuplicatesCount } = deduplicateAndClassifyWallCandidates(model.walls);
+    if (removedDuplicatesCount === 0) {
+      onNotify?.('info', 'No overlapping or duplicate wall segments found.');
+      return;
+    }
+    handleModelChange({
+      ...model,
+      walls: cleanedWalls,
+    });
+    onNotify?.('success', `Removed ${removedDuplicatesCount} duplicate / overlapping wall candidate(s).`);
+  };
+
+  const handleRecalculateRooms = () => {
+    const recalculated = recalculateRoomBoundariesFromWalls(model.walls, model.rooms, model.textLabels);
+    if (recalculated === model.rooms) {
+      onNotify?.('warning', 'Approve at least 4 enclosing wall segments to recalculate room boundaries.');
+      return;
+    }
+    handleModelChange({
+      ...model,
+      rooms: recalculated,
+    });
+    onNotify?.('success', `Recalculated ${recalculated.length} room zone(s) from approved walls.`);
   };
 
   const handleCancelAiAnalysis = () => {
@@ -624,7 +867,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
   const handleBulkStatusForUncertain = (targetStatus: 'approved' | 'rejected') => {
     const update = <T extends { status: 'approved' | 'uncertain' | 'rejected' }>(arr: T[]): T[] =>
       arr.map((item) => (item.status === 'uncertain' ? { ...item, status: targetStatus } : item));
-    setModel({
+    handleModelChange({
       ...model,
       walls: update(model.walls),
       rooms: update(model.rooms),
@@ -647,6 +890,14 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
         qualityReport.blockers[0] ||
           'Approve or trace complete wall geometry before exporting DXF.'
       );
+      return;
+    }
+    if (!calibration.calibrated) {
+      onNotify?.(
+        'warning',
+        'Complete 2-point scale calibration before exporting DXF so dimensions are accurate.'
+      );
+      setReviewMode('calibrate');
       return;
     }
     const built = generateEditable2DProjectFromModel({
@@ -681,6 +932,14 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
         qualityReport.blockers[0] ||
           'Reconstruction is incomplete. Trace or extract the full building outline and internal walls before generating the 2D CAD model.'
       );
+      return;
+    }
+    if (!calibration.calibrated) {
+      onNotify?.(
+        'warning',
+        'Complete 2-point scale calibration before generating editable 2D CAD geometry.'
+      );
+      setReviewMode('calibrate');
       return;
     }
 
@@ -731,10 +990,10 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-bold text-white truncate">
-                AI Drawing to 2D — PDF / Image Importer
+                Upload Drawing &amp; Intelligent Architectural Conversion
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
-                Convert architectural or electrical drawings into editable 2D Blue Space CAD objects
+                100% Local, API-Free Conversion (OpenCV · Tesseract OCR · PyMuPDF · Shapely · ezdxf · IFC) into Editable Blue Space 2D CAD
               </p>
             </div>
           </div>
@@ -927,14 +1186,20 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                       const file = e.dataTransfer.files?.[0];
                       if (file) void handleSelectFile(file);
                     }}
-                    className="bg-[#11161f] border-2 border-dashed border-slate-700 hover:border-sky-500/70 rounded-xl p-5 text-center space-y-2 transition"
+                    className="bg-[#11161f] border-2 border-dashed border-slate-700 hover:border-sky-500/70 rounded-xl p-4 text-center space-y-2 transition"
                   >
-                    <Upload className="w-8 h-8 text-sky-400 mx-auto" />
+                    <Upload className="w-7 h-7 text-sky-400 mx-auto" />
                     <div className="text-xs font-semibold text-white">
-                      Upload PDF, PNG, or JPG Drawing
+                      Upload Floor Plan, PDF, CAD, or BIM File
                     </div>
-                    <p className="text-[11px] text-slate-400">
-                      Max 25 MB. Original uploaded file is preserved untouched.
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      <span className="text-slate-300">Images:</span> JPG, PNG, BMP, TIFF, WEBP, GIF, HEIC
+                      <br />
+                      <span className="text-slate-300">Docs/Vector:</span> PDF, SVG, EPS, PS ·{' '}
+                      <span className="text-slate-300">CAD/BIM:</span> DXF, PLT/HPGL, DGN, DWF, IFC
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      Auto-detects format · Max 25 MB · DWG/RVT checked honestly with conversion guidance
                     </p>
                     <button
                       type="button"
@@ -946,7 +1211,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+                      accept={SUPPORTED_UPLOAD_ACCEPT_ATTR}
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         e.target.value = '';
@@ -956,10 +1221,45 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                     />
                   </div>
 
+                  {localCapabilities?.ok && (
+                    <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200 flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>
+                        <strong>Local API-Free Engine Ready</strong> — OpenCV, Tesseract OCR, PyMuPDF, Shapely, ezdxf &amp; IFC active
+                      </span>
+                    </div>
+                  )}
+
                   {uploadError && (
-                    <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{uploadError}</span>
+                    <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 space-y-2">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                        <div className="space-y-1 min-w-0">
+                          <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                            <span>Incompatible or Unsupported File</span>
+                            {uploadError.detectedFormat && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-500/40 text-[10px]">
+                                {uploadError.detectedFormat}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-rose-200/90 leading-relaxed">
+                            {uploadError.message}
+                          </p>
+                        </div>
+                      </div>
+                      {uploadError.suggestions && uploadError.suggestions.length > 0 && (
+                        <div className="pl-6 pt-1 border-t border-rose-500/20">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-rose-300 mb-1">
+                            Recommended Supported Alternatives:
+                          </div>
+                          <ul className="list-disc list-inside text-[11px] text-rose-100/90 space-y-0.5">
+                            {uploadError.suggestions.map((sug, idx) => (
+                              <li key={idx}>{sug}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -967,7 +1267,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                     <div className="bg-[#11161f] border border-slate-800 rounded-xl p-4 space-y-3">
                       <div className="flex items-start gap-2">
                         <FileText className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <div className="text-xs font-semibold text-white truncate">
                             {source.originalFileName}
                           </div>
@@ -975,14 +1275,93 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                             {(source.fileSizeBytes / 1024).toFixed(0)} KB · {source.imageWidthPx} ×{' '}
                             {source.imageHeightPx} px
                           </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                            {source.detectedFormat && (
+                              <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] font-semibold text-sky-300">
+                                {source.detectedFormat}
+                              </span>
+                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded border text-[10px] font-medium ${
+                                source.isVectorNative
+                                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              {source.isVectorNative ? 'Vector / CAD Preserved' : 'Raster CV + OCR'}
+                            </span>
+                            {source.nativeSpanMeters && (
+                              <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[10px] text-indigo-200">
+                                Native Units: {source.nativeSpanMeters.unit}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
 
-                      {/* Multi-page PDF selector */}
+                      {/* Primary Local Intelligent Architectural Conversion CTA */}
+                      <div className="pt-2 border-t border-slate-800 space-y-2">
+                        <button
+                          type="button"
+                          disabled={isConvertingLocal || isLoadingFile}
+                          onClick={() => void handleRunLocalConversion()}
+                          className="w-full py-2.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40"
+                        >
+                          {isConvertingLocal ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              Running Intelligent Architectural Conversion...
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-4 h-4" />
+                              Intelligent Architectural Conversion
+                            </>
+                          )}
+                        </button>
+                        {isConvertingLocal && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              abortControllerRef.current?.abort();
+                              setIsConvertingLocal(false);
+                            }}
+                            className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium"
+                          >
+                            Cancel Conversion
+                          </button>
+                        )}
+                        <p className="text-[10px] text-slate-400 leading-relaxed">
+                          Detects walls &amp; thickness, doors &amp; swing directions, windows, rooms, staircases, and dimensions locally — no external AI API required.
+                        </p>
+                      </div>
+
+                      {analysisError && (
+                        <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-400" />
+                          <span>{analysisError}</span>
+                        </div>
+                      )}
+
+                      {source.unsupportedElements && source.unsupportedElements.length > 0 && (
+                        <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 space-y-1">
+                          <div className="font-semibold flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            Non-2D / Unsupported Entities Noted
+                          </div>
+                          {source.unsupportedElements.map((u, idx) => (
+                            <div key={idx} className="text-[10px] text-amber-100/90">
+                              • {u.entityType} (×{u.count}): {u.reason}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Multi-page selector (PDF & Multi-page TIFF) */}
                       {source.pageCount > 1 && (
                         <div className="pt-2 border-t border-slate-800 space-y-1.5">
                           <label className="block text-[11px] font-medium text-slate-300">
-                            PDF Page Selection ({source.selectedPage} of {source.pageCount})
+                            {source.detectedFormat || 'Document'} Page Selection ({source.selectedPage} of {source.pageCount})
                           </label>
                           <div className="flex items-center gap-2">
                             <button
@@ -1096,22 +1475,24 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 </div>
 
                 {/* Live Drawing Preview */}
-                <div className="lg:col-span-8 bg-[#090d14] border border-slate-800 rounded-xl p-3 flex items-center justify-center min-h-[380px] max-h-[500px] overflow-auto">
+                <div className="lg:col-span-8 bg-[#090d14] border border-slate-800 rounded-xl p-3 flex items-center justify-center min-h-[380px] max-h-[540px] overflow-auto">
                   {isLoadingFile ? (
                     <div className="flex flex-col items-center gap-2 text-slate-300 text-xs">
                       <Loader2 className="w-6 h-6 animate-spin text-sky-400" />
-                      Rendering drawing page...
+                      Detecting format &amp; rendering preview...
                     </div>
                   ) : source ? (
                     <img
                       src={source.preparedImageDataUrl}
                       alt={source.originalFileName}
-                      className="max-w-full max-h-[460px] object-contain rounded border border-slate-700 bg-white"
+                      className="max-w-full max-h-[500px] object-contain rounded border border-slate-700 bg-white"
                     />
                   ) : (
-                    <div className="text-center text-slate-500 text-xs space-y-1">
-                      <p className="font-medium text-slate-400">Drawing Preview</p>
-                      <p>Upload a PDF, PNG, or JPG file on the left to inspect and prepare it.</p>
+                    <div className="text-center text-slate-500 text-xs space-y-1.5 max-w-md">
+                      <p className="font-semibold text-slate-300">Drawing Preview &amp; Auto-Detection</p>
+                      <p>
+                        Upload any supported architectural image, PDF, vector drawing, CAD (DXF, PLT/HPGL, DGN, DWF), or BIM (IFC) file to inspect its preview and run local, API-free Intelligent Architectural Conversion.
+                      </p>
                     </div>
                   )}
                 </div>
@@ -1175,153 +1556,201 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
             </div>
           )}
 
-          {/* STEP 4: AI ANALYSIS & SCALE CALIBRATION */}
+          {/* STEP 4: LOCAL INTELLIGENT ARCHITECTURAL CONVERSION & SCALE */}
           {step === 4 && source && (
             <div className="max-w-4xl mx-auto space-y-4">
-              {/* Vector PDF / Raster CV Pre-Extraction Status Banner */}
-              {vectorExtraction && (
-                <div
-                  className={`rounded-xl p-4 border text-xs flex flex-wrap items-center justify-between gap-3 ${
-                    vectorExtraction.sourceKind === 'vector-pdf'
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                      : 'bg-sky-500/10 border-sky-500/30 text-sky-200'
-                  }`}
-                >
-                  <div>
-                    <div className="font-semibold">
-                      {vectorExtraction.sourceKind === 'vector-pdf'
-                        ? `Native Vector PDF Detected — ${vectorExtraction.wallSegments.length} wall segment(s) & ${vectorExtraction.columns?.length ?? 0} column(s) extracted directly`
-                        : vectorExtraction.wallSegments.length > 0
-                          ? `Scanned / Raster CV Pre-Detection Active — ${vectorExtraction.wallSegments.length} candidate wall segment(s) traced`
-                          : 'Scanned / Raster Drawing Detected — High-Resolution Vision AI Mode'}
-                    </div>
-                    <div className="text-[11px] opacity-85 mt-0.5">
-                      {vectorExtraction.sourceKind === 'vector-pdf'
-                        ? `Includes ${vectorExtraction.angledSegmentCount} angled wall(s), ${vectorExtraction.curvedSegmentCount} curved chord(s), ${vectorExtraction.textItems.length} PDF text annotation(s), ${vectorExtraction.dimensions.length} dimension(s), ${vectorExtraction.legendEntries.length} legend entry(ies)${(vectorExtraction.filteredNoiseCount ?? 0) > 0 ? `, and ${vectorExtraction.filteredNoiseCount} legend/title-block stroke(s) filtered` : ''}.`
-                        : vectorExtraction.wallSegments.length > 0
-                          ? `Pixel-traced ${vectorExtraction.wallSegments.length} candidate walls (${vectorExtraction.angledSegmentCount} angled) marked Uncertain for review — run Vision AI to identify rooms, openings, dimensions, and mapped electrical symbols.`
-                          : 'No native CAD vector strokes found; high-resolution (2400px) image + Vision AI will reconstruct geometry.'}
-                    </div>
-                  </div>
-                  {vectorExtraction.sourceKind === 'vector-pdf' && (
-                    <button
-                      type="button"
-                      onClick={handleExtractVectorPdfDirectly}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0"
-                    >
-                      Inspect Direct Vector CAD Now
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Server Vision AI Panel */}
-              <div className="bg-[#11161f] border border-slate-800 rounded-xl p-5 space-y-3">
-                <div className="flex items-start justify-between gap-3">
+              {/* Primary 100% Local API-Free Conversion Card */}
+              <div className="bg-[#11161f] border border-emerald-500/35 rounded-xl p-5 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                      <Cpu className="w-4 h-4 text-sky-400" />
-                      Hybrid Vector PDF + Vision AI Reconstruction
+                      <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                      Intelligent Architectural Conversion (100% Local &amp; API-Free)
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Preserves exact angled/curved PDF walls and fuses semantic rooms (polygons), doors, windows, columns, staircases, furniture, dimensions, and {symbolMappings.filter((s) => s.enabled).length} mapped symbol(s).
+                      {source.isVectorNative
+                        ? `Preserves native ${source.detectedFormat || 'vector'} geometry directly without rasterizing — extracting walls, thicknesses, door swings, windows, rooms, staircases, and CAD dimensions locally.`
+                        : 'Uses OpenCV line/wall detection, Tesseract OCR for room names & dimensions, Shapely polygon room reconstruction, and PyMuPDF/Pillow locally — no cloud or paid AI API needed.'}
                     </p>
                   </div>
-                  {providerStatus && (
-                    <span
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium shrink-0 ${
-                        providerStatus.configured
-                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                      }`}
-                    >
-                      {providerStatus.configured ? 'Vision AI Ready' : 'Server AI Not Configured'}
-                    </span>
-                  )}
+                  <span className="px-2.5 py-1 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                    {source.detectedFormat || 'Drawing'} · {source.isVectorNative ? 'Native Vector' : 'Local CV/OCR'}
+                  </span>
                 </div>
-
-                {providerStatus && !providerStatus.configured && (
-                  <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-                    <div>
-                      <div className="font-semibold">Automatic AI Analysis Requires Server Configuration</div>
-                      <p className="text-amber-200/80 mt-0.5">{providerStatus.message}</p>
-                    </div>
-                  </div>
-                )}
 
                 {analysisError && (
                   <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                    <span>{analysisError}</span>
+                    <div>
+                      {analysisErrorCode && (
+                        <code className="mr-2 px-1.5 py-0.5 rounded bg-rose-950/60 border border-rose-500/30 text-[10px]">
+                          {analysisErrorCode}
+                        </code>
+                      )}
+                      <span>{analysisError}</span>
+                    </div>
                   </div>
                 )}
 
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
                     type="button"
-                    disabled={isAnalyzing}
-                    onClick={() => void handleRunAiAnalysis()}
-                    className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
+                    disabled={isConvertingLocal || isAnalyzing}
+                    onClick={() => void handleRunLocalConversion()}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
                   >
-                    {isAnalyzing ? (
+                    {isConvertingLocal ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        Reconstructing CAD Geometry...
+                        Running Local Conversion Engine...
                       </>
                     ) : (
                       <>
                         <Sparkles className="w-4 h-4" />
-                        {vectorExtraction?.sourceKind === 'vector-pdf'
-                          ? 'Run Hybrid Vector + Vision AI Analysis'
-                          : 'Run High-Res Vision AI Analysis'}
+                        Run Intelligent Architectural Conversion
                       </>
                     )}
                   </button>
 
-                  {isAnalyzing && (
+                  {isConvertingLocal && (
                     <button
                       type="button"
-                      onClick={handleCancelAiAnalysis}
+                      onClick={() => {
+                        abortControllerRef.current?.abort();
+                        setIsConvertingLocal(false);
+                      }}
                       className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium"
                     >
-                      Cancel Analysis
+                      Cancel
                     </button>
                   )}
 
                   <button
                     type="button"
-                    disabled={isAnalyzing}
+                    disabled={isConvertingLocal || isAnalyzing}
                     onClick={() => setStep(5)}
                     className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
                   >
-                    Open Interactive Review & Calibration
+                    Open Preview, Edit &amp; Scale Calibration
                   </button>
                 </div>
               </div>
 
               {/* Scale Calibration Summary Card */}
-              <div className="bg-[#11161f] border border-slate-800 rounded-xl p-5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+              <div
+                className={`rounded-xl p-5 border space-y-3 ${
+                  calibration.calibrated
+                    ? 'bg-emerald-500/10 border-emerald-500/30'
+                    : 'bg-amber-500/10 border-amber-500/30'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                      <Ruler className="w-4 h-4 text-emerald-400" />
-                      Scale & Unit Calibration
+                      <Ruler className={`w-4 h-4 ${calibration.calibrated ? 'text-emerald-400' : 'text-amber-400'}`} />
+                      {calibration.calibrated
+                        ? `Scale Calibrated — ${calibration.drawingWidthMeters} m × ${calibration.drawingHeightMeters} m`
+                        : 'Scale Calibration Required (Feet, Inches, Millimetres, cm, or m)'}
                     </h3>
-                    <p className="text-xs text-slate-400 mt-0.5">{calibration.note}</p>
+                    <p className="text-xs text-slate-300 mt-0.5">
+                      {calibration.calibrated && calibration.pixelsPerMeter
+                        ? `${calibration.knownDistanceValue} ${calibration.unit} reference · Scale factor: ${calibration.pixelsPerMeter} px/m (${(1000 / calibration.pixelsPerMeter).toFixed(2)} mm/px)`
+                        : 'Never guessed automatically — confirm a known drawing dimension (ft, in, mm) or confirm native CAD/BIM units before converting to 2D CAD.'}
+                    </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReviewMode('calibrate');
-                      setStep(5);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-medium shrink-0"
-                  >
-                    Open 2-Point Calibration Tool
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!calibration.calibrated && source.nativeSpanMeters && (
+                      <button
+                        type="button"
+                        onClick={handleConfirmNativeScale}
+                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                      >
+                        Confirm Native {source.detectedFormat} Units ({source.nativeSpanMeters.widthMeters}m × {source.nativeSpanMeters.heightMeters}m)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewMode('calibrate');
+                        setStep(5);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                    >
+                      {calibration.calibrated ? 'Recalibrate Scale' : 'Open 2-Point Calibration Tool'}
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {/* Optional External Vision AI (Secondary / Collapsible — Not Required) */}
+              <details className="bg-[#11161f] border border-slate-800 rounded-xl p-4 group">
+                <summary className="list-none cursor-pointer flex items-center justify-between text-xs font-semibold text-slate-300">
+                  <span className="flex items-center gap-2">
+                    <Cpu className="w-4 h-4 text-slate-400" />
+                    Optional: External Vision AI Supplement (Not Required for Local Conversion)
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-slate-400 transition group-open:rotate-180" />
+                </summary>
+                <div className="pt-3 mt-3 border-t border-slate-800 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-slate-400">
+                      Optionally supplement local OpenCV/Tesseract output with server-side Vision AI for custom electrical symbol legends ({symbolMappings.filter((s) => s.enabled).length} mapped).
+                    </p>
+                    <div className="flex items-center gap-2">
+                      {providerStatus && (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                            providerStatus.configured
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-slate-800 text-slate-400 border border-slate-700'
+                          }`}
+                        >
+                          {providerStatus.configured
+                            ? `${providerStatus.provider === 'kimi' ? 'Kimi' : 'Vision AI'} (${providerStatus.model})`
+                            : 'External AI Optional / Offline'}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isCheckingProvider}
+                        onClick={() => void handleRecheckProvider()}
+                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px]"
+                      >
+                        {isCheckingProvider ? 'Checking...' : 'Check'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isAnalyzing || isConvertingLocal}
+                      onClick={() => void handleRunAiAnalysis()}
+                      className="px-3.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1.5"
+                    >
+                      {isAnalyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      Run Optional Vision AI
+                    </button>
+                    {vectorExtraction?.sourceKind === 'vector-pdf' && (
+                      <button
+                        type="button"
+                        onClick={handleExtractVectorPdfDirectly}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs"
+                      >
+                        Direct Client PDF Vector Seed
+                      </button>
+                    )}
+                    {isAnalyzing && (
+                      <button
+                        type="button"
+                        onClick={handleCancelAiAnalysis}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 text-xs"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </details>
             </div>
           )}
 
@@ -1333,12 +1762,12 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 <div className="md:col-span-7 bg-[#11161f] border border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-3 text-xs">
                     <span className="text-emerald-400 font-semibold">
-                      Approved: {stats.approved}
+                      Confirmed: {stats.approved}
                     </span>
                     <span className="text-amber-400 font-semibold">
                       Uncertain: {stats.uncertain}
                     </span>
-                    <span className="text-slate-400">Rejected: {stats.rejected}</span>
+                    <span className="text-rose-400/90">Rejected: {stats.rejected}</span>
                   </div>
                   {stats.uncertain > 0 && (
                     <div className="flex items-center gap-1.5">
@@ -1347,7 +1776,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                         onClick={() => handleBulkStatusForUncertain('approved')}
                         className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-[11px] font-medium"
                       >
-                        Approve All Uncertain ({stats.uncertain})
+                        Approve Uncertain ({stats.uncertain})
                       </button>
                       <button
                         type="button"
@@ -1361,31 +1790,47 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 </div>
 
                 <div
-                  className={`md:col-span-5 rounded-xl p-3 border text-xs flex items-center justify-between gap-2 ${
+                  className={`md:col-span-5 rounded-xl p-3 border text-xs flex flex-wrap items-center justify-between gap-2 ${
                     calibration.calibrated
                       ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                      : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                      : 'bg-amber-500/10 border-amber-500/40 text-amber-200'
                   }`}
                 >
                   <div className="min-w-0">
                     <div className="font-semibold">
                       {calibration.calibrated
-                        ? `Calibrated: ${calibration.drawingWidthMeters} m × ${calibration.drawingHeightMeters} m`
-                        : 'Uncalibrated (Estimated Span)'}
+                        ? `Overall Building Span: ${calibration.drawingWidthMeters} m × ${calibration.drawingHeightMeters} m (${(calibration.drawingWidthMeters * 3.28084).toFixed(1)} ft × ${(calibration.drawingHeightMeters * 3.28084).toFixed(1)} ft)`
+                        : 'Scale NOT Calibrated'}
                     </div>
-                    <div className="text-[11px] opacity-80 truncate">
-                      {calibration.calibrated
-                        ? `${calibration.knownDistanceValue} ${calibration.unit} reference`
-                        : 'Use 2-Pt Scale tool for real dimensions'}
+                    <div className="text-[11px] opacity-85 truncate">
+                      {calibration.calibrated && calibration.pixelsPerMeter
+                        ? `${calibration.knownDistanceValue} ${calibration.unit} · ${calibration.pixelsPerMeter} px/m (${(1000 / calibration.pixelsPerMeter).toFixed(2)} mm/px)`
+                        : 'Confirm a known dimension (ft, in, mm, m) or native CAD/BIM units'}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setReviewMode('calibrate')}
-                    className="px-2.5 py-1 rounded bg-[#0d1117] border border-slate-700 text-white text-[11px] shrink-0"
-                  >
-                    Calibrate
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!calibration.calibrated && source.nativeSpanMeters && (
+                      <button
+                        type="button"
+                        onClick={handleConfirmNativeScale}
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+                        title={`Confirm native ${source.detectedFormat} unit dimensions`}
+                      >
+                        Confirm {source.detectedFormat} Units
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setReviewMode('calibrate')}
+                      className={`px-2.5 py-1 rounded text-[11px] font-semibold shrink-0 ${
+                        calibration.calibrated
+                          ? 'bg-[#0d1117] border border-slate-700 text-white hover:border-slate-500'
+                          : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                      }`}
+                    >
+                      {calibration.calibrated ? 'Recalibrate' : 'Calibrate Scale'}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1395,8 +1840,43 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                   onSubmit={handleApplyCalibration}
                   className="bg-emerald-500/10 border border-emerald-500/40 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2"
                 >
-                  <div className="text-xs text-emerald-200 font-medium">
-                    2 reference points selected! Enter the known real-world distance between Point A and Point B:
+                  <div className="space-y-1">
+                    <div className="text-xs text-emerald-200 font-medium">
+                      2 reference points selected! Enter the known drawing dimension between Point A and Point B (supports ft, in, mm, cm, m):
+                    </div>
+                    {model.dimensions.filter((d) => typeof d.parsedMeters === 'number' && d.parsedMeters > 0).length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-300">
+                        <span className="text-slate-400">Detected drawing dimensions:</span>
+                        {model.dimensions
+                          .filter((d) => typeof d.parsedMeters === 'number' && d.parsedMeters > 0)
+                          .slice(0, 6)
+                          .map((d) => (
+                            <button
+                              key={d.id}
+                              type="button"
+                              onClick={() => {
+                                const u = d.unitDetected || 'm';
+                                setCalUnitInput(u);
+                                const val =
+                                  u === 'mm'
+                                    ? Math.round((d.parsedMeters || 0) * 1000)
+                                    : u === 'cm'
+                                      ? Math.round((d.parsedMeters || 0) * 100)
+                                      : u === 'ft'
+                                        ? Number(((d.parsedMeters || 0) * 3.28084).toFixed(2))
+                                        : u === 'in'
+                                          ? Number(((d.parsedMeters || 0) / 0.0254).toFixed(1))
+                                          : Number((d.parsedMeters || 0).toFixed(2));
+                                setCalDistanceInput(String(val));
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300"
+                              title="Click to populate this detected drawing dimension"
+                            >
+                              {d.labelText}
+                            </button>
+                          ))}
+                      </div>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -1406,8 +1886,8 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                       required
                       value={calDistanceInput}
                       onChange={(e) => setCalDistanceInput(e.target.value)}
-                      placeholder="e.g. 4.5"
-                      className="w-28 px-2.5 py-1 text-xs rounded bg-[#0d1117] border border-slate-600 text-white"
+                      placeholder="e.g. 12 or 3600"
+                      className="w-32 px-2.5 py-1 text-xs rounded bg-[#0d1117] border border-slate-600 text-white"
                     />
                     <select
                       value={calUnitInput}
@@ -1479,11 +1959,8 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                         : ''}
                     </span>
                     <span>Openings: <strong>{qualityReport.metrics.approvedOpenings}</strong></span>
-                    <span>Furniture: <strong>{qualityReport.metrics.approvedFurniture}</strong></span>
-                    <span>
-                      Symbols: <strong>{qualityReport.metrics.approvedSymbols}</strong> (
-                      {qualityReport.metrics.mappedSymbols} mapped)
-                    </span>
+                    <span>Stairs: <strong>{model.staircases.filter((s) => s.status === 'approved').length}</strong></span>
+                    <span>Dims: <strong>{model.dimensions.filter((d) => d.status === 'approved').length}</strong></span>
                   </div>
                 </div>
                 {qualityReport.blockers.length > 0 && (
@@ -1498,7 +1975,23 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 )}
               </div>
 
-              {/* Warnings from AI Analysis */}
+              {/* Unsupported Drawing Elements Notice (Never Silently Discarded) */}
+              {((model.unsupportedElements && model.unsupportedElements.length > 0) ||
+                (source.unsupportedElements && source.unsupportedElements.length > 0)) && (
+                <div className="bg-amber-500/10 border border-amber-500/35 rounded-lg px-3 py-2 text-[11px] text-amber-200 space-y-1">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                    <span>Unsupported Drawing Elements Reported (Not Silently Discarded)</span>
+                  </div>
+                  {(model.unsupportedElements ?? source.unsupportedElements ?? []).map((el, idx) => (
+                    <div key={idx} className="pl-5 text-[11px] text-amber-100/90">
+                      • <strong>{el.entityType}</strong> (×{el.count}): {el.reason}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Warnings from Conversion */}
               {model.warnings.length > 0 && (
                 <div className="bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2 text-[11px] text-amber-200 space-y-0.5">
                   {model.warnings.map((w, idx) => (
@@ -1518,8 +2011,14 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 layers={layers}
                 mode={reviewMode}
                 onChangeMode={setReviewMode}
-                onChangeModel={setModel}
+                onChangeModel={handleModelChange}
                 onChangeLayers={setLayers}
+                canUndo={historyPast.length > 0}
+                canRedo={historyFuture.length > 0}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                onDeduplicateWalls={handleDeduplicateWalls}
+                onRecalculateRooms={handleRecalculateRooms}
                 onCalibrationPairPicked={(pointA, pointB) => {
                   setPendingCalPoints({ pointA, pointB });
                   setCalError(null);
@@ -1532,13 +2031,17 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
         {/* Modal Footer */}
         <div className="px-5 py-3 border-t border-slate-800 bg-[#11161f] flex items-center justify-between gap-3">
           <div className="text-[11px] text-slate-400 hidden sm:block">
-            {qualityReport.status === 'ready' ? (
+            {qualityReport.status === 'ready' && calibration.calibrated ? (
               <>
-                Only <span className="text-emerald-400 font-medium">Approved</span> geometry converts to editable 2D Blue Space CAD with aligned reference PDF overlay.
+                Scale calibrated ({calibration.drawingWidthMeters} m × {calibration.drawingHeightMeters} m). Only <span className="text-emerald-400 font-medium">Confirmed</span> geometry converts to editable 2D Blue Space CAD.
               </>
+            ) : qualityReport.status === 'ready' && !calibration.calibrated ? (
+              <span className="text-amber-300 font-medium">
+                Scale calibration required before generating 2D CAD — click &ldquo;Calibrate Scale&rdquo; to set a real reference dimension.
+              </span>
             ) : (
               <span className="text-rose-300 font-medium">
-                Incomplete detection blocked from generating — extract vector walls or trace missing geometry first.
+                Incomplete detection blocked from generating — run AI/vector extraction or trace &amp; confirm walls first.
               </span>
             )}
           </div>
@@ -1556,7 +2059,11 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
             {step < 5 ? (
               <button
                 type="button"
-                disabled={step === 2 && !source}
+                disabled={
+                  (step === 1 && !metadata.projectName.trim()) ||
+                  (step === 2 && !source) ||
+                  (step === 4 && (!source || isAnalyzing))
+                }
                 onClick={() => setStep((s) => Math.min(5, s + 1))}
                 className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1"
               >
@@ -1566,13 +2073,15 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
               <>
                 <button
                   type="button"
-                  disabled={qualityReport.status !== 'ready' || isGenerating}
+                  disabled={qualityReport.status !== 'ready' || !calibration.calibrated || isGenerating}
                   onClick={handleExportPreviewDxf}
                   className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5"
                   title={
-                    cadCapabilities?.dwgReady
-                      ? 'Export validated editable AutoCAD DXF (native DWG also available from Studio Export menu)'
-                      : 'Export validated editable AutoCAD DXF (opens in AutoCAD, LibreCAD, QCAD; DXF is never renamed as DWG)'
+                    !calibration.calibrated
+                      ? 'Complete 2-point scale calibration before exporting DXF'
+                      : cadCapabilities?.dwgReady
+                        ? 'Export validated editable AutoCAD DXF (native DWG also available from Studio Export menu)'
+                        : 'Export validated editable AutoCAD DXF (opens in AutoCAD, LibreCAD, QCAD; DXF is never renamed as DWG)'
                   }
                 >
                   <FileText className="w-3.5 h-3.5 text-sky-400" />
@@ -1580,13 +2089,15 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={qualityReport.status !== 'ready' || isGenerating}
+                  disabled={qualityReport.status !== 'ready' || !calibration.calibrated || isGenerating}
                   onClick={() => void handleGenerate2DModel()}
                   className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-emerald-900/30"
                   title={
                     qualityReport.status !== 'ready'
                       ? qualityReport.blockers[0]
-                      : 'Generate editable 2D Blue Space CAD model (3D opens after your 2D approval)'
+                      : !calibration.calibrated
+                        ? 'Complete 2-point scale calibration before generating editable 2D CAD'
+                        : 'Generate editable 2D Blue Space CAD model (3D opens after your 2D approval)'
                   }
                 >
                   {isGenerating ? (
@@ -1594,7 +2105,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                   ) : (
                     <Layers className="w-4 h-4" />
                   )}
-                  Generate Editable 2D Model ({stats.approved})
+                  Convert to 2D CAD ({stats.approved})
                 </button>
               </>
             )}

@@ -343,44 +343,190 @@ export function detectRasterWallsFromBuffer(
   scanDiag(-1);
 
   // Convert pixel runs to normalized [0, 1] CAD segments, filtering outer border frames
-  const normalized: Array<{
+  interface WorkingSegment {
     x1: number;
     y1: number;
     x2: number;
     y2: number;
     strokeWidthPt: number;
     isAngled: boolean;
-  }> = [];
+    orientation: 'H' | 'V' | 'D';
+    mergedDoubleLine: boolean;
+  }
+
+  const normalized: WorkingSegment[] = [];
+  let filteredNoiseCount = 0;
+
   for (const r of rawSegments) {
     const x1 = round4(clamp01(r.x1 / w));
     const y1 = round4(clamp01(r.y1 / h));
     const x2 = round4(clamp01(r.x2 / w));
     const y2 = round4(clamp01(r.y2 / h));
     const len = Math.hypot(x2 - x1, y2 - y1);
-    if (len < 0.03) continue;
+    if (len < 0.03) {
+      filteredNoiseCount += 1;
+      continue;
+    }
     const isOuterBorder =
       len > 0.88 &&
       ((y1 < 0.025 && y2 < 0.025) ||
         (y1 > 0.975 && y2 > 0.975) ||
         (x1 < 0.025 && x2 < 0.025) ||
         (x1 > 0.975 && x2 > 0.975));
-    if (isOuterBorder) continue;
+    if (isOuterBorder) {
+      filteredNoiseCount += 1;
+      continue;
+    }
+    const dx = Math.abs(x2 - x1);
+    const dy = Math.abs(y2 - y1);
+    const orientation: 'H' | 'V' | 'D' = r.isAngled ? 'D' : dx >= dy ? 'H' : 'V';
+    // Canonical endpoint ordering for cleaner merging
+    const ordered =
+      orientation === 'H'
+        ? x1 <= x2
+          ? { x1, y1, x2, y2 }
+          : { x1: x2, y1: y2, x2: x1, y2: y1 }
+        : orientation === 'V'
+          ? y1 <= y2
+            ? { x1, y1, x2, y2 }
+            : { x1: x2, y1: y2, x2: x1, y2: y1 }
+          : x1 <= x2
+            ? { x1, y1, x2, y2 }
+            : { x1: x2, y1: y2, x2: x1, y2: y1 };
+
     normalized.push({
-      x1,
-      y1,
-      x2,
-      y2,
+      ...ordered,
       strokeWidthPt: Math.round(r.thicknessPx * 10) / 10,
       isAngled: r.isAngled,
+      orientation,
+      mergedDoubleLine: false,
     });
   }
 
-  // Classify external vs internal using envelope + stroke thickness
+  // Pass A: Merge collinear touching/overlapping H and V runs (reduces broken scan fragments)
+  const mergedCollinear: WorkingSegment[] = [];
+  const usedA = new Uint8Array(normalized.length);
+  for (let i = 0; i < normalized.length; i += 1) {
+    if (usedA[i]) continue;
+    usedA[i] = 1;
+    const cur = { ...normalized[i] };
+
+    if (cur.orientation === 'H' || cur.orientation === 'V') {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let j = i + 1; j < normalized.length; j += 1) {
+          if (usedA[j]) continue;
+          const cand = normalized[j];
+          if (cand.orientation !== cur.orientation) continue;
+          if (cur.orientation === 'H') {
+            const perpDist = Math.abs((cur.y1 + cur.y2) / 2 - (cand.y1 + cand.y2) / 2);
+            const gap = Math.max(cand.x1 - cur.x2, cur.x1 - cand.x2);
+            if (perpDist <= 0.008 && gap <= 0.015) {
+              usedA[j] = 1;
+              const newY = round4(((cur.y1 + cur.y2) / 2 + (cand.y1 + cand.y2) / 2) / 2);
+              cur.x1 = Math.min(cur.x1, cand.x1);
+              cur.x2 = Math.max(cur.x2, cand.x2);
+              cur.y1 = newY;
+              cur.y2 = newY;
+              cur.strokeWidthPt = Math.max(cur.strokeWidthPt, cand.strokeWidthPt);
+              changed = true;
+            }
+          } else {
+            const perpDist = Math.abs((cur.x1 + cur.x2) / 2 - (cand.x1 + cand.x2) / 2);
+            const gap = Math.max(cand.y1 - cur.y2, cur.y1 - cand.y2);
+            if (perpDist <= 0.008 && gap <= 0.015) {
+              usedA[j] = 1;
+              const newX = round4(((cur.x1 + cur.x2) / 2 + (cand.x1 + cand.x2) / 2) / 2);
+              cur.y1 = Math.min(cur.y1, cand.y1);
+              cur.y2 = Math.max(cur.y2, cand.y2);
+              cur.x1 = newX;
+              cur.x2 = newX;
+              cur.strokeWidthPt = Math.max(cur.strokeWidthPt, cand.strokeWidthPt);
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    mergedCollinear.push(cur);
+  }
+
+  // Pass B: Collapse parallel double-line wall faces & suppress exact duplicates
+  const consolidated: WorkingSegment[] = [];
+  const usedB = new Uint8Array(mergedCollinear.length);
+  for (let i = 0; i < mergedCollinear.length; i += 1) {
+    if (usedB[i]) continue;
+    usedB[i] = 1;
+    const cur = { ...mergedCollinear[i] };
+
+    if (cur.orientation === 'H' || cur.orientation === 'V') {
+      for (let j = i + 1; j < mergedCollinear.length; j += 1) {
+        if (usedB[j]) continue;
+        const cand = mergedCollinear[j];
+        if (cand.orientation !== cur.orientation) continue;
+
+        const curLen = cur.orientation === 'H' ? cur.x2 - cur.x1 : cur.y2 - cur.y1;
+        const candLen = cand.orientation === 'H' ? cand.x2 - cand.x1 : cand.y2 - cand.y1;
+        const overlap =
+          cur.orientation === 'H'
+            ? Math.min(cur.x2, cand.x2) - Math.max(cur.x1, cand.x1)
+            : Math.min(cur.y2, cand.y2) - Math.max(cur.y1, cand.y1);
+        const minLen = Math.max(1e-5, Math.min(curLen, candLen));
+        const perpDist =
+          cur.orientation === 'H'
+            ? Math.abs(cur.y1 - cand.y1)
+            : Math.abs(cur.x1 - cand.x1);
+
+        // Near-exact duplicate or closely spaced parallel double-line wall faces (<= 1.8% sheet span)
+        if (overlap / minLen >= 0.72 && perpDist <= 0.018) {
+          usedB[j] = 1;
+          filteredNoiseCount += 1;
+          if (cur.orientation === 'H') {
+            const cy = round4((cur.y1 + cand.y1) / 2);
+            cur.x1 = Math.min(cur.x1, cand.x1);
+            cur.x2 = Math.max(cur.x2, cand.x2);
+            cur.y1 = cy;
+            cur.y2 = cy;
+          } else {
+            const cx = round4((cur.x1 + cand.x1) / 2);
+            cur.y1 = Math.min(cur.y1, cand.y1);
+            cur.y2 = Math.max(cur.y2, cand.y2);
+            cur.x1 = cx;
+            cur.x2 = cx;
+          }
+          cur.strokeWidthPt = Math.round((cur.strokeWidthPt + cand.strokeWidthPt) * 10) / 10;
+          cur.mergedDoubleLine = true;
+        }
+      }
+    } else {
+      // Deduplicate overlapping diagonal segments
+      for (let j = i + 1; j < mergedCollinear.length; j += 1) {
+        if (usedB[j]) continue;
+        const cand = mergedCollinear[j];
+        if (cand.orientation !== 'D') continue;
+        const midA_x = (cur.x1 + cur.x2) / 2;
+        const midA_y = (cur.y1 + cur.y2) / 2;
+        const midB_x = (cand.x1 + cand.x2) / 2;
+        const midB_y = (cand.y1 + cand.y2) / 2;
+        if (Math.hypot(midA_x - midB_x, midA_y - midB_y) < 0.018) {
+          usedB[j] = 1;
+          filteredNoiseCount += 1;
+          cur.strokeWidthPt = Math.max(cur.strokeWidthPt, cand.strokeWidthPt);
+          cur.mergedDoubleLine = true;
+        }
+      }
+    }
+
+    consolidated.push(cur);
+  }
+
+  // Classify external vs internal using envelope + stroke thickness + structural junctions
   let minX = 1;
   let maxX = 0;
   let minY = 1;
   let maxY = 0;
-  for (const s of normalized) {
+  for (const s of consolidated) {
     minX = Math.min(minX, s.x1, s.x2);
     maxX = Math.max(maxX, s.x1, s.x2);
     minY = Math.min(minY, s.y1, s.y2);
@@ -391,12 +537,87 @@ export function detectRasterWallsFromBuffer(
   const tolX = spanX * 0.045;
   const tolY = spanY * 0.045;
 
-  const wallSegments: PdfVectorSegment[] = normalized.slice(0, 180).map((s) => {
+  // Reference dominant wall stroke width (70th percentile of consolidated segments)
+  const sortedWidths = consolidated.map((s) => s.strokeWidthPt).sort((a, b) => a - b);
+  const refThickness =
+    sortedWidths.length > 0
+      ? Math.max(1.5, sortedWidths[Math.min(sortedWidths.length - 1, Math.floor(sortedWidths.length * 0.7))])
+      : 3;
+
+  // Helper: point-to-segment distance for T-junction and L-corner connectivity checks
+  const pointToSegDist = (px: number, py: number, s: WorkingSegment): number => {
+    const vx = s.x2 - s.x1;
+    const vy = s.y2 - s.y1;
+    const l2 = vx * vx + vy * vy;
+    if (l2 < 1e-8) return Math.hypot(px - s.x1, py - s.y1);
+    const t = Math.max(0, Math.min(1, ((px - s.x1) * vx + (py - s.y1) * vy) / l2));
+    return Math.hypot(px - (s.x1 + t * vx), py - (s.y1 + t * vy));
+  };
+
+  const junctionTol = 0.026;
+  const scoredSegments: PdfVectorSegment[] = consolidated.map((s, idx) => {
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
     const onEnvelope =
       (Math.abs(s.x1 - minX) < tolX && Math.abs(s.x2 - minX) < tolX) ||
       (Math.abs(s.x1 - maxX) < tolX && Math.abs(s.x2 - maxX) < tolX) ||
       (Math.abs(s.y1 - minY) < tolY && Math.abs(s.y2 - minY) < tolY) ||
       (Math.abs(s.y1 - maxY) < tolY && Math.abs(s.y2 - maxY) < tolY);
+
+    let startConnected = false;
+    let endConnected = false;
+    let neighborCount = 0;
+    for (let j = 0; j < consolidated.length; j += 1) {
+      if (j === idx) continue;
+      const other = consolidated[j];
+      const d1 = pointToSegDist(s.x1, s.y1, other);
+      const d2 = pointToSegDist(s.x2, s.y2, other);
+      if (d1 <= junctionTol) startConnected = true;
+      if (d2 <= junctionTol) endConnected = true;
+      if (d1 <= junctionTol || d2 <= junctionTol) {
+        neighborCount += 1;
+      }
+    }
+    const endpointConnections = (startConnected ? 1 : 0) + (endConnected ? 1 : 0);
+    const thicknessRatio = Math.round((s.strokeWidthPt / refThickness) * 100) / 100;
+
+    // Calibrated structural confidence score
+    let conf = 0.5;
+    if (onEnvelope) conf += 0.16;
+    if (s.mergedDoubleLine) conf += 0.12;
+    if (thicknessRatio >= 0.85) conf += 0.1;
+    else if (thicknessRatio < 0.55) conf -= 0.12;
+
+    if (endpointConnections === 2) conf += 0.12;
+    else if (endpointConnections === 1) conf += 0.05;
+    else conf -= 0.14;
+
+    if (len >= 0.14) conf += 0.06;
+    else if (len < 0.055) conf -= 0.1;
+
+    // Detect likely non-wall noise: thin isolated lines (dimension lines, text underlines, furniture edges)
+    const likelyNoise =
+      !onEnvelope &&
+      !s.mergedDoubleLine &&
+      endpointConnections === 0 &&
+      (thicknessRatio < 0.72 || len < 0.085);
+
+    if (likelyNoise) {
+      conf = Math.min(conf, 0.42);
+    }
+
+    const clampedConf = Math.round(Math.max(0.28, Math.min(0.92, conf)) * 100) / 100;
+    const classificationNote = likelyNoise
+      ? 'Low-confidence isolated line (possible dimension, furniture, or text noise)'
+      : clampedConf >= 0.76
+        ? s.mergedDoubleLine
+          ? 'Double-line structural wall confirmed by thickness & corner junctions'
+          : onEnvelope
+            ? 'Perimeter structural wall confirmed by envelope & junctions'
+            : 'Internal partition wall confirmed by thickness & junctions'
+        : neighborCount === 0
+          ? 'Unconnected wall candidate — verify against source drawing'
+          : 'Ambiguous wall candidate — review before generating 2D CAD';
+
     return {
       x1: s.x1,
       y1: s.y1,
@@ -406,9 +627,21 @@ export function detectRasterWallsFromBuffer(
       wallKind: onEnvelope ? 'external' : 'internal',
       isCurvedSegment: false,
       isAngled: s.isAngled,
+      confidence: clampedConf,
+      isDuplicateCandidate: likelyNoise,
+      classificationNote,
+      thicknessRatio,
     };
   });
 
+  // Sort by confidence descending so real structural walls always rank ahead of low-confidence noise
+  const wallSegments = scoredSegments
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))
+    .slice(0, 140);
+
+  const confirmedCount = wallSegments.filter((s) => !s.isDuplicateCandidate && (s.confidence ?? 0) >= 0.76).length;
+  const uncertainCount = wallSegments.filter((s) => !s.isDuplicateCandidate && (s.confidence ?? 0) < 0.76).length;
+  const noiseCount = wallSegments.filter((s) => s.isDuplicateCandidate).length;
   const angledSegmentCount = wallSegments.filter((s) => s.isAngled).length;
 
   return {
@@ -417,6 +650,7 @@ export function detectRasterWallsFromBuffer(
     pageWidthPt: width,
     pageHeightPt: height,
     rawSegmentCount: rawSegments.length,
+    filteredNoiseCount: filteredNoiseCount + noiseCount,
     wallSegments,
     curvedSegmentCount: 0,
     angledSegmentCount,
@@ -427,7 +661,7 @@ export function detectRasterWallsFromBuffer(
     warnings:
       wallSegments.length > 0
         ? [
-            `Computer-vision line pass traced ${wallSegments.length} candidate wall segment(s) from the raster image. Run Hybrid Vision AI + OCR for room polygons, openings, text labels, and symbol recognition.`,
+            `Computer-vision pass consolidated ${rawSegments.length} raw runs into ${wallSegments.length} wall candidate(s): ${confirmedCount} high-confidence structural, ${uncertainCount} uncertain for review, and ${noiseCount} low-confidence noise/duplicate candidate(s) auto-flagged.`,
           ]
         : [
             'No clear high-contrast wall lines found in the raster image. Adjust brightness/contrast or run Vision AI analysis.',

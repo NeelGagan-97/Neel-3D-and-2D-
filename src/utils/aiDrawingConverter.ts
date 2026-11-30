@@ -24,11 +24,13 @@ import {
   ImportedTextAnnotation2D,
   IntermediateDrawingModel,
   NormalizedPoint,
+  OverallBuildingDimensions,
   PdfVectorExtractionResult,
   ReconstructionQualityReport,
   ReferenceOverlayConfig,
   SymbolMappingDefinition,
   SymbolTargetDomain,
+  UnsupportedDrawingElement,
   UploadedDrawingSource,
 } from '../types/aiDrawing';
 import {
@@ -202,6 +204,45 @@ export function computeTwoPointCalibration(params: {
   };
 }
 
+/**
+ * Applies user-confirmed native CAD/BIM physical scale (e.g. DXF $INSUNITS or IFC SI units).
+ * Never auto-applied silently — called only when the user explicitly confirms the detected dimension.
+ */
+export function createConfirmedNativeUnitCalibration(params: {
+  widthMeters: number;
+  heightMeters: number;
+  unit: DrawingMeasurementUnit;
+  imageWidthPx: number;
+  imageHeightPx: number;
+  sourceLabel?: string;
+}): { ok: true; calibration: CalibrationConfig } | { ok: false; error: string } {
+  const safeW = Math.max(1, params.imageWidthPx);
+  const safeH = Math.max(1, params.imageHeightPx);
+  const wM = round2(params.widthMeters);
+  const hM = round2(params.heightMeters);
+  if (!Number.isFinite(wM) || !Number.isFinite(hM) || wM < 0.5 || hM < 0.5 || wM > 500 || hM > 500) {
+    return {
+      ok: false,
+      error: 'Detected native CAD/BIM span is outside valid architectural bounds (0.5 m – 500 m). Please use 2-point scale calibration.',
+    };
+  }
+  const pixelsPerMeter = round2((safeW / wM + safeH / hM) * 0.5);
+  return {
+    ok: true,
+    calibration: {
+      calibrated: true,
+      method: 'declared-scale',
+      unit: params.unit,
+      knownDistanceValue: wM,
+      knownDistanceMeters: wM,
+      drawingWidthMeters: wM,
+      drawingHeightMeters: hM,
+      pixelsPerMeter,
+      note: `Confirmed native ${params.sourceLabel || 'CAD/BIM'} scale (${params.unit}): ${wM} m × ${hM} m (${pixelsPerMeter} px/m).`,
+    },
+  };
+}
+
 export function createEmptyIntermediateModel(pageNumber = 1): IntermediateDrawingModel {
   return {
     version: 1,
@@ -221,7 +262,187 @@ export function createEmptyIntermediateModel(pageNumber = 1): IntermediateDrawin
     legendEntries: [],
     titleBlock: {},
     warnings: [],
-    summary: 'Manual review canvas ready. Extract vector PDF geometry, run Hybrid Vision AI, or trace/place 2D objects directly on the drawing.',
+    summary: 'Manual review canvas ready. Run local Intelligent Architectural Conversion or trace/place 2D objects directly on the drawing.',
+  };
+}
+
+/**
+ * Normalizes the JSON output of the local, API-free Python Intelligent Architectural Conversion
+ * engine into a clean, reviewable IntermediateDrawingModel.
+ */
+export function buildModelFromLocalConversion(params: {
+  detectedFormat: string;
+  pageNumber: number;
+  isVectorNative: boolean;
+  unsupportedElements?: UnsupportedDrawingElement[];
+  rawModel: {
+    sourceKind?: IntermediateDrawingModel['sourceKind'];
+    walls?: DetectedWall[];
+    rooms?: DetectedRoom[];
+    openings?: DetectedOpening[];
+    columns?: DetectedColumn[];
+    staircases?: DetectedStaircase[];
+    furniture?: DetectedFurniture[];
+    symbols?: DetectedSymbolInstance[];
+    wiringPaths?: DetectedWiringPath[];
+    dimensions?: DetectedDimension[];
+    textLabels?: DetectedTextLabel[];
+    legendEntries?: DetectedLegendEntry[];
+    titleBlock?: IntermediateDrawingModel['titleBlock'];
+    overallBuildingDimensions?: OverallBuildingDimensions | null;
+    unsupportedElements?: UnsupportedDrawingElement[];
+    warnings?: string[];
+    summary?: string;
+  };
+}): IntermediateDrawingModel {
+  const raw = params.rawModel || {};
+  const defaultOrigin = params.isVectorNative ? 'pdf-vector' : 'raster-cv';
+
+  const walls: DetectedWall[] = (Array.isArray(raw.walls) ? raw.walls : []).map((w, idx) => ({
+    id: w.id || `loc-wall-${idx + 1}`,
+    x1: clamp01(w.x1, 0),
+    y1: clamp01(w.y1, 0),
+    x2: clamp01(w.x2, 0),
+    y2: clamp01(w.y2, 0),
+    wallKind: w.wallKind === 'external' ? 'external' : 'internal',
+    thicknessMeters:
+      typeof w.thicknessMeters === 'number' && Number.isFinite(w.thicknessMeters)
+        ? Math.max(0.05, Math.min(1.0, round2(w.thicknessMeters)))
+        : w.wallKind === 'external'
+          ? 0.23
+          : 0.15,
+    isCurvedSegment: Boolean(w.isCurvedSegment),
+    curveGroupId: w.curveGroupId,
+    confidence: clamp01(w.confidence, 0.78),
+    status: w.status === 'approved' || w.status === 'uncertain' || w.status === 'rejected' ? w.status : 'approved',
+    source: w.source === 'manual' ? 'manual' : 'ai',
+    origin: w.origin || defaultOrigin,
+    note: w.note,
+  }));
+
+  const rooms: DetectedRoom[] = (Array.isArray(raw.rooms) ? raw.rooms : []).map((r, idx) => ({
+    id: r.id || `loc-room-${idx + 1}`,
+    name: (r.name || `Room ${idx + 1}`).trim(),
+    roomType: normalizeRoomType(r.roomType || r.name),
+    x: clamp01(r.x, 0),
+    y: clamp01(r.y, 0),
+    width: Math.max(0.02, Math.min(1, Number(r.width) || 0.1)),
+    height: Math.max(0.02, Math.min(1, Number(r.height) || 0.1)),
+    polygon: Array.isArray(r.polygon) && r.polygon.length >= 3
+      ? r.polygon.map((p) => ({ x: clamp01(p.x, 0), y: clamp01(p.y, 0) }))
+      : undefined,
+    confidence: clamp01(r.confidence, 0.75),
+    status: r.status === 'approved' || r.status === 'uncertain' || r.status === 'rejected' ? r.status : 'approved',
+    source: r.source === 'manual' ? 'manual' : 'ai',
+    origin: r.origin || defaultOrigin,
+    note: r.note,
+  }));
+
+  const validSwings = new Set(['left-in', 'right-in', 'left-out', 'right-out', 'double', 'sliding']);
+  const openings: DetectedOpening[] = (Array.isArray(raw.openings) ? raw.openings : []).map((o, idx) => ({
+    id: o.id || `loc-open-${idx + 1}`,
+    kind: o.kind === 'window' ? 'window' : 'door',
+    x: clamp01(o.x, 0.5),
+    y: clamp01(o.y, 0.5),
+    widthNorm: Math.max(0.015, Math.min(0.35, Number(o.widthNorm) || 0.06)),
+    rotationDeg: Number.isFinite(Number(o.rotationDeg)) ? Math.round(Number(o.rotationDeg)) : 0,
+    swingDirection:
+      o.kind === 'door' && typeof o.swingDirection === 'string' && validSwings.has(o.swingDirection)
+        ? (o.swingDirection as DetectedOpening['swingDirection'])
+        : o.kind === 'door'
+          ? 'left-in'
+          : undefined,
+    confidence: clamp01(o.confidence, 0.72),
+    status: o.status === 'approved' || o.status === 'uncertain' || o.status === 'rejected' ? o.status : 'approved',
+    source: o.source === 'manual' ? 'manual' : 'ai',
+    note: o.note,
+  }));
+
+  const staircases: DetectedStaircase[] = (Array.isArray(raw.staircases) ? raw.staircases : []).map((s, idx) => ({
+    id: s.id || `loc-stair-${idx + 1}`,
+    label: s.label || `Staircase ${idx + 1}`,
+    x: clamp01(s.x, 0),
+    y: clamp01(s.y, 0),
+    widthNorm: Math.max(0.02, Math.min(0.5, Number(s.widthNorm) || 0.08)),
+    heightNorm: Math.max(0.02, Math.min(0.5, Number(s.heightNorm) || 0.14)),
+    rotationDeg: Number.isFinite(Number(s.rotationDeg)) ? Math.round(Number(s.rotationDeg)) : 0,
+    steps: typeof s.steps === 'number' && s.steps >= 3 ? Math.round(s.steps) : 14,
+    confidence: clamp01(s.confidence, 0.72),
+    status: s.status === 'approved' || s.status === 'uncertain' || s.status === 'rejected' ? s.status : 'approved',
+    source: s.source === 'manual' ? 'manual' : 'ai',
+  }));
+
+  const columns: DetectedColumn[] = (Array.isArray(raw.columns) ? raw.columns : []).map((c, idx) => ({
+    id: c.id || `loc-col-${idx + 1}`,
+    label: c.label || `C${idx + 1}`,
+    x: clamp01(c.x, 0),
+    y: clamp01(c.y, 0),
+    widthNorm: Math.max(0.008, Math.min(0.15, Number(c.widthNorm) || 0.02)),
+    heightNorm: Math.max(0.008, Math.min(0.15, Number(c.heightNorm) || 0.02)),
+    confidence: clamp01(c.confidence, 0.76),
+    status: c.status === 'approved' || c.status === 'uncertain' || c.status === 'rejected' ? c.status : 'approved',
+    source: c.source === 'manual' ? 'manual' : 'ai',
+  }));
+
+  const dimensions: DetectedDimension[] = (Array.isArray(raw.dimensions) ? raw.dimensions : []).map((d, idx) => ({
+    id: d.id || `loc-dim-${idx + 1}`,
+    x1: clamp01(d.x1, 0),
+    y1: clamp01(d.y1, 0),
+    x2: clamp01(d.x2, 0),
+    y2: clamp01(d.y2, 0),
+    labelText: String(d.labelText || '').trim(),
+    parsedMeters: typeof d.parsedMeters === 'number' && Number.isFinite(d.parsedMeters) ? d.parsedMeters : undefined,
+    unitDetected: d.unitDetected,
+    measurementKind: d.measurementKind === 'exact' ? 'exact' : 'estimated',
+    confidence: clamp01(d.confidence, 0.75),
+    status: d.status === 'approved' || d.status === 'uncertain' || d.status === 'rejected' ? d.status : 'approved',
+    source: d.source === 'manual' ? 'manual' : 'ai',
+    origin: d.origin || defaultOrigin,
+  }));
+
+  const textLabels: DetectedTextLabel[] = (Array.isArray(raw.textLabels) ? raw.textLabels : []).map((t, idx) => ({
+    id: t.id || `loc-txt-${idx + 1}`,
+    text: String(t.text || '').trim(),
+    x: clamp01(t.x, 0),
+    y: clamp01(t.y, 0),
+    kind: t.kind || 'annotation',
+    confidence: clamp01(t.confidence, 0.72),
+    status: t.status === 'approved' || t.status === 'uncertain' || t.status === 'rejected' ? t.status : 'approved',
+    source: t.source === 'manual' ? 'manual' : 'ai',
+  }));
+
+  const mergedUnsupported = [
+    ...(params.unsupportedElements ?? []),
+    ...(raw.unsupportedElements ?? []),
+  ].filter(
+    (item, index, arr) =>
+      arr.findIndex((other) => other.entityType === item.entityType && other.reason === item.reason) === index
+  );
+
+  return {
+    version: 1,
+    analyzedAt: new Date().toISOString(),
+    providerModel: `local-api-free-${params.detectedFormat.toLowerCase()}`,
+    sourcePage: params.pageNumber,
+    sourceKind: raw.sourceKind || (params.isVectorNative ? 'vector-pdf' : 'raster-image'),
+    walls,
+    rooms,
+    openings,
+    columns,
+    staircases,
+    furniture: Array.isArray(raw.furniture) ? raw.furniture : [],
+    symbols: Array.isArray(raw.symbols) ? raw.symbols : [],
+    wiringPaths: Array.isArray(raw.wiringPaths) ? raw.wiringPaths : [],
+    dimensions,
+    textLabels,
+    legendEntries: Array.isArray(raw.legendEntries) ? raw.legendEntries : [],
+    titleBlock: raw.titleBlock || {},
+    overallBuildingDimensions: raw.overallBuildingDimensions ?? undefined,
+    unsupportedElements: mergedUnsupported.length > 0 ? mergedUnsupported : undefined,
+    warnings: Array.isArray(raw.warnings) ? raw.warnings : [],
+    summary:
+      raw.summary ||
+      `Local API-free conversion (${params.detectedFormat}): ${walls.length} walls, ${rooms.length} rooms, ${openings.length} openings, ${staircases.length} staircases.`,
   };
 }
 
@@ -661,29 +882,44 @@ export function buildVectorSeedModel(
   analyzedAt = new Date().toISOString()
 ): IntermediateDrawingModel {
   const isRasterCv = extraction.sourceKind !== 'vector-pdf';
-  const walls: DetectedWall[] = extraction.wallSegments.map((seg, idx) => ({
-    id: `${isRasterCv ? 'cv' : 'vec'}-wall-${idx + 1}`,
-    x1: seg.x1,
-    y1: seg.y1,
-    x2: seg.x2,
-    y2: seg.y2,
-    wallKind: seg.wallKind,
-    isCurvedSegment: seg.isCurvedSegment || undefined,
-    curveGroupId: seg.curveGroupId,
-    confidence: isRasterCv ? 0.68 : 0.96,
-    status: isRasterCv ? 'uncertain' : 'approved',
-    source: 'ai',
-    origin: isRasterCv ? 'raster-cv' : 'pdf-vector',
-    note: isRasterCv
-      ? seg.isAngled
-        ? 'Raster CV angled wall candidate — review against source image'
-        : 'Raster CV wall candidate — review against source image'
-      : seg.isCurvedSegment
-        ? 'Direct PDF curved vector chord'
-        : seg.isAngled
-          ? 'Direct PDF angled vector wall'
-          : 'Direct PDF vector wall',
-  }));
+  const walls: DetectedWall[] = extraction.wallSegments.map((seg, idx) => {
+    const rawConf = typeof seg.confidence === 'number' ? seg.confidence : isRasterCv ? 0.65 : 0.96;
+    const isNoiseOrDup = Boolean(seg.isDuplicateCandidate);
+    const status: DetectedWall['status'] = !isRasterCv
+      ? 'approved'
+      : isNoiseOrDup
+        ? 'rejected'
+        : rawConf >= 0.76
+          ? 'approved'
+          : 'uncertain';
+
+    return {
+      id: `${isRasterCv ? 'cv' : 'vec'}-wall-${idx + 1}`,
+      x1: seg.x1,
+      y1: seg.y1,
+      x2: seg.x2,
+      y2: seg.y2,
+      wallKind: seg.wallKind,
+      isCurvedSegment: seg.isCurvedSegment || undefined,
+      curveGroupId: seg.curveGroupId,
+      confidence: rawConf,
+      status,
+      source: 'ai',
+      origin: isRasterCv ? 'raster-cv' : 'pdf-vector',
+      isDuplicateCandidate: isNoiseOrDup || undefined,
+      note:
+        seg.classificationNote ||
+        (isRasterCv
+          ? seg.isAngled
+            ? 'Raster CV angled wall candidate — review against source image'
+            : 'Raster CV wall candidate — review against source image'
+          : seg.isCurvedSegment
+            ? 'Direct PDF curved vector chord'
+            : seg.isAngled
+              ? 'Direct PDF angled vector wall'
+              : 'Direct PDF vector wall'),
+    };
+  });
 
   const columns: DetectedColumn[] = (extraction.columns ?? []).map((col, idx) => ({
     id: `vec-col-${idx + 1}`,
@@ -761,6 +997,10 @@ export function buildVectorSeedModel(
     });
   }
 
+  const confirmedWallsCount = walls.filter((w) => w.status === 'approved').length;
+  const uncertainWallsCount = walls.filter((w) => w.status === 'uncertain').length;
+  const rejectedWallsCount = walls.filter((w) => w.status === 'rejected').length;
+
   return {
     version: 1,
     analyzedAt,
@@ -781,9 +1021,270 @@ export function buildVectorSeedModel(
     titleBlock: extraction.titleBlock,
     warnings: [...extraction.warnings],
     summary: isRasterCv
-      ? `Computer-vision line pass traced ${walls.length} candidate wall segment(s) (${extraction.angledSegmentCount} angled) from the raster drawing. Review or run Vision AI + OCR for rooms, openings, and symbols.`
+      ? `Computer-vision pass classified ${walls.length} wall candidate(s) (${confirmedWallsCount} confirmed structural, ${uncertainWallsCount} uncertain, ${rejectedWallsCount} filtered noise/duplicates; ${extraction.angledSegmentCount} angled). Review uncertain segments or run Vision AI for rooms, openings, and symbols.`
       : `Extracted ${walls.length} direct PDF vector wall segment(s) (${extraction.angledSegmentCount} angled, ${extraction.curvedSegmentCount} curved chords), ${columns.length} structural column(s), ${textLabels.filter((t) => t.status === 'approved').length} clean plan label(s), ${extraction.dimensions.length} exact dimension value(s), and ${symbols.length} tagged symbol(s).`,
   };
+}
+
+/**
+ * Deduplicates overlapping/collinear wall candidates and flags remaining thin isolated
+ * candidates so users reviewing dense 100+ segment extractions can clean up geometry in one click.
+ */
+export function deduplicateAndClassifyWallCandidates(walls: DetectedWall[]): {
+  walls: DetectedWall[];
+  removedDuplicatesCount: number;
+} {
+  // Prioritize manually drawn > approved > higher confidence > longer length
+  const ranked = [...walls].sort((a, b) => {
+    const manualDiff = (b.source === 'manual' ? 1 : 0) - (a.source === 'manual' ? 1 : 0);
+    if (manualDiff !== 0) return manualDiff;
+    const statusScore = (s: DetectedWall['status']) => (s === 'approved' ? 2 : s === 'uncertain' ? 1 : 0);
+    const statDiff = statusScore(b.status) - statusScore(a.status);
+    if (statDiff !== 0) return statDiff;
+    if (Math.abs(b.confidence - a.confidence) > 0.01) return b.confidence - a.confidence;
+    return Math.hypot(b.x2 - b.x1, b.y2 - b.y1) - Math.hypot(a.x2 - a.x1, a.y2 - a.y1);
+  });
+
+  const kept: DetectedWall[] = [];
+  let removedDuplicatesCount = 0;
+
+  const segAngle = (w: DetectedWall) => {
+    const a = Math.atan2(w.y2 - w.y1, w.x2 - w.x1);
+    return ((a % Math.PI) + Math.PI) % Math.PI;
+  };
+
+  const pointToSegDist = (px: number, py: number, w: DetectedWall) => {
+    const vx = w.x2 - w.x1;
+    const vy = w.y2 - w.y1;
+    const l2 = vx * vx + vy * vy;
+    if (l2 < 1e-8) return Math.hypot(px - w.x1, py - w.y1);
+    const t = Math.max(0, Math.min(1, ((px - w.x1) * vx + (py - w.y1) * vy) / l2));
+    return Math.hypot(px - (w.x1 + t * vx), py - (w.y1 + t * vy));
+  };
+
+  for (const w of ranked) {
+    const len = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+    if (len < 0.012) {
+      removedDuplicatesCount += 1;
+      continue;
+    }
+
+    const wAngle = segAngle(w);
+    const isDup = kept.some((existing) => {
+      if (existing.status === 'rejected') return false;
+      const eAngle = segAngle(existing);
+      const diffAngle = Math.min(Math.abs(wAngle - eAngle), Math.PI - Math.abs(wAngle - eAngle));
+      if (diffAngle > 0.14) return false; // > ~8 degrees apart
+      const d1 = pointToSegDist(w.x1, w.y1, existing);
+      const d2 = pointToSegDist(w.x2, w.y2, existing);
+      const midD = pointToSegDist((w.x1 + w.x2) / 2, (w.y1 + w.y2) / 2, existing);
+      return d1 < 0.016 && d2 < 0.016 && midD < 0.014;
+    });
+
+    if (isDup && w.source !== 'manual') {
+      removedDuplicatesCount += 1;
+      continue;
+    }
+
+    kept.push({
+      ...w,
+      isDuplicateCandidate: false,
+    });
+  }
+
+  return { walls: kept, removedDuplicatesCount };
+}
+
+/**
+ * Automatically recalculates enclosed room zones from the currently approved wall segments.
+ * Uses a fast normalized 2D occupancy grid flood-fill so edits, deletions, or newly drawn walls
+ * immediately produce clean updated room bounding boxes & polygons while preserving matching room names.
+ */
+export function recalculateRoomBoundariesFromWalls(
+  walls: DetectedWall[],
+  existingRooms: DetectedRoom[],
+  textLabels: DetectedTextLabel[] = []
+): DetectedRoom[] {
+  const approvedWalls = walls.filter((w) => w.status === 'approved');
+  if (approvedWalls.length < 4) {
+    return existingRooms;
+  }
+
+  const G = 160;
+  const grid = new Uint8Array(G * G); // 1 = wall barrier
+
+  const drawWallLine = (x1: number, y1: number, x2: number, y2: number, radius: number) => {
+    const gx1 = Math.round(clamp01(x1) * (G - 1));
+    const gy1 = Math.round(clamp01(y1) * (G - 1));
+    const gx2 = Math.round(clamp01(x2) * (G - 1));
+    const gy2 = Math.round(clamp01(y2) * (G - 1));
+    const steps = Math.max(Math.abs(gx2 - gx1), Math.abs(gy2 - gy1), 1);
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      const cx = Math.round(gx1 + (gx2 - gx1) * t);
+      const cy = Math.round(gy1 + (gy2 - gy1) * t);
+      for (let dy = -radius; dy <= radius; dy += 1) {
+        for (let dx = -radius; dx <= radius; dx += 1) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx >= 0 && nx < G && ny >= 0 && ny < G) {
+            grid[ny * G + nx] = 1;
+          }
+        }
+      }
+    }
+  };
+
+  for (const w of approvedWalls) {
+    drawWallLine(w.x1, w.y1, w.x2, w.y2, 1);
+  }
+
+  // Flood-fill outside space from all 4 borders
+  const visited = new Uint8Array(G * G);
+  const queue = new Int32Array(G * G);
+  let head = 0;
+  let tail = 0;
+  const pushOutside = (x: number, y: number) => {
+    const idx = y * G + x;
+    if (grid[idx] === 0 && visited[idx] === 0) {
+      visited[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < G; x += 1) {
+    pushOutside(x, 0);
+    pushOutside(x, G - 1);
+  }
+  for (let y = 0; y < G; y += 1) {
+    pushOutside(0, y);
+    pushOutside(G - 1, y);
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % G;
+    const y = (idx - x) / G;
+    if (x > 0) pushOutside(x - 1, y);
+    if (x < G - 1) pushOutside(x + 1, y);
+    if (y > 0) pushOutside(x, y - 1);
+    if (y < G - 1) pushOutside(x, y + 1);
+  }
+
+  // Connected components of remaining unvisited interior cells = enclosed rooms
+  const minRoomCells = Math.max(18, Math.round(G * G * 0.004));
+  const usedExistingIds = new Set<string>();
+  const computedRooms: DetectedRoom[] = [];
+
+  for (let y = 1; y < G - 1; y += 1) {
+    for (let x = 1; x < G - 1; x += 1) {
+      const startIdx = y * G + x;
+      if (grid[startIdx] !== 0 || visited[startIdx] !== 0) continue;
+
+      let cHead = 0;
+      let cTail = 0;
+      visited[startIdx] = 2;
+      queue[cTail++] = startIdx;
+
+      let minGX = x;
+      let maxGX = x;
+      let minGY = y;
+      let maxGY = y;
+      let sumX = 0;
+      let sumY = 0;
+
+      while (cHead < cTail) {
+        const idx = queue[cHead++];
+        const cx = idx % G;
+        const cy = (idx - cx) / G;
+        sumX += cx;
+        sumY += cy;
+        if (cx < minGX) minGX = cx;
+        if (cx > maxGX) maxGX = cx;
+        if (cy < minGY) minGY = cy;
+        if (cy > maxGY) maxGY = cy;
+
+        const neighbors = [
+          [cx - 1, cy],
+          [cx + 1, cy],
+          [cx, cy - 1],
+          [cx, cy + 1],
+        ];
+        for (const [nx, ny] of neighbors) {
+          if (nx <= 0 || nx >= G - 1 || ny <= 0 || ny >= G - 1) continue;
+          const nIdx = ny * G + nx;
+          if (grid[nIdx] === 0 && visited[nIdx] === 0) {
+            visited[nIdx] = 2;
+            queue[cTail++] = nIdx;
+          }
+        }
+      }
+
+      if (cTail < minRoomCells) continue;
+
+      const round4 = (n: number) => Math.round(n * 10000) / 10000;
+      const rx = round4(minGX / (G - 1));
+      const ry = round4(minGY / (G - 1));
+      const rw = round4(Math.max(0.02, (maxGX - minGX + 2) / (G - 1)));
+      const rh = round4(Math.max(0.02, (maxGY - minGY + 2) / (G - 1)));
+      const centX = sumX / cTail / (G - 1);
+      const centY = sumY / cTail / (G - 1);
+
+      // Preserve existing room name & type if centroid falls inside an existing room
+      const matchedExisting = existingRooms.find(
+        (er) =>
+          !usedExistingIds.has(er.id) &&
+          centX >= er.x &&
+          centX <= er.x + er.width &&
+          centY >= er.y &&
+          centY <= er.y + er.height
+      );
+      if (matchedExisting) usedExistingIds.add(matchedExisting.id);
+
+      // Or match a room-label annotation inside the region
+      const matchedLabel =
+        !matchedExisting
+          ? textLabels.find(
+              (tl) =>
+                tl.status !== 'rejected' &&
+                tl.kind === 'room-label' &&
+                tl.x >= rx &&
+                tl.x <= rx + rw &&
+                tl.y >= ry &&
+                tl.y <= ry + rh
+            )
+          : undefined;
+
+      const roomName =
+        matchedExisting?.name ||
+        matchedLabel?.text ||
+        `Room ${computedRooms.length + 1}`;
+      const roomType = matchedExisting?.roomType || normalizeRoomType(roomName);
+
+      computedRooms.push({
+        id: matchedExisting?.id || `recalc-room-${computedRooms.length + 1}`,
+        name: roomName,
+        roomType,
+        x: rx,
+        y: ry,
+        width: Math.min(1 - rx, rw),
+        height: Math.min(1 - ry, rh),
+        polygon: [
+          { x: rx, y: ry },
+          { x: Math.min(1, rx + rw), y: ry },
+          { x: Math.min(1, rx + rw), y: Math.min(1, ry + rh) },
+          { x: rx, y: Math.min(1, ry + rh) },
+        ],
+        confidence: matchedExisting ? Math.max(0.84, matchedExisting.confidence) : 0.85,
+        status: 'approved',
+        source: matchedExisting?.source || 'ai',
+        origin: 'manual',
+        note: 'Recalculated automatically from approved wall boundaries',
+      });
+    }
+  }
+
+  return computedRooms.length > 0 ? computedRooms : existingRooms;
 }
 
 /**
@@ -797,10 +1298,55 @@ export function mergeVectorAndAiModels(
   aiModel: IntermediateDrawingModel,
   symbolLibrary: SymbolMappingDefinition[]
 ): IntermediateDrawingModel {
-  if (!extraction || extraction.sourceKind !== 'vector-pdf' || extraction.wallSegments.length < 4) {
+  if (!extraction || extraction.wallSegments.length < 4) {
     return {
       ...aiModel,
       sourceKind: extraction?.sourceKind ?? 'raster-image',
+      furniture: aiModel.furniture ?? [],
+    };
+  }
+
+  // For scanned PDFs & raster images: keep Vision AI semantic walls/rooms/symbols,
+  // and cross-validate AI walls against high-confidence raster CV wall lines without flooding duplicates.
+  if (extraction.sourceKind !== 'vector-pdf') {
+    const cvStrongWalls = extraction.wallSegments.filter(
+      (s) => !s.isDuplicateCandidate && (s.confidence ?? 0.65) >= 0.72
+    );
+    const crossCheckedWalls: DetectedWall[] = aiModel.walls.map((aw) => {
+      const midX = (aw.x1 + aw.x2) / 2;
+      const midY = (aw.y1 + aw.y2) / 2;
+      const corroborated = cvStrongWalls.some((cv) => {
+        const cMidX = (cv.x1 + cv.x2) / 2;
+        const cMidY = (cv.y1 + cv.y2) / 2;
+        return Math.hypot(midX - cMidX, midY - cMidY) < 0.04;
+      });
+      return {
+        ...aw,
+        confidence: corroborated ? Math.min(0.96, round2(aw.confidence + 0.06)) : aw.confidence,
+        origin: 'vision-ai',
+      };
+    });
+
+    // If Vision AI returned very few walls (< 4) on a raster drawing, supplement with strong CV walls as uncertain
+    if (crossCheckedWalls.length < 4 && cvStrongWalls.length >= 4) {
+      const cvSeed = buildVectorSeedModel(extraction, symbolLibrary, aiModel.analyzedAt);
+      for (const cvw of cvSeed.walls) {
+        if (cvw.isDuplicateCandidate) continue;
+        const dup = crossCheckedWalls.some(
+          (aw) =>
+            Math.hypot((aw.x1 + aw.x2) / 2 - (cvw.x1 + cvw.x2) / 2, (aw.y1 + aw.y2) / 2 - (cvw.y1 + cvw.y2) / 2) <
+            0.03
+        );
+        if (!dup) crossCheckedWalls.push(cvw);
+      }
+    }
+
+    const { walls: cleanedWalls } = deduplicateAndClassifyWallCandidates(crossCheckedWalls);
+    return {
+      ...aiModel,
+      sourceKind: extraction.sourceKind,
+      providerModel: `hybrid-raster-cv+${aiModel.providerModel}`,
+      walls: cleanedWalls,
       furniture: aiModel.furniture ?? [],
     };
   }
@@ -1249,7 +1795,7 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
       };
     });
 
-  // 3. Openings (approved only)
+  // 3. Openings (approved only — preserve door swing direction)
   const newOpenings: ArchitecturalOpening[] = model.openings
     .filter((o) => o.status === 'approved')
     .map((o, idx): ArchitecturalOpening => ({
@@ -1260,6 +1806,7 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
       y: toYM(o.y),
       width: Math.max(0.5, Math.min(4.0, round2(o.widthNorm * mapW))),
       rotation: o.rotationDeg,
+      swingDirection: o.kind === 'door' ? o.swingDirection : undefined,
     }));
 
   // 4. Staircases (approved only)

@@ -1,18 +1,23 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Columns2,
   Crop,
   DoorOpen,
   Eye,
   EyeOff,
   HelpCircle,
+  LayoutGrid,
   Layers,
   Lock,
   MousePointer2,
   Plus,
+  Redo2,
   Ruler,
+  Sparkles,
   Square,
   Trash2,
+  Undo2,
   Unlock,
   XCircle,
   Zap,
@@ -64,17 +69,23 @@ interface DrawingReviewCanvasProps {
   layers: DrawingLayerState[];
   mode: ReviewCanvasMode;
   onChangeMode: (mode: ReviewCanvasMode) => void;
-  onChangeModel: (next: IntermediateDrawingModel) => void;
+  onChangeModel: (next: IntermediateDrawingModel, options?: { recordHistory?: boolean }) => void;
   onChangeLayers: (next: DrawingLayerState[]) => void;
   onCalibrationPairPicked?: (pointA: NormalizedPoint, pointB: NormalizedPoint) => void;
   onLegendCropRectPicked?: (rect: NormalizedRect) => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onDeduplicateWalls?: () => void;
+  onRecalculateRooms?: () => void;
   showInspector?: boolean;
 }
 
 const STATUS_COLORS: Record<DetectionStatus, string> = {
   approved: '#10b981',
   uncertain: '#f59e0b',
-  rejected: '#64748b',
+  rejected: '#ef4444',
 };
 
 const ROOM_TYPE_OPTIONS: RoomType[] = [
@@ -105,29 +116,48 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
   onChangeLayers,
   onCalibrationPairPicked,
   onLegendCropRectPicked,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
+  onDeduplicateWalls,
+  onRecalculateRooms,
   showInspector = true,
 }) => {
   const [zoom, setZoom] = useState(1);
   const [imageOpacity, setImageOpacity] = useState(0.75);
   const [showCadOverlay, setShowCadOverlay] = useState(true);
+  const [viewLayout, setViewLayout] = useState<'overlay' | 'side-by-side'>('overlay');
   const [selected, setSelected] = useState<SelectedReviewEntity>(null);
-  const [showRejected, setShowRejected] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'active' | 'all' | 'approved' | 'uncertain' | 'rejected'>('active');
   const [activeSymbolMappingId, setActiveSymbolMappingId] = useState<string>(
     symbolMappings.find((s) => s.enabled)?.id ?? ''
   );
 
-  // Interactive gesture states
-  const [calPointA, setCalPointA] = useState<NormalizedPoint | null>(calibration.pointA ?? null);
+  // Interactive gesture states — always start calPointA at null so recalibration requires 2 fresh clicks
+  const [calPointA, setCalPointA] = useState<NormalizedPoint | null>(null);
+  const [pointerHover, setPointerHover] = useState<NormalizedPoint | null>(null);
   const [draftWallStart, setDraftWallStart] = useState<NormalizedPoint | null>(null);
   const [dragBoxStart, setDragBoxStart] = useState<NormalizedPoint | null>(null);
   const [dragBoxCurrent, setDragBoxCurrent] = useState<NormalizedPoint | null>(null);
   const [draggingEntity, setDraggingEntity] = useState<
     | { kind: 'opening' | 'symbol' | 'room' | 'label' | 'furniture'; id: string; offsetX: number; offsetY: number }
     | { kind: 'wall-p1' | 'wall-p2'; id: string }
+    | { kind: 'wall-move'; id: string; startX: number; startY: number; origX1: number; origY1: number; origX2: number; origY2: number }
+    | { kind: 'room-se'; id: string }
     | null
   >(null);
+  const hasRecordedDragStartRef = useRef(false);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+
+  useEffect(() => {
+    setCalPointA(null);
+    setDraftWallStart(null);
+    setDragBoxStart(null);
+    setDragBoxCurrent(null);
+    setDraggingEntity(null);
+  }, [mode]);
 
   const layerMap = useMemo(() => {
     const map = new Map<DrawingLayerId, DrawingLayerState>();
@@ -240,76 +270,142 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
 
   const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const pt = getNormCoords(e);
+    setPointerHover(pt);
+
     if (dragBoxStart) {
       setDragBoxCurrent(pt);
       return;
     }
 
     if (draggingEntity && mode === 'select') {
+      const recordHistory = !hasRecordedDragStartRef.current;
+      hasRecordedDragStartRef.current = true;
+
       if ((draggingEntity.kind === 'wall-p1' || draggingEntity.kind === 'wall-p2') && !isLocked('walls')) {
-        onChangeModel({
-          ...model,
-          walls: model.walls.map((w) =>
-            w.id === draggingEntity.id
-              ? draggingEntity.kind === 'wall-p1'
-                ? { ...w, x1: clamp01(pt.x), y1: clamp01(pt.y) }
-                : { ...w, x2: clamp01(pt.x), y2: clamp01(pt.y) }
-              : w
-          ),
-        });
+        onChangeModel(
+          {
+            ...model,
+            walls: model.walls.map((w) =>
+              w.id === draggingEntity.id
+                ? draggingEntity.kind === 'wall-p1'
+                  ? { ...w, x1: clamp01(pt.x), y1: clamp01(pt.y) }
+                  : { ...w, x2: clamp01(pt.x), y2: clamp01(pt.y) }
+                : w
+            ),
+          },
+          { recordHistory }
+        );
+      } else if (draggingEntity.kind === 'wall-move' && !isLocked('walls')) {
+        const dx = pt.x - draggingEntity.startX;
+        const dy = pt.y - draggingEntity.startY;
+        onChangeModel(
+          {
+            ...model,
+            walls: model.walls.map((w) =>
+              w.id === draggingEntity.id
+                ? {
+                    ...w,
+                    x1: clamp01(draggingEntity.origX1 + dx),
+                    y1: clamp01(draggingEntity.origY1 + dy),
+                    x2: clamp01(draggingEntity.origX2 + dx),
+                    y2: clamp01(draggingEntity.origY2 + dy),
+                  }
+                : w
+            ),
+          },
+          { recordHistory }
+        );
+      } else if (draggingEntity.kind === 'room-se' && !isLocked('rooms')) {
+        onChangeModel(
+          {
+            ...model,
+            rooms: model.rooms.map((r) => {
+              if (r.id !== draggingEntity.id) return r;
+              const newW = Math.max(0.025, Math.min(1 - r.x, pt.x - r.x));
+              const newH = Math.max(0.025, Math.min(1 - r.y, pt.y - r.y));
+              const sx = newW / Math.max(1e-4, r.width);
+              const sy = newH / Math.max(1e-4, r.height);
+              return {
+                ...r,
+                width: newW,
+                height: newH,
+                polygon: r.polygon?.map((v) => ({
+                  x: clamp01(r.x + (v.x - r.x) * sx),
+                  y: clamp01(r.y + (v.y - r.y) * sy),
+                })),
+              };
+            }),
+          },
+          { recordHistory }
+        );
       } else if (draggingEntity.kind === 'opening' && !isLocked('openings')) {
-        onChangeModel({
-          ...model,
-          openings: model.openings.map((o) =>
-            o.id === draggingEntity.id
-              ? { ...o, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
-              : o
-          ),
-        });
+        onChangeModel(
+          {
+            ...model,
+            openings: model.openings.map((o) =>
+              o.id === draggingEntity.id
+                ? { ...o, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
+                : o
+            ),
+          },
+          { recordHistory }
+        );
       } else if (draggingEntity.kind === 'symbol' && !isLocked('symbols')) {
-        onChangeModel({
-          ...model,
-          symbols: model.symbols.map((s) =>
-            s.id === draggingEntity.id
-              ? { ...s, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
-              : s
-          ),
-        });
+        onChangeModel(
+          {
+            ...model,
+            symbols: model.symbols.map((s) =>
+              s.id === draggingEntity.id
+                ? { ...s, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
+                : s
+            ),
+          },
+          { recordHistory }
+        );
       } else if (draggingEntity.kind === 'furniture' && !isLocked('furniture')) {
-        onChangeModel({
-          ...model,
-          furniture: (model.furniture ?? []).map((f) =>
-            f.id === draggingEntity.id
-              ? { ...f, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
-              : f
-          ),
-        });
+        onChangeModel(
+          {
+            ...model,
+            furniture: (model.furniture ?? []).map((f) =>
+              f.id === draggingEntity.id
+                ? { ...f, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
+                : f
+            ),
+          },
+          { recordHistory }
+        );
       } else if (draggingEntity.kind === 'room' && !isLocked('rooms')) {
-        onChangeModel({
-          ...model,
-          rooms: model.rooms.map((r) => {
-            if (r.id !== draggingEntity.id) return r;
-            const nx = clamp01(Math.min(1 - r.width, pt.x - draggingEntity.offsetX));
-            const ny = clamp01(Math.min(1 - r.height, pt.y - draggingEntity.offsetY));
-            const dx = nx - r.x;
-            const dy = ny - r.y;
-            return {
-              ...r,
-              x: nx,
-              y: ny,
-              polygon: r.polygon?.map((v) => ({ x: clamp01(v.x + dx), y: clamp01(v.y + dy) })),
-            };
-          }),
-        });
+        onChangeModel(
+          {
+            ...model,
+            rooms: model.rooms.map((r) => {
+              if (r.id !== draggingEntity.id) return r;
+              const nx = clamp01(Math.min(1 - r.width, pt.x - draggingEntity.offsetX));
+              const ny = clamp01(Math.min(1 - r.height, pt.y - draggingEntity.offsetY));
+              const dx = nx - r.x;
+              const dy = ny - r.y;
+              return {
+                ...r,
+                x: nx,
+                y: ny,
+                polygon: r.polygon?.map((v) => ({ x: clamp01(v.x + dx), y: clamp01(v.y + dy) })),
+              };
+            }),
+          },
+          { recordHistory }
+        );
       } else if (draggingEntity.kind === 'label' && !isLocked('labels')) {
-        onChangeModel({
-          ...model,
-          textLabels: model.textLabels.map((t) =>
-            t.id === draggingEntity.id
-              ? { ...t, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
-              : t
-          ),
-        });
+        onChangeModel(
+          {
+            ...model,
+            textLabels: model.textLabels.map((t) =>
+              t.id === draggingEntity.id
+                ? { ...t, x: clamp01(pt.x - draggingEntity.offsetX), y: clamp01(pt.y - draggingEntity.offsetY) }
+                : t
+            ),
+          },
+          { recordHistory }
+        );
       }
     }
   };
@@ -345,6 +441,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
     setDragBoxStart(null);
     setDragBoxCurrent(null);
     setDraggingEntity(null);
+    hasRecordedDragStartRef.current = false;
   };
 
   const updateSelectedStatus = (status: DetectionStatus) => {
@@ -434,7 +531,11 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
     onChangeLayers(layers.map((l) => (l.id === id ? { ...l, locked: !l.locked } : l)));
   };
 
-  const shouldRenderStatus = (status: DetectionStatus) => status !== 'rejected' || showRejected;
+  const shouldRenderStatus = (status: DetectionStatus) => {
+    if (statusFilter === 'all') return true;
+    if (statusFilter === 'active') return status !== 'rejected';
+    return status === statusFilter;
+  };
 
   const selectedObj = useMemo(() => {
     if (!selected) return null;
@@ -497,7 +598,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
             })}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {mode === 'add-symbol' && symbolMappings.length > 0 && (
               <select
                 value={activeSymbolMappingId}
@@ -514,6 +615,56 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
               </select>
             )}
 
+            {/* Undo / Redo & Cleanup Tools */}
+            {(onUndo || onRedo || onDeduplicateWalls || onRecalculateRooms) && (
+              <div className="flex items-center gap-1 border-r border-slate-800 pr-2">
+                {onUndo && (
+                  <button
+                    type="button"
+                    disabled={!canUndo}
+                    onClick={onUndo}
+                    className="p-1 rounded bg-[#0d1117] border border-slate-800 text-slate-300 hover:text-white disabled:opacity-35"
+                    title="Undo (Ctrl+Z)"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {onRedo && (
+                  <button
+                    type="button"
+                    disabled={!canRedo}
+                    onClick={onRedo}
+                    className="p-1 rounded bg-[#0d1117] border border-slate-800 text-slate-300 hover:text-white disabled:opacity-35"
+                    title="Redo (Ctrl+Y)"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {onDeduplicateWalls && (
+                  <button
+                    type="button"
+                    onClick={onDeduplicateWalls}
+                    className="px-2 py-1 rounded bg-[#0d1117] border border-slate-800 hover:border-amber-500/40 text-amber-300 text-[11px] font-medium flex items-center gap-1"
+                    title="Remove duplicate & overlapping wall candidates"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    Dedup
+                  </button>
+                )}
+                {onRecalculateRooms && (
+                  <button
+                    type="button"
+                    onClick={onRecalculateRooms}
+                    className="px-2 py-1 rounded bg-[#0d1117] border border-slate-800 hover:border-emerald-500/40 text-emerald-300 text-[11px] font-medium flex items-center gap-1"
+                    title="Recalculate room boundaries automatically from approved walls"
+                  >
+                    <LayoutGrid className="w-3 h-3" />
+                    Recalc Rooms
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Visual Alignment Comparison Quick Toggles */}
             <div className="flex items-center gap-1 border-r border-slate-800 pr-2">
               <button
@@ -524,10 +675,10 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                     ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                     : 'bg-[#0d1117] border-slate-800 text-slate-500'
                 }`}
-                title="Show / Hide Reference PDF"
+                title="Show / Hide Original Drawing"
               >
                 {isVisible('referenceImage') ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-                PDF
+                Original
               </button>
               <button
                 type="button"
@@ -537,10 +688,23 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                     ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                     : 'bg-[#0d1117] border-slate-800 text-slate-500'
                 }`}
-                title="Show / Hide Reconstructed CAD Geometry"
+                title="Show / Hide Detected CAD Overlay (Compare with Original)"
               >
                 {showCadOverlay ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
                 CAD
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewLayout((prev) => (prev === 'overlay' ? 'side-by-side' : 'overlay'))}
+                className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 border ${
+                  viewLayout === 'side-by-side'
+                    ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-200'
+                    : 'bg-[#0d1117] border-slate-800 text-slate-300 hover:border-slate-600'
+                }`}
+                title="Toggle Side-by-Side Original vs Reconstructed CAD Preview"
+              >
+                <Columns2 className="w-3 h-3" />
+                {viewLayout === 'side-by-side' ? 'Side-by-Side' : 'Overlay'}
               </button>
             </div>
 
@@ -581,6 +745,48 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
           </div>
         </div>
 
+        {/* Status Legend & Quick Filter Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0d1117] border border-slate-800/80 text-[11px]">
+          <div className="flex flex-wrap items-center gap-3 text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-4 h-0.5 bg-emerald-400 inline-block" />
+              Confirmed
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-4 border-t-2 border-dashed border-amber-400 inline-block" />
+              Uncertain
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-4 border-t-2 border-dotted border-rose-400 inline-block" />
+              Rejected / Noise
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            {(
+              [
+                { id: 'active', label: 'Active' },
+                { id: 'approved', label: 'Confirmed' },
+                { id: 'uncertain', label: 'Uncertain' },
+                { id: 'rejected', label: 'Rejected' },
+                { id: 'all', label: 'All' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setStatusFilter(f.id)}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium transition ${
+                  statusFilter === f.id
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-slate-800/70 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         {/* Active Mode Instruction Strip */}
         {mode !== 'select' && (
           <div className="px-3 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-200 flex items-center justify-between">
@@ -610,21 +816,52 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
           </div>
         )}
 
-        {/* Interactive SVG Over Drawing */}
-        <div className="bg-[#090d14] border border-slate-800 rounded-xl overflow-auto max-h-[480px] min-h-[340px] flex items-start justify-center p-2">
-          <div style={{ width: `${Math.round(zoom * 100)}%`, minWidth: '480px' }}>
+        {/* Interactive SVG Over Drawing (Overlay or Side-by-Side Comparison) */}
+        <div
+          className={`bg-[#090d14] border border-slate-800 rounded-xl overflow-auto max-h-[480px] min-h-[340px] p-2 ${
+            viewLayout === 'side-by-side'
+              ? 'grid grid-cols-1 md:grid-cols-2 gap-2.5 items-start'
+              : 'flex items-start justify-center'
+          }`}
+        >
+          {viewLayout === 'side-by-side' && (
+            <div className="space-y-1 min-w-0">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-1 flex items-center justify-between">
+                <span>Original Drawing ({source.detectedFormat || source.mimeType})</span>
+                <span>{source.imageWidthPx} × {source.imageHeightPx} px</span>
+              </div>
+              <div className="overflow-auto rounded border border-slate-800 bg-white">
+                <img
+                  src={source.preparedImageDataUrl}
+                  alt={source.originalFileName}
+                  style={{ width: `${Math.round(zoom * 100)}%` }}
+                  className="block h-auto max-w-none select-none"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className={viewLayout === 'side-by-side' ? 'space-y-1 min-w-0 overflow-auto' : ''} style={viewLayout === 'overlay' ? { width: `${Math.round(zoom * 100)}%`, minWidth: '480px' } : undefined}>
+            {viewLayout === 'side-by-side' && (
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400 px-1 flex items-center justify-between">
+                <span>Reconstructed 2D CAD (Editable)</span>
+                <span>{model.walls.length} walls · {model.rooms.length} rooms · {model.openings.length} openings</span>
+              </div>
+            )}
+            <div style={viewLayout === 'side-by-side' ? { width: `${Math.round(zoom * 100)}%` } : undefined}>
             <svg
               ref={svgRef}
               viewBox={`0 0 ${vbW} ${vbH}`}
               onPointerDown={handleSvgPointerDown}
               onPointerMove={handleSvgPointerMove}
               onPointerUp={handleSvgPointerUp}
+              onPointerLeave={() => setPointerHover(null)}
               className={`w-full h-auto select-none block rounded bg-white ${
                 mode === 'select' ? 'cursor-default' : 'cursor-crosshair'
               }`}
             >
-              {/* Layer 0: Reference Drawing Image */}
-              {isVisible('referenceImage') && (
+              {/* Layer 0: Reference Drawing Image (hidden in side-by-side right pane so CAD stands out clearly) */}
+              {viewLayout === 'overlay' && isVisible('referenceImage') && (
                 <image
                   href={source.preparedImageDataUrl}
                   x={0}
@@ -698,11 +935,28 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                       >
                         {room.name}
                       </text>
+                      {isSel && mode === 'select' && !isLocked('rooms') && (
+                        <rect
+                          x={(room.x + room.width) * vbW - 6}
+                          y={(room.y + room.height) * vbH - 6}
+                          width={12}
+                          height={12}
+                          rx={2}
+                          fill="#38bdf8"
+                          stroke="#ffffff"
+                          strokeWidth={2}
+                          className="cursor-nwse-resize"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            setDraggingEntity({ kind: 'room-se', id: room.id });
+                          }}
+                        />
+                      )}
                     </g>
                   );
                 })}
 
-              {/* Layer 2: Walls (with interactive endpoint drag handles when selected) */}
+              {/* Layer 2: Walls (with whole-wall drag & interactive endpoint handles when selected) */}
               {showCadOverlay && isVisible('walls') &&
                 model.walls.filter((w) => shouldRenderStatus(w.status)).map((wall) => {
                   const isSel = selected?.kind === 'wall' && selected.id === wall.id;
@@ -711,8 +965,14 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                     : wall.isCurvedSegment && wall.status === 'approved'
                     ? '#06b6d4'
                     : STATUS_COLORS[wall.status];
+                  const dashArray =
+                    wall.status === 'approved'
+                      ? undefined
+                      : wall.status === 'uncertain'
+                      ? '7 4'
+                      : '2 4';
                   return (
-                    <g key={wall.id}>
+                    <g key={wall.id} opacity={wall.status === 'rejected' ? 0.55 : 1}>
                       <line
                         x1={wall.x1 * vbW}
                         y1={wall.y1 * vbH}
@@ -721,12 +981,25 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         stroke={stroke}
                         strokeWidth={isSel ? 7 : wall.wallKind === 'external' ? 5 : 3.5}
                         strokeLinecap="round"
-                        strokeDasharray={wall.status === 'approved' ? undefined : '7 4'}
-                        className="cursor-pointer"
+                        strokeDasharray={dashArray}
+                        className="cursor-move"
                         onPointerDown={(e) => {
                           if (mode !== 'select') return;
                           e.stopPropagation();
                           setSelected({ kind: 'wall', id: wall.id });
+                          if (!isLocked('walls')) {
+                            const pt = getNormCoords(e as unknown as React.PointerEvent<SVGSVGElement>);
+                            setDraggingEntity({
+                              kind: 'wall-move',
+                              id: wall.id,
+                              startX: pt.x,
+                              startY: pt.y,
+                              origX1: wall.x1,
+                              origY1: wall.y1,
+                              origX2: wall.x2,
+                              origY2: wall.y2,
+                            });
+                          }
                         }}
                       />
                       {isSel && mode === 'select' && !isLocked('walls') && (
@@ -869,13 +1142,16 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                   );
                 })}
 
-              {/* Layer 5: Openings */}
+              {/* Layer 5: Openings (Doors with Swing Arcs & Windows) */}
               {showCadOverlay && isVisible('openings') &&
                 model.openings.filter((o) => shouldRenderStatus(o.status)).map((op) => {
                   const isSel = selected?.kind === 'opening' && selected.id === op.id;
                   const cx = op.x * vbW;
                   const cy = op.y * vbH;
-                  const w = op.widthNorm * vbW;
+                  const w = Math.max(18, op.widthNorm * vbW);
+                  const swing = op.swingDirection || 'left-in';
+                  const swingDirY = swing.endsWith('-out') ? -1 : 1;
+                  const swingHingeLeft = swing.startsWith('left');
                   return (
                     <g
                       key={op.id}
@@ -896,6 +1172,34 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         }
                       }}
                     >
+                      {op.kind === 'door' && swing !== 'sliding' && (
+                        swing === 'double' ? (
+                          <g fill="none" stroke={isSel ? '#38bdf8' : '#d97706'} strokeWidth={1.6} strokeDasharray="3 2">
+                            <path d={`M ${-w / 2} 0 A ${w / 2} ${w / 2} 0 0 1 0 ${w / 2}`} />
+                            <path d={`M ${w / 2} 0 A ${w / 2} ${w / 2} 0 0 0 0 ${w / 2}`} />
+                            <line x1={-w / 2} y1={0} x2={-w / 2} y2={w / 2} strokeDasharray={undefined} />
+                            <line x1={w / 2} y1={0} x2={w / 2} y2={w / 2} strokeDasharray={undefined} />
+                          </g>
+                        ) : (
+                          <g fill="none" stroke={isSel ? '#38bdf8' : '#d97706'} strokeWidth={1.6} strokeDasharray="3 2">
+                            {swingHingeLeft ? (
+                              <>
+                                <line x1={-w / 2} y1={0} x2={-w / 2} y2={swingDirY * w} strokeDasharray={undefined} />
+                                <path
+                                  d={`M ${w / 2} 0 A ${w} ${w} 0 0 ${swingDirY > 0 ? 1 : 0} ${-w / 2} ${swingDirY * w}`}
+                                />
+                              </>
+                            ) : (
+                              <>
+                                <line x1={w / 2} y1={0} x2={w / 2} y2={swingDirY * w} strokeDasharray={undefined} />
+                                <path
+                                  d={`M ${-w / 2} 0 A ${w} ${w} 0 0 ${swingDirY > 0 ? 0 : 1} ${w / 2} ${swingDirY * w}`}
+                                />
+                              </>
+                            )}
+                          </g>
+                        )
+                      )}
                       <rect
                         x={-w / 2}
                         y={-6}
@@ -1037,7 +1341,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                     .filter(
                       (t) =>
                         shouldRenderStatus(t.status) &&
-                        (showRejected || (t.kind !== 'legend-text' && t.kind !== 'title-block'))
+                        (statusFilter === 'all' || statusFilter === 'rejected' || (t.kind !== 'legend-text' && t.kind !== 'title-block'))
                     )
                     .map((lbl) => {
                       const isSel = selected?.kind === 'label' && selected.id === lbl.id;
@@ -1101,30 +1405,84 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                 </g>
               )}
 
-              {/* Active Calibration Point A */}
+              {/* Active Calibration Point A + Live Rubber-Band Preview */}
               {calPointA && (
-                <circle
-                  cx={calPointA.x * vbW}
-                  cy={calPointA.y * vbH}
-                  r={7}
-                  fill="#0ea5e9"
-                  stroke="#ffffff"
-                  strokeWidth={2}
-                  pointerEvents="none"
-                />
+                <g pointerEvents="none">
+                  {pointerHover && mode === 'calibrate' && (
+                    <>
+                      <line
+                        x1={calPointA.x * vbW}
+                        y1={calPointA.y * vbH}
+                        x2={pointerHover.x * vbW}
+                        y2={pointerHover.y * vbH}
+                        stroke="#0ea5e9"
+                        strokeWidth={3}
+                        strokeDasharray="6 3"
+                      />
+                      <circle
+                        cx={pointerHover.x * vbW}
+                        cy={pointerHover.y * vbH}
+                        r={5}
+                        fill="#0ea5e9"
+                        stroke="#ffffff"
+                        strokeWidth={1.5}
+                      />
+                      <text
+                        x={((calPointA.x + pointerHover.x) / 2) * vbW}
+                        y={((calPointA.y + pointerHover.y) / 2) * vbH - 8}
+                        textAnchor="middle"
+                        fontSize={11}
+                        fontWeight={700}
+                        fill="#0284c7"
+                        stroke="#ffffff"
+                        strokeWidth={3}
+                        paintOrder="stroke"
+                      >
+                        {Math.round(
+                          Math.hypot(
+                            (pointerHover.x - calPointA.x) * source.imageWidthPx,
+                            (pointerHover.y - calPointA.y) * source.imageHeightPx
+                          )
+                        )}{' '}
+                        px
+                      </text>
+                    </>
+                  )}
+                  <circle
+                    cx={calPointA.x * vbW}
+                    cy={calPointA.y * vbH}
+                    r={7}
+                    fill="#0ea5e9"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                </g>
               )}
 
-              {/* Active Draft Wall Start */}
+              {/* Active Draft Wall Start + Live Rubber-Band Preview */}
               {draftWallStart && (
-                <circle
-                  cx={draftWallStart.x * vbW}
-                  cy={draftWallStart.y * vbH}
-                  r={6}
-                  fill="#38bdf8"
-                  stroke="#ffffff"
-                  strokeWidth={2}
-                  pointerEvents="none"
-                />
+                <g pointerEvents="none">
+                  {pointerHover && mode === 'add-wall' && (
+                    <line
+                      x1={draftWallStart.x * vbW}
+                      y1={draftWallStart.y * vbH}
+                      x2={pointerHover.x * vbW}
+                      y2={pointerHover.y * vbH}
+                      stroke="#38bdf8"
+                      strokeWidth={4}
+                      strokeDasharray="6 3"
+                      strokeLinecap="round"
+                    />
+                  )}
+                  <circle
+                    cx={draftWallStart.x * vbW}
+                    cy={draftWallStart.y * vbH}
+                    r={6}
+                    fill="#38bdf8"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                </g>
               )}
 
               {/* Active Drag Rectangle (Legend Crop or Add Room) */}
@@ -1142,6 +1500,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                 />
               )}
             </svg>
+            </div>
           </div>
         </div>
       </div>
@@ -1153,15 +1512,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
           <div className="bg-[#11161f] border border-slate-800 rounded-xl p-3 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-white">Detection Inspector</span>
-              <label className="flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={showRejected}
-                  onChange={(e) => setShowRejected(e.target.checked)}
-                  className="accent-sky-500"
-                />
-                Show rejected
-              </label>
+              <span className="text-[10px] text-slate-400">
+                {calibration.calibrated ? 'Calibrated Scale' : 'Uncalibrated'}
+              </span>
             </div>
 
             {!selected || !selectedObj ? (
@@ -1178,9 +1531,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                     {'origin' in selectedObj && selectedObj.origin && (
                       <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] text-slate-300">
                         {selectedObj.origin === 'pdf-vector'
-                          ? 'PDF Vector'
+                          ? 'Vector / CAD'
                           : selectedObj.origin === 'raster-cv'
-                          ? 'Raster CV'
+                          ? 'Local CV/OCR'
                           : selectedObj.origin === 'vision-ai'
                           ? 'Vision AI'
                           : 'Manual'}
@@ -1263,8 +1616,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         </option>
                       ))}
                     </select>
-                    <div className="text-[11px] text-slate-400">
-                      Est. size: {round2(selectedObj.width * calibration.drawingWidthMeters)} m ×{' '}
+                    <div className={`text-[11px] ${calibration.calibrated ? 'text-emerald-300' : 'text-amber-300'}`}>
+                      {calibration.calibrated ? 'Size: ' : 'Est. (uncalibrated): ~'}
+                      {round2(selectedObj.width * calibration.drawingWidthMeters)} m ×{' '}
                       {round2(selectedObj.height * calibration.drawingHeightMeters)} m
                     </div>
                   </div>
@@ -1289,8 +1643,28 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                       <option value="external">External Wall</option>
                       <option value="internal">Internal Partition Wall</option>
                     </select>
-                    <div className="text-[11px] text-slate-400">
-                      Length:{' '}
+                    <label className="block text-[11px] text-slate-400">
+                      Wall Thickness (m) — {Math.round((selectedObj.thicknessMeters ?? (selectedObj.wallKind === 'external' ? 0.23 : 0.15)) * 1000)} mm
+                      <input
+                        type="number"
+                        min={0.05}
+                        max={0.8}
+                        step={0.01}
+                        value={selectedObj.thicknessMeters ?? (selectedObj.wallKind === 'external' ? 0.23 : 0.15)}
+                        onChange={(e) => {
+                          const val = Math.max(0.05, Math.min(0.8, Number(e.target.value) || 0.15));
+                          onChangeModel({
+                            ...model,
+                            walls: model.walls.map((w) =>
+                              w.id === selected.id ? { ...w, thicknessMeters: round2(val) } : w
+                            ),
+                          });
+                        }}
+                        className="w-full mt-1 px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
+                      />
+                    </label>
+                    <div className={`text-[11px] ${calibration.calibrated ? 'text-emerald-300' : 'text-amber-300'}`}>
+                      {calibration.calibrated ? 'Length: ' : 'Est. (uncalibrated): ~'}
                       {round2(
                         Math.hypot(
                           (selectedObj.x2 - selectedObj.x1) * calibration.drawingWidthMeters,
@@ -1299,45 +1673,152 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                       )}{' '}
                       m
                     </div>
+                    {'note' in selectedObj && selectedObj.note && (
+                      <p className="text-[10px] text-slate-400">{selectedObj.note}</p>
+                    )}
                   </div>
                 )}
 
                 {selected.kind === 'opening' && 'kind' in selectedObj && 'rotationDeg' in selectedObj && (
-                  <div className="grid grid-cols-2 gap-2">
-                    <select
-                      value={selectedObj.kind}
-                      onChange={(e) =>
-                        onChangeModel({
-                          ...model,
-                          openings: model.openings.map((o) =>
-                            o.id === selected.id
-                              ? { ...o, kind: e.target.value as 'door' | 'window' }
-                              : o
-                          ),
-                        })
-                      }
-                      className="px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
-                    >
-                      <option value="door">Door</option>
-                      <option value="window">Window</option>
-                    </select>
-                    <input
-                      type="number"
-                      step={15}
-                      value={selectedObj.rotationDeg}
-                      onChange={(e) =>
-                        onChangeModel({
-                          ...model,
-                          openings: model.openings.map((o) =>
-                            o.id === selected.id ? { ...o, rotationDeg: Number(e.target.value) || 0 } : o
-                          ),
-                        })
-                      }
-                      placeholder="Angle °"
-                      className="px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
-                    />
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={selectedObj.kind}
+                        onChange={(e) =>
+                          onChangeModel({
+                            ...model,
+                            openings: model.openings.map((o) =>
+                              o.id === selected.id
+                                ? {
+                                    ...o,
+                                    kind: e.target.value as 'door' | 'window',
+                                    swingDirection:
+                                      e.target.value === 'door' ? o.swingDirection ?? 'left-in' : undefined,
+                                  }
+                                : o
+                            ),
+                          })
+                        }
+                        className="px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
+                      >
+                        <option value="door">Door</option>
+                        <option value="window">Window</option>
+                      </select>
+                      <input
+                        type="number"
+                        step={15}
+                        value={selectedObj.rotationDeg}
+                        onChange={(e) =>
+                          onChangeModel({
+                            ...model,
+                            openings: model.openings.map((o) =>
+                              o.id === selected.id ? { ...o, rotationDeg: Number(e.target.value) || 0 } : o
+                            ),
+                          })
+                        }
+                        placeholder="Angle °"
+                        className="px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
+                      />
+                    </div>
+                    {selectedObj.kind === 'door' && (
+                      <label className="block text-[11px] text-slate-400">
+                        Door Swing Direction
+                        <select
+                          value={selectedObj.swingDirection ?? 'left-in'}
+                          onChange={(e) =>
+                            onChangeModel({
+                              ...model,
+                              openings: model.openings.map((o) =>
+                                o.id === selected.id
+                                  ? {
+                                      ...o,
+                                      swingDirection: e.target.value as
+                                        | 'left-in'
+                                        | 'right-in'
+                                        | 'left-out'
+                                        | 'right-out'
+                                        | 'double'
+                                        | 'sliding',
+                                    }
+                                  : o
+                              ),
+                            })
+                          }
+                          className="w-full mt-1 px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
+                        >
+                          <option value="left-in">Left Hinge — Swing Inward</option>
+                          <option value="right-in">Right Hinge — Swing Inward</option>
+                          <option value="left-out">Left Hinge — Swing Outward</option>
+                          <option value="right-out">Right Hinge — Swing Outward</option>
+                          <option value="double">Double Leaf Swing</option>
+                          <option value="sliding">Sliding Door</option>
+                        </select>
+                      </label>
+                    )}
+                    <label className="block text-[11px] text-slate-400">
+                      Width ({calibration.calibrated ? '' : '~est. '}
+                      {round2(selectedObj.widthNorm * calibration.drawingWidthMeters)} m)
+                      <input
+                        type="range"
+                        min={0.02}
+                        max={0.25}
+                        step={0.005}
+                        value={selectedObj.widthNorm}
+                        onChange={(e) =>
+                          onChangeModel({
+                            ...model,
+                            openings: model.openings.map((o) =>
+                              o.id === selected.id ? { ...o, widthNorm: Number(e.target.value) } : o
+                            ),
+                          })
+                        }
+                        className="w-full accent-sky-500 mt-1"
+                      />
+                    </label>
                   </div>
                 )}
+
+                {selected.kind === 'staircase' && (() => {
+                  const st = model.staircases.find((s) => s.id === selected.id);
+                  if (!st) return null;
+                  return (
+                    <div className="space-y-2">
+                      <input
+                        type="text"
+                        value={st.label}
+                        onChange={(e) =>
+                          onChangeModel({
+                            ...model,
+                            staircases: model.staircases.map((s) =>
+                              s.id === selected.id ? { ...s, label: e.target.value } : s
+                            ),
+                          })
+                        }
+                        className="w-full px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
+                      />
+                      <label className="block text-[11px] text-slate-400">
+                        Steps
+                        <input
+                          type="number"
+                          min={4}
+                          max={36}
+                          value={st.steps ?? 14}
+                          onChange={(e) =>
+                            onChangeModel({
+                              ...model,
+                              staircases: model.staircases.map((s) =>
+                                s.id === selected.id
+                                  ? { ...s, steps: Math.max(4, Math.min(36, Number(e.target.value) || 14)) }
+                                  : s
+                              ),
+                            })
+                          }
+                          className="w-full mt-1 px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-700 text-white"
+                        />
+                      </label>
+                    </div>
+                  );
+                })()}
 
                 {selected.kind === 'symbol' && 'symbolCode' in selectedObj && (
                   <div className="space-y-2">

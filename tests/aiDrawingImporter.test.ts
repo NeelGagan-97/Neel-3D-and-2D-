@@ -12,14 +12,28 @@ import {
 } from '../src/services/symbolMappingStorage';
 import { projectStorage } from '../src/services/projectStorage';
 import {
+  buildVectorSeedModel,
   computeTwoPointCalibration,
   convertUnitToMeters,
   createUncalibratedConfig,
+  deduplicateAndClassifyWallCandidates,
   generateEditable2DProjectFromModel,
   normalizeAiAnalysisResponse,
+  recalculateRoomBoundariesFromWalls,
 } from '../src/utils/aiDrawingConverter';
+import { detectRasterWallsFromBuffer } from '../src/utils/rasterWallDetector';
 import { validateDrawingUploadBytes } from '../src/utils/pdfImageRenderer';
-import { createApp, runWithTransientRetry } from '../server';
+import { createApp, resolveAiDrawingProvider, runWithTransientRetry } from '../server';
+import {
+  onRequest as cfStatusFallback,
+  onRequestGet as cfStatusGet,
+  onRequestOptions as cfStatusOptions,
+} from '../functions/api/ai-drawing/status';
+import {
+  onRequest as cfAnalyzeFallback,
+  onRequestOptions as cfAnalyzeOptions,
+  onRequestPost as cfAnalyzePost,
+} from '../functions/api/ai-drawing/analyze';
 import { INITIAL_PROJECTS } from '../src/data/presets';
 
 // Minimal in-memory localStorage mock for Node test runner
@@ -490,6 +504,246 @@ async function runTests() {
       /PERMISSION_DENIED/
     );
     assert.equal(nonRetryCalls, 1);
+  });
+
+  await test('9. CORS OPTIONS, structured 405 JSON, Kimi/Gemini provider resolution, and Cloudflare Pages Functions', async () => {
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevKimi = process.env.KIMI_API_KEY;
+    const prevProvider = process.env.AI_DRAWING_PROVIDER;
+    const prevCors = process.env.ALLOWED_CORS_ORIGINS;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.KIMI_API_KEY;
+    delete process.env.AI_DRAWING_PROVIDER;
+    process.env.ALLOWED_CORS_ORIGINS = 'https://bluespace.pages.dev';
+
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // OPTIONS preflight returns 204 with allowed origin
+      const optRes = await fetch(`${baseUrl}/api/ai-drawing/analyze`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://bluespace.pages.dev' },
+      });
+      assert.equal(optRes.status, 204);
+      assert.equal(optRes.headers.get('access-control-allow-origin'), 'https://bluespace.pages.dev');
+
+      // Wrong HTTP method GET on /api/ai-drawing/analyze returns structured JSON 405
+      const getAnalyzeRes = await fetch(`${baseUrl}/api/ai-drawing/analyze`, { method: 'GET' });
+      assert.equal(getAnalyzeRes.status, 405);
+      assert.equal(getAnalyzeRes.headers.get('allow'), 'POST, OPTIONS');
+      const getAnalyzeJson = (await getAnalyzeRes.json()) as { ok: boolean; code: string };
+      assert.equal(getAnalyzeJson.ok, false);
+      assert.equal(getAnalyzeJson.code, 'AI_METHOD_NOT_ALLOWED');
+
+      // Wrong HTTP method POST on /api/ai-drawing/status returns structured JSON 405
+      const postStatusRes = await fetch(`${baseUrl}/api/ai-drawing/status`, { method: 'POST' });
+      assert.equal(postStatusRes.status, 405);
+      const postStatusJson = (await postStatusRes.json()) as { ok: boolean; code: string };
+      assert.equal(postStatusJson.code, 'AI_METHOD_NOT_ALLOWED');
+
+      // Kimi provider resolution when KIMI_API_KEY is configured
+      process.env.KIMI_API_KEY = 'sk-kimi-test-key-1234567890';
+      const resolvedKimi = resolveAiDrawingProvider();
+      assert.equal(resolvedKimi.configured, true);
+      assert.equal(resolvedKimi.provider, 'kimi');
+      assert.equal(resolvedKimi.availableProviders.includes('kimi'), true);
+
+      // Explicit AI_DRAWING_PROVIDER=gemini ignores Kimi if Gemini is absent
+      process.env.AI_DRAWING_PROVIDER = 'gemini';
+      const resolvedMissingGemini = resolveAiDrawingProvider();
+      assert.equal(resolvedMissingGemini.configured, false);
+      assert.equal(resolvedMissingGemini.provider, 'none');
+
+      // Cloudflare Pages Functions unit verification (status + analyze + OPTIONS + 405)
+      const cfOpt = await cfAnalyzeOptions({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/analyze', { method: 'OPTIONS' }),
+        env: {},
+      });
+      assert.equal(cfOpt.status, 204);
+
+      const cfStatOpt = await cfStatusOptions({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/status', { method: 'OPTIONS' }),
+        env: {},
+      });
+      assert.equal(cfStatOpt.status, 204);
+
+      const cfStat = await cfStatusGet({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/status', { method: 'GET' }),
+        env: { KIMI_API_KEY: 'sk-kimi-edge-secret-123456' },
+      });
+      assert.equal(cfStat.status, 200);
+      const cfStatBody = (await cfStat.json()) as { configured: boolean; provider: string };
+      assert.equal(cfStatBody.configured, true);
+      assert.equal(cfStatBody.provider, 'kimi');
+
+      const cfStat405 = await cfStatusFallback({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/status', { method: 'DELETE' }),
+        env: {},
+      });
+      assert.equal(cfStat405.status, 405);
+
+      const cfAnalyze405 = await cfAnalyzeFallback({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/analyze', { method: 'GET' }),
+        env: {},
+      });
+      assert.equal(cfAnalyze405.status, 405);
+
+      const cfAnalyzeBad = await cfAnalyzePost({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mimeType: 'image/gif', imageBase64: 'bad' }),
+        }),
+        env: {},
+      });
+      assert.equal(cfAnalyzeBad.status, 400);
+    } finally {
+      if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+      else delete process.env.GEMINI_API_KEY;
+      if (prevKimi !== undefined) process.env.KIMI_API_KEY = prevKimi;
+      else delete process.env.KIMI_API_KEY;
+      if (prevProvider !== undefined) process.env.AI_DRAWING_PROVIDER = prevProvider;
+      else delete process.env.AI_DRAWING_PROVIDER;
+      if (prevCors !== undefined) process.env.ALLOWED_CORS_ORIGINS = prevCors;
+      else delete process.env.ALLOWED_CORS_ORIGINS;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  await test('10. Raster wall detector collapses double-line walls, filters thin noise, and never confirms noise blindly', () => {
+    const W = 400;
+    const H = 300;
+    const data = new Uint8ClampedArray(W * H * 4);
+    data.fill(255); // white background
+
+    const drawRect = (x1: number, y1: number, x2: number, y2: number) => {
+      for (let y = Math.max(0, y1); y <= Math.min(H - 1, y2); y++) {
+        for (let x = Math.max(0, x1); x <= Math.min(W - 1, x2); x++) {
+          const i = (y * W + x) * 4;
+          data[i] = 15;
+          data[i + 1] = 15;
+          data[i + 2] = 15;
+          data[i + 3] = 255;
+        }
+      }
+    };
+
+    // Draw double-line exterior walls (two parallel strokes 4px apart)
+    drawRect(40, 40, 360, 42);
+    drawRect(40, 46, 360, 48);
+    drawRect(40, 250, 360, 252);
+    drawRect(40, 256, 360, 258);
+    drawRect(40, 40, 42, 258);
+    drawRect(46, 40, 48, 258);
+    drawRect(354, 40, 356, 258);
+    drawRect(360, 40, 362, 258);
+    // Internal partition connecting top & bottom walls
+    drawRect(200, 46, 203, 252);
+
+    // Draw isolated thin dimension / text underline noise strokes inside rooms (1px thin, unconnected)
+    drawRect(90, 120, 140, 120);
+    drawRect(90, 145, 130, 145);
+    drawRect(240, 130, 290, 130);
+    drawRect(245, 160, 285, 160);
+
+    const extracted = detectRasterWallsFromBuffer({ width: W, height: H, data }, 'raster-image', 1);
+    assert.ok(extracted.wallSegments.length >= 5, 'Should retain the 5 consolidated structural walls');
+    assert.ok(
+      extracted.wallSegments.length < extracted.rawSegmentCount,
+      'Double-line parallel wall runs should collapse into fewer consolidated centerlines'
+    );
+
+    const seed = buildVectorSeedModel(extracted, []);
+    const approved = seed.walls.filter((w) => w.status === 'approved');
+    const nonApproved = seed.walls.filter((w) => w.status !== 'approved');
+    assert.ok(approved.length >= 4, 'Structural perimeter walls should be confirmed');
+    assert.ok(nonApproved.length >= 1, 'Thin isolated noise lines must NOT all be blindly confirmed as walls');
+  });
+
+  await test('11. Wall candidate deduplication & automatic room boundary recalculation from walls', () => {
+    const denseWalls = [
+      // Outer perimeter + duplicate overlay on top wall
+      { id: 'w1', x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.1, wallKind: 'external' as const, confidence: 0.92, status: 'approved' as const, source: 'ai' as const },
+      { id: 'w1-dup', x1: 0.11, y1: 0.105, x2: 0.89, y2: 0.105, wallKind: 'external' as const, confidence: 0.61, status: 'uncertain' as const, source: 'ai' as const },
+      { id: 'w2', x1: 0.9, y1: 0.1, x2: 0.9, y2: 0.9, wallKind: 'external' as const, confidence: 0.92, status: 'approved' as const, source: 'ai' as const },
+      { id: 'w3', x1: 0.9, y1: 0.9, x2: 0.1, y2: 0.9, wallKind: 'external' as const, confidence: 0.92, status: 'approved' as const, source: 'ai' as const },
+      { id: 'w4', x1: 0.1, y1: 0.9, x2: 0.1, y2: 0.1, wallKind: 'external' as const, confidence: 0.92, status: 'approved' as const, source: 'ai' as const },
+      // Vertical partition splitting into 2 rooms
+      { id: 'w5', x1: 0.5, y1: 0.1, x2: 0.5, y2: 0.9, wallKind: 'internal' as const, confidence: 0.88, status: 'approved' as const, source: 'ai' as const },
+    ];
+
+    const { walls: deduped, removedDuplicatesCount } = deduplicateAndClassifyWallCandidates(denseWalls);
+    assert.equal(removedDuplicatesCount, 1);
+    assert.equal(deduped.length, 5);
+
+    const existingRooms = [
+      {
+        id: 'r-old-1',
+        name: 'Master Bedroom',
+        roomType: 'master-bedroom' as const,
+        x: 0.12,
+        y: 0.12,
+        width: 0.35,
+        height: 0.75,
+        confidence: 0.8,
+        status: 'approved' as const,
+        source: 'ai' as const,
+      },
+    ];
+    const recalculated = recalculateRoomBoundariesFromWalls(deduped, existingRooms);
+    assert.equal(recalculated.length, 2, 'Two enclosed rooms should be detected from the 5 walls');
+    assert.ok(
+      recalculated.some((r) => r.name === 'Master Bedroom'),
+      'Existing room name should be preserved when centroid overlaps'
+    );
+  });
+
+  await test('12. Two-point calibration supports mm, cm, m, ft accurately and recalibrates cleanly', () => {
+    const calMm = computeTwoPointCalibration({
+      pointA: { x: 0.1, y: 0.5 },
+      pointB: { x: 0.6, y: 0.5 },
+      knownDistanceValue: 5000,
+      unit: 'mm',
+      imageWidthPx: 1000,
+      imageHeightPx: 500,
+    });
+    assert.equal(calMm.ok, true);
+    if (calMm.ok) {
+      assert.equal(calMm.calibration.drawingWidthMeters, 10);
+      assert.equal(calMm.calibration.drawingHeightMeters, 5);
+      assert.equal(calMm.calibration.pixelsPerMeter, 100);
+    }
+
+    const calCm = computeTwoPointCalibration({
+      pointA: { x: 0.2, y: 0.2 },
+      pointB: { x: 0.7, y: 0.2 },
+      knownDistanceValue: 600,
+      unit: 'cm',
+      imageWidthPx: 1000,
+      imageHeightPx: 1000,
+    });
+    assert.equal(calCm.ok, true);
+    if (calCm.ok) {
+      assert.equal(calCm.calibration.drawingWidthMeters, 12);
+    }
+
+    const calFt = computeTwoPointCalibration({
+      pointA: { x: 0.0, y: 0.5 },
+      pointB: { x: 0.5, y: 0.5 },
+      knownDistanceValue: 10,
+      unit: 'ft',
+      imageWidthPx: 800,
+      imageHeightPx: 400,
+    });
+    assert.equal(calFt.ok, true);
+    if (calFt.ok) {
+      // 10 ft = 3.048 m across half width => full width = 6.096 m -> rounded to 6.1 m
+      assert.ok(Math.abs(calFt.calibration.drawingWidthMeters - 6.1) <= 0.05);
+    }
   });
 
   console.log(`\nAll ${passed} AI Drawing to 2D tests passed!\n`);

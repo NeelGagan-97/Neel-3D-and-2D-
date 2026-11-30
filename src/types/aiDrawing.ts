@@ -38,10 +38,38 @@ export interface DrawingProjectMetadata {
   notes: string;
 }
 
+export type UploadedFormatCategory = 'image' | 'document' | 'cad' | 'bim' | 'unknown';
+
+export interface UnsupportedDrawingElement {
+  entityType: string;
+  count: number;
+  reason: string;
+}
+
+export interface OverallBuildingDimensions {
+  minX?: number;
+  minY?: number;
+  maxX?: number;
+  maxY?: number;
+  widthNorm: number;
+  heightNorm: number;
+  widthMeters?: number;
+  heightMeters?: number;
+  unit?: string;
+  labelText?: string;
+}
+
 export interface UploadedDrawingSource {
   id: string;
   originalFileName: string;
-  mimeType: 'application/pdf' | 'image/png' | 'image/jpeg';
+  mimeType: string;
+  /** Auto-detected architectural format label e.g. PDF, DXF, SVG, IFC, PNG, TIFF, HEIC, EPS, PLT/HPGL */
+  detectedFormat?: string;
+  formatCategory?: UploadedFormatCategory;
+  isVectorNative?: boolean;
+  nativeUnit?: DrawingMeasurementUnit | null;
+  nativeSpanMeters?: { widthMeters: number; heightMeters: number; unit: DrawingMeasurementUnit } | null;
+  unsupportedElements?: UnsupportedDrawingElement[];
   fileSizeBytes: number;
   pageCount: number;
   selectedPage: number;
@@ -107,7 +135,7 @@ export interface SymbolTemplate {
 export interface CalibrationConfig {
   /** True only when user explicitly completes 2-point calibration or confirms known real dimensions */
   calibrated: boolean;
-  method: 'two-point' | 'uncalibrated-estimated';
+  method: 'two-point' | 'declared-scale' | 'uncalibrated-estimated';
   unit: DrawingMeasurementUnit;
   /** Point A and B in normalized image coordinates [0..1] when method === 'two-point' */
   pointA?: NormalizedPoint;
@@ -170,6 +198,7 @@ export interface DetectedOpening {
   /** Width in normalized image-width units (0..1) */
   widthNorm: number;
   rotationDeg: number;
+  swingDirection?: 'left-in' | 'right-in' | 'left-out' | 'right-out' | 'double' | 'sliding';
   confidence: number;
   status: DetectionStatus;
   source: 'ai' | 'manual';
@@ -268,6 +297,7 @@ export interface DetectedDimension {
   /** Distinguishes exact PDF/calibrated dimensions from estimated measurements */
   measurementKind?: 'exact' | 'estimated';
   parsedMeters?: number | null;
+  unitDetected?: DrawingMeasurementUnit;
   confidence: number;
   status: DetectionStatus;
   source: 'ai' | 'manual';
@@ -333,6 +363,14 @@ export interface PdfVectorSegment {
   isCurvedSegment: boolean;
   curveGroupId?: string;
   isAngled: boolean;
+  /** Calibrated per-segment detection confidence in [0, 1] */
+  confidence?: number;
+  /** True when segment is flagged as a likely duplicate, thin dimension line, or non-wall noise */
+  isDuplicateCandidate?: boolean;
+  /** Human-readable explanation of why this candidate was confirmed, marked uncertain, or down-ranked */
+  classificationNote?: string;
+  /** Normalized stroke thickness ratio relative to dominant wall thickness */
+  thicknessRatio?: number;
 }
 
 export interface PdfExtractedTextItem {
@@ -464,6 +502,8 @@ export interface IntermediateDrawingModel {
   textLabels: DetectedTextLabel[];
   legendEntries: DetectedLegendEntry[];
   titleBlock: DrawingTitleBlockInfo;
+  overallBuildingDimensions?: OverallBuildingDimensions | null;
+  unsupportedElements?: UnsupportedDrawingElement[];
   warnings: string[];
   summary: string;
 }
@@ -506,7 +546,7 @@ export interface ReferenceOverlayConfig {
 export interface AiDrawingImportMeta {
   importedAt: string;
   sourceFileName: string;
-  sourceMimeType: 'application/pdf' | 'image/png' | 'image/jpeg';
+  sourceMimeType: string;
   sourcePage: number;
   sourceKind?: 'vector-pdf' | 'scanned-pdf' | 'raster-image';
   drawingType: AiDrawingType;
@@ -550,9 +590,25 @@ export interface AiDrawingImportMeta {
   };
 }
 
+export type AiDrawingProviderKind = 'gemini' | 'kimi' | 'none';
+
+export type AiDrawingStatusCode =
+  | 'READY'
+  | 'AI_NOT_CONFIGURED'
+  | 'AI_AUTH_FAILED'
+  | 'AI_PERMISSION_DENIED'
+  | 'AI_METHOD_NOT_ALLOWED'
+  | 'AI_BACKEND_UNREACHABLE'
+  | 'AI_PROVIDER_ERROR';
+
 export interface AiDrawingProviderStatus {
   configured: boolean;
+  provider?: AiDrawingProviderKind;
+  availableProviders?: Array<'gemini' | 'kimi'>;
   model: string;
+  statusCode?: AiDrawingStatusCode;
+  httpStatus?: number;
+  verified?: boolean;
   message: string;
 }
 
@@ -586,6 +642,7 @@ export interface AiDrawingAnalyzeRequest {
 
 export interface AiDrawingAnalyzeResponse {
   ok: true;
+  provider?: AiDrawingProviderKind;
   model: string;
   analyzedAt: string;
   rawAnalysis: {

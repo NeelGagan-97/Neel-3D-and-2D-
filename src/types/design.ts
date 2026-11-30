@@ -298,6 +298,7 @@ export interface ArchitecturalOpening {
   y: number;
   width: number; // meters
   rotation: number; // degrees
+  swingDirection?: 'left-in' | 'right-in' | 'left-out' | 'right-out' | 'double' | 'sliding';
 }
 
 export interface DimensionAnnotation {
