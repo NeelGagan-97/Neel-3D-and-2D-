@@ -19,6 +19,8 @@ import {
 } from '../utils/buildingWiring';
 import { ArchitecturalTextureSet } from './proceduralTextures';
 import { extractMergedWalls, getItemFloor, sliceProjectForFloor } from '../utils/geometry';
+import { getFurnitureEffectiveElevationZ } from '../data/furnitureApplianceLibrary';
+import { buildParametricFurnitureOrAppliance } from './furnitureApplianceBuilder';
 
 export const STORY_SLAB_THICKNESS = DEFAULT_SLAB_THICKNESS_M;
 export const EXPLODED_FLOOR_GAP_M = 2.6;
@@ -280,177 +282,10 @@ function createSceneResourceTracker(): SceneResourceTracker {
 }
 
 /**
- * Helper to create a composite furniture group pivoted cleanly at y = 0 (floor level)
+ * Helper to create a composite furniture or appliance group pivoted cleanly at y = 0
  */
 function buildFurnitureGroup(item: FurnitureItem, tracker: SceneResourceTracker): THREE.Group {
-  const g = new THREE.Group();
-  const { trackGeo, trackMat } = tracker;
-
-  const w = item.width;
-  const d = item.depth;
-
-  if (item.kind === 'sofa') {
-    const fabricMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.88, metalness: 0.0 }));
-    const cushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85, metalness: 0.0 }));
-    const accentMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.78, metalness: 0.0 }));
-    const marbleMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25, metalness: 0.1 }));
-    const darkMetal = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.75 }));
-
-    // Base frame
-    const base = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.28, d * 0.65)), fabricMat);
-    base.position.set(0, 0.22, -d * 0.15);
-    base.castShadow = true;
-    base.receiveShadow = true;
-    g.add(base);
-
-    // Backrest
-    const back = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.52, 0.22)), fabricMat);
-    back.position.set(0, 0.56, -d * 0.42);
-    back.castShadow = true;
-    g.add(back);
-
-    // Armrests (share single tracked geometry)
-    const armGeo = trackGeo(new THREE.BoxGeometry(0.18, 0.42, d * 0.65));
-    const armL = new THREE.Mesh(armGeo, fabricMat);
-    armL.position.set(-w / 2 + 0.09, 0.44, -d * 0.15);
-    const armR = new THREE.Mesh(armGeo, fabricMat);
-    armR.position.set(w / 2 - 0.09, 0.44, -d * 0.15);
-    g.add(armL, armR);
-
-    // Seat cushions (3)
-    const cW = (w - 0.42) / 3;
-    const cushionGeo = trackGeo(new THREE.BoxGeometry(cW - 0.03, 0.14, d * 0.52));
-    for (let i = 0; i < 3; i++) {
-      const c = new THREE.Mesh(cushionGeo, cushionMat);
-      c.position.set(-w / 2 + 0.21 + cW * (i + 0.5), 0.42, -d * 0.1);
-      g.add(c);
-    }
-
-    // Accent throw pillow
-    const pillow = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.28, 0.12)), accentMat);
-    pillow.position.set(-w / 2 + 0.38, 0.58, -d * 0.26);
-    pillow.rotation.z = 0.18;
-    g.add(pillow);
-
-    // Coffee table in front
-    const tableTop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w * 0.52, 0.06, 0.55)), marbleMat);
-    tableTop.position.set(0, 0.38, d * 0.42);
-    tableTop.castShadow = true;
-    const tableBase = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w * 0.42, 0.34, 0.42)), darkMetal);
-    tableBase.position.set(0, 0.17, d * 0.42);
-    g.add(tableTop, tableBase);
-  } else if (item.kind === 'bed') {
-    const woodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3d28, roughness: 0.65, metalness: 0.05 }));
-    const fabricMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.88, metalness: 0.0 }));
-    const cushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85, metalness: 0.0 }));
-    const accentMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.78, metalness: 0.0 }));
-    const linenMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.9, metalness: 0.0 }));
-
-    // Platform bed frame
-    const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.26, d)), woodMat);
-    frame.position.set(0, 0.15, 0);
-    frame.castShadow = true;
-    frame.receiveShadow = true;
-    g.add(frame);
-
-    // Upholstered headboard
-    const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w + 0.12, 0.95, 0.14)), fabricMat);
-    head.position.set(0, 0.52, -d / 2 + 0.07);
-    head.castShadow = true;
-    g.add(head);
-
-    // Mattress + Duvet
-    const mattress = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w - 0.08, 0.22, d - 0.16)), linenMat);
-    mattress.position.set(0, 0.38, 0.04);
-    g.add(mattress);
-
-    const duvet = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w - 0.04, 0.08, d * 0.58)), cushionMat);
-    duvet.position.set(0, 0.5, d * 0.18);
-    g.add(duvet);
-
-    // Two pillows
-    const pillowGeo = trackGeo(new THREE.BoxGeometry(w * 0.36, 0.12, 0.36));
-    const p1 = new THREE.Mesh(pillowGeo, accentMat);
-    p1.position.set(-w * 0.23, 0.54, -d / 2 + 0.36);
-    const p2 = new THREE.Mesh(pillowGeo, accentMat);
-    p2.position.set(w * 0.23, 0.54, -d / 2 + 0.36);
-    g.add(p1, p2);
-  } else if (item.kind === 'dining-table') {
-    const woodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3d28, roughness: 0.65, metalness: 0.05 }));
-    const cushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85, metalness: 0.0 }));
-    const darkMetal = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.75 }));
-
-    const top = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.07, d)), woodMat);
-    top.position.set(0, 0.76, 0);
-    top.castShadow = true;
-    g.add(top);
-    const legGeo = trackGeo(new THREE.CylinderGeometry(0.035, 0.03, 0.74, 8));
-    const legOffsets = [
-      [-w / 2 + 0.1, -d / 2 + 0.1],
-      [w / 2 - 0.1, -d / 2 + 0.1],
-      [-w / 2 + 0.1, d / 2 - 0.1],
-      [w / 2 - 0.1, d / 2 - 0.1],
-    ];
-    legOffsets.forEach(([lx, lz]) => {
-      const leg = new THREE.Mesh(legGeo, darkMetal);
-      leg.position.set(lx, 0.37, lz);
-      g.add(leg);
-    });
-    // 4 dining chairs
-    const seatGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.06, 0.42));
-    const backGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.42, 0.05));
-    [-0.4, 0.4].forEach((cx) => {
-      [-d / 2 - 0.26, d / 2 + 0.26].forEach((cz) => {
-        const seat = new THREE.Mesh(seatGeo, cushionMat);
-        seat.position.set(cx, 0.46, cz);
-        const back = new THREE.Mesh(backGeo, woodMat);
-        back.position.set(cx, 0.68, cz + (cz > 0 ? 0.18 : -0.18));
-        g.add(seat, back);
-      });
-    });
-  } else if (item.kind === 'kitchen-counter') {
-    const fabricMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.88, metalness: 0.0 }));
-    const marbleMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25, metalness: 0.1 }));
-    const darkMetal = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.75 }));
-    const sinkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.2, metalness: 0.85 }));
-
-    const cabinet = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.84, d)), fabricMat);
-    cabinet.position.set(0, 0.42, 0);
-    cabinet.castShadow = true;
-    cabinet.receiveShadow = true;
-    const countertop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w + 0.04, 0.06, d + 0.04)), marbleMat);
-    countertop.position.set(0, 0.87, 0);
-    // Hob cooktop + sink basin
-    const hob = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w * 0.65, 0.02, 0.68)), darkMetal);
-    hob.position.set(0, 0.91, -d * 0.22);
-    const sink = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w * 0.62, 0.03, 0.56)), sinkMat);
-    sink.position.set(0, 0.905, d * 0.24);
-    g.add(cabinet, countertop, hob, sink);
-  } else if (item.kind === 'tv-unit') {
-    const woodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3d28, roughness: 0.65, metalness: 0.05 }));
-    const darkMetal = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.75 }));
-
-    const consoleBox = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.45, d)), woodMat);
-    consoleBox.position.set(0, 0.24, 0);
-    const screen = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.06, 0.72, d * 0.68)), darkMetal);
-    screen.position.set(-w * 0.1, 1.08, 0);
-    g.add(consoleBox, screen);
-  } else {
-    // Vanity / Desk
-    const woodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3d28, roughness: 0.65, metalness: 0.05 }));
-    const marbleMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25, metalness: 0.1 }));
-    const mirrorMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.08, metalness: 0.92 }));
-
-    const cab = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.78, d)), woodMat);
-    cab.position.set(0, 0.39, 0);
-    const top = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w + 0.04, 0.05, d + 0.04)), marbleMat);
-    top.position.set(0, 0.81, 0);
-    const mirror = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w * 0.75, 0.72, 0.03)), mirrorMat);
-    mirror.position.set(0, 1.48, -d * 0.42);
-    g.add(cab, top, mirror);
-  }
-
-  return g;
+  return buildParametricFurnitureOrAppliance(item, tracker);
 }
 
 /**
@@ -1549,7 +1384,7 @@ export function buildArchitecturalScene(
           });
       }
 
-      // 6. Composite 3D Furniture on this floor
+      // 6. Composite 3D Furniture & Appliances on this floor
       floorSlice.furniture.forEach((f) => {
         if (isolatedRoom && f.roomId !== isolatedRoom.id) {
           const inside =
@@ -1559,8 +1394,9 @@ export function buildArchitecturalScene(
             f.y <= isolatedRoom.y + isolatedRoom.height;
           if (!inside) return;
         }
+        const elevZ = getFurnitureEffectiveElevationZ(f);
         const fg = buildFurnitureGroup(f, tracker);
-        fg.position.set(toWorldX(f.x), 0.03, toWorldZ(f.y));
+        fg.position.set(toWorldX(f.x), 0.03 + elevZ, toWorldZ(f.y));
         fg.rotation.y = -(f.rotation * Math.PI) / 180;
 
         const isSelectedFurn = !!selectedIds?.has(f.id);
@@ -1570,7 +1406,7 @@ export function buildArchitecturalScene(
           const ringColor = isActiveFindFurn ? 0xff9d00 : isSelectedFurn ? 0x00a8ff : 0xfbbf24;
           const radius = Math.max(f.width, f.depth) * 0.62 + 0.14;
           const ring = new THREE.Mesh(
-            trackGeo(new THREE.RingGeometry(radius - 0.07, radius, 32)),
+            trackGeo(new THREE.RingGeometry(radius - 0.06, radius, 32)),
             trackMat(
               new THREE.MeshBasicMaterial({
                 color: ringColor,
@@ -1581,8 +1417,23 @@ export function buildArchitecturalScene(
             )
           );
           ring.rotation.x = -Math.PI / 2;
-          ring.position.y = 0.04;
+          // Project ring cleanly onto the floor even for wall/countertop appliances (AC, geyser, microwave)
+          ring.position.y = -elevZ + 0.04;
           fg.add(ring);
+
+          if (elevZ > 0.05) {
+            const stemGeo = trackGeo(new THREE.CylinderGeometry(0.008, 0.008, elevZ, 6));
+            const stemMat = trackMat(
+              new THREE.MeshBasicMaterial({
+                color: ringColor,
+                transparent: true,
+                opacity: 0.55,
+              })
+            );
+            const stem = new THREE.Mesh(stemGeo, stemMat);
+            stem.position.y = -elevZ / 2;
+            fg.add(stem);
+          }
         }
 
         fg.traverse((child) => {

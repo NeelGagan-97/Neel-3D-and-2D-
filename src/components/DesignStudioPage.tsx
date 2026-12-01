@@ -8,6 +8,11 @@ import {
   resolveManufacturerMatch,
 } from '../data/electricalLibrary';
 import {
+  FURNITURE_CATALOG,
+  getFurnitureEffectiveElevationZ,
+  getFurnitureEffectiveHeight,
+} from '../data/furnitureApplianceLibrary';
+import {
   CATALOG_MAP,
   CIRCUITS,
   computeProjectMetrics,
@@ -31,6 +36,7 @@ import { ProductCatalogueItem } from '../types/catalogue';
 import { ConvertTo2DResult } from '../utils/aiDrawingConverter';
 import { AiDrawingImporterModal } from './aiDrawing/AiDrawingImporterModal';
 import { ElectricalLibraryMenu } from './ElectricalLibraryMenu';
+import { FurnitureApplianceLibraryMenu } from './FurnitureApplianceLibraryMenu';
 import { SearchableCompanySelect } from './SearchableCompanySelect';
 import {
   ArchitecturalOpening,
@@ -48,6 +54,7 @@ import {
   ElectricalWire,
   FloorView3DMode,
   FurnitureItem,
+  FurnitureKind,
   LightingMode,
   PhaseDesignation,
   ProjectData,
@@ -370,6 +377,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   const [allSelected, setAllSelected] = useState<boolean>(false);
   const [pendingPlaceItem, setPendingPlaceItem] = useState<ElectricalItemType | null>(null);
   const [pendingPlaceLibraryId, setPendingPlaceLibraryId] = useState<string | null>(null);
+  const [pendingPlaceFurniture, setPendingPlaceFurniture] = useState<FurnitureKind | null>(null);
   const [inspectorShowAllCompanySkus, setInspectorShowAllCompanySkus] = useState<boolean>(false);
   const [pendingRoomModal, setPendingRoomModal] = useState<{
     x: number;
@@ -513,7 +521,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   };
   const [openToolbarDropdown, setOpenToolbarDropdown] = useState<'view' | 'camera' | 'sky' | null>(null);
   const [openDrawer, setOpenDrawer] = useState<
-    'tools' | 'rooms' | 'site' | 'electrical' | 'wiring' | 'floors' | 'properties' | null
+    'tools' | 'rooms' | 'site' | 'electrical' | 'wiring' | 'furniture' | 'floors' | 'properties' | null
   >(null);
   const [showSaveAsModal, setShowSaveAsModal] = useState(false);
   const [saveAsName, setSaveAsName] = useState(`${project.name} (Copy)`);
@@ -858,11 +866,16 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
         id: generateUniqueEntityId('fn', existingIds),
         floor: activeFloor,
         kind,
+        category: meta.category,
+        label: meta.label,
         roomId: targetRoom?.id ?? '',
         x: Number(cx.toFixed(2)),
         y: Number(cy.toFixed(2)),
+        elevationZ: meta.defaultElevationZ,
         width: meta.defaultWidth,
         depth: meta.defaultDepth,
+        height: meta.defaultHeight,
+        color: meta.defaultColor,
         rotation: 0,
       };
       onUpdateProject(
@@ -872,18 +885,55 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
         }),
         true
       );
+      setPendingPlaceFurniture(null);
       setAllSelected(false);
       setSelectedEntities([{ kind: 'furniture', id: newFurn.id }]);
       setFocusTarget({
         x: newFurn.x,
         y: newFurn.y,
-        z: 0.6,
+        z: meta.defaultElevationZ + meta.defaultHeight * 0.5,
         floor: activeFloor,
         nonce: Date.now() + Math.random(),
       });
-      notify(`Placed ${meta.label} on ${formatFloorLabel(activeFloor)}`);
+      notify(`Placed ${meta.label} on ${formatFloorLabel(activeFloor)}`, 'success');
     },
     [selectedRoom, activeFloor, floorProject.rooms, project.site, project.furniture, onUpdateProject, notify]
+  );
+
+  const handlePlaceFurnitureAt = useCallback(
+    (kind: FurnitureKind, x: number, y: number, roomId: string) => {
+      const meta = FURNITURE_MAP[kind];
+      if (!meta) return;
+      const existingIds = new Set(project.furniture.map((f) => f.id));
+      const newFurn: FurnitureItem = {
+        id: generateUniqueEntityId('fn', existingIds),
+        floor: activeFloor,
+        kind,
+        category: meta.category,
+        label: meta.label,
+        roomId: roomId || floorProject.rooms[0]?.id || '',
+        x: Number(x.toFixed(2)),
+        y: Number(y.toFixed(2)),
+        elevationZ: meta.defaultElevationZ,
+        width: meta.defaultWidth,
+        depth: meta.defaultDepth,
+        height: meta.defaultHeight,
+        color: meta.defaultColor,
+        rotation: 0,
+      };
+      onUpdateProject(
+        (prev) => ({
+          ...prev,
+          furniture: [...prev.furniture, newFurn],
+        }),
+        true
+      );
+      setPendingPlaceFurniture(null);
+      setAllSelected(false);
+      setSelectedEntities([{ kind: 'furniture', id: newFurn.id }]);
+      notify(`Placed ${meta.label} on ${formatFloorLabel(activeFloor)}`, 'success');
+    },
+    [activeFloor, floorProject.rooms, project.furniture, onUpdateProject, notify]
   );
 
   // Global Simulink-Style Keyboard Shortcuts (Active in BOTH 2D & 3D modes, Input-Safe)
@@ -1022,6 +1072,9 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
           } else if (pendingPlaceItem) {
             setPendingPlaceItem(null);
             notify('Cancelled component placement');
+          } else if (pendingPlaceFurniture) {
+            setPendingPlaceFurniture(null);
+            notify('Cancelled furniture placement');
           } else if (activeTool !== 'select') {
             setActiveTool('select');
             notify('Switched back to Select tool');
@@ -1058,6 +1111,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     findOpen,
     openDrawer,
     pendingPlaceItem,
+    pendingPlaceFurniture,
     isolatedRoomId,
     canUndo,
     canRedo,
@@ -1718,7 +1772,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
             f.id === fn.id ? { ...f, rotation: (f.rotation + 90) % 360 } : f
           ),
         }));
-        notify(`Rotated ${fn.kind.replace('-', ' ')} 90°`);
+        notify(`Rotated ${fn.label || FURNITURE_MAP[fn.kind]?.label || fn.kind.replace(/-/g, ' ')} 90°`);
       }
     } else if (entity.kind === 'staircase') {
       const st = (project.staircases ?? []).find((s) => s.id === entity.id);
@@ -2519,20 +2573,35 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     );
   };
 
+  const handleUpdateFurnitureById = (
+    furnitureId: string,
+    patch: Partial<FurnitureItem>,
+    recordHistory = true
+  ) => {
+    onUpdateProject(
+      (prev) => ({
+        ...prev,
+        furniture: prev.furniture.map((f) =>
+          f.id === furnitureId ? { ...f, ...patch } : f
+        ),
+      }),
+      recordHistory
+    );
+  };
+
+  const handleRotateFurnitureBy = (furnitureId: string, deltaDeg: number) => {
+    const fn = project.furniture.find((f) => f.id === furnitureId);
+    if (!fn) return;
+    const nextRot = ((fn.rotation + deltaDeg) % 360 + 360) % 360;
+    handleUpdateFurnitureById(furnitureId, { rotation: nextRot }, true);
+  };
+
   const handleUpdateSelectedFurniture = (
     patch: Partial<FurnitureItem>,
     recordHistory = true
   ) => {
     if (!selectedFurniture) return;
-    onUpdateProject(
-      (prev) => ({
-        ...prev,
-        furniture: prev.furniture.map((f) =>
-          f.id === selectedFurniture.id ? { ...f, ...patch } : f
-        ),
-      }),
-      recordHistory
-    );
+    handleUpdateFurnitureById(selectedFurniture.id, patch, recordHistory);
   };
 
   // --- Find Component Panel Navigation Handlers ---
@@ -4071,6 +4140,56 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   )}
                 </div>
               </details>
+
+              {/* F. FURNITURE & APPLIANCES LIBRARY (8 Categories · 33 Parametric 3D Models) */}
+              <details
+                open={openDrawer === 'furniture'}
+                className="relative group bg-surface-container border border-outline-variant rounded-md"
+              >
+                <summary
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setOpenDrawer((prev) => (prev === 'furniture' ? null : 'furniture'));
+                  }}
+                  className={`flex items-center gap-1.5 px-gutter-sm py-1.5 cursor-pointer list-none select-none hover:bg-surface-container-high rounded-md ${
+                    openDrawer === 'furniture' ? 'bg-surface-container-high border-primary' : ''
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-primary text-[15px]" aria-hidden="true">
+                    chair
+                  </span>
+                  <span className="font-label text-label-sm text-primary uppercase tracking-wider whitespace-nowrap">
+                    F. Furniture &amp; Appliances ({FURNITURE_CATALOG.length})
+                  </span>
+                  <span
+                    className="material-symbols-outlined text-on-surface-variant text-[16px] transition-transform duration-panel-toggle group-open:rotate-180"
+                    aria-hidden="true"
+                  >
+                    expand_more
+                  </span>
+                </summary>
+                {openDrawer === 'furniture' && (
+                  <FurnitureApplianceLibraryMenu
+                    activeFloorLabel={formatFloorLabel(activeFloor)}
+                    viewMode={viewMode}
+                    placedCount={floorProject.furniture.length}
+                    onSelectPlaceItem={(kind) => {
+                      handlePlaceFurnitureFromLibrary(kind);
+                    }}
+                    onArmClickPlaceItem={(kind) => {
+                      setPendingPlaceItem(null);
+                      setPendingPlaceLibraryId(null);
+                      setPendingPlaceFurniture(kind);
+                      setActiveTool('select');
+                      setOpenDrawer(null);
+                      notify(
+                        `Click anywhere in ${viewMode === '3d' ? '3D viewport' : '2D plan'} to place ${FURNITURE_MAP[kind]?.label ?? kind}`
+                      );
+                    }}
+                    onClose={() => setOpenDrawer(null)}
+                  />
+                )}
+              </details>
             </div>
           </div>
 
@@ -5031,6 +5150,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 allSelected={allSelected}
                 activeTool={activeTool}
                 pendingPlaceItem={pendingPlaceItem}
+                pendingPlaceFurniture={pendingPlaceFurniture}
                 showGrid={showGrid}
                 snapEnabled={snapEnabled}
                 zoom={zoom}
@@ -5060,6 +5180,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 onDuplicateFurniture={handleDuplicateFurniture}
                 onDuplicateWall={handleDuplicateWall}
                 onPlacePointAt={handlePlacePointAt}
+                onPlaceFurnitureAt={handlePlaceFurnitureAt}
                 activeWireCategory={activeWireCategory}
                 activeWireRoutingMode={activeWireRoutingMode}
                 wireConfigReady={wireConfigConfirmed}
@@ -5116,6 +5237,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 lightingMode={lightingMode}
                 zoom={zoom}
                 pendingPlaceItem={pendingPlaceItem}
+                pendingPlaceFurniture={pendingPlaceFurniture}
                 isolatedRoomId={isolatedRoomId}
                 activeTool={activeTool}
                 onEnterRoomView={handleEnterRoomView}
@@ -5131,10 +5253,16 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   setAllSelected(false);
                 }}
                 onPlacePointAt={handlePlacePointAt}
+                onPlaceFurnitureAt={handlePlaceFurnitureAt}
+                onCancelPendingPlaceFurniture={() => setPendingPlaceFurniture(null)}
                 onDuplicatePoint={handleDuplicatePoint}
                 onMovePoint={handleMovePoint}
                 onDuplicateFurniture={handleDuplicateFurniture}
                 onMoveFurniture={handleMoveFurniture}
+                onUpdateFurniture={handleUpdateFurnitureById}
+                onRotateFurniture={handleRotateFurnitureBy}
+                onDeleteFurniture={(fid) => handleEraseEntity({ kind: 'furniture', id: fid })}
+                onOpenPropertiesInspector={() => setOpenDrawer('properties')}
                 onRecordHistorySnapshot={onRecordSnapshot}
                 onCanvasContextMenu={(pos) => {
                   setOpenDrawer(null);
@@ -7095,105 +7223,363 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
             );
           })()}
 
-          {/* 4B. FURNITURE INSPECTOR */}
-          {selectedFurniture && (
-            <div className="flex flex-col gap-gutter-sm">
-              <div className="px-gutter-sm py-1.5 rounded-sm bg-surface-container-low border border-outline-variant flex items-center justify-between">
-                <span className="font-label text-label-sm text-on-surface-variant">Furniture</span>
-                <span className="font-mono text-mono-sm text-primary">
-                  {FURNITURE_MAP[selectedFurniture.kind]?.label ?? selectedFurniture.kind}
-                </span>
-              </div>
+          {/* 4B. FURNITURE & APPLIANCE INSPECTOR */}
+          {selectedFurniture && (() => {
+            const furnMeta = FURNITURE_MAP[selectedFurniture.kind];
+            const furnFloor = getItemFloor(selectedFurniture);
+            const floorRoomsList = project.rooms.filter((r) => getItemFloor(r) === furnFloor);
+            const effectiveH = getFurnitureEffectiveHeight(selectedFurniture);
+            const effectiveZ = getFurnitureEffectiveElevationZ(selectedFurniture);
+            const { ceilingM } = siteToMeters(project.site);
+            const colorPresets = [
+              furnMeta?.defaultColor ?? '#94A3B8',
+              '#F1F5F9',
+              '#CBD5E1',
+              '#64748B',
+              '#1E293B',
+              '#8C6239',
+              '#6D4C41',
+              '#475569',
+            ];
+            return (
+              <div className="flex flex-col gap-gutter-sm">
+                <div className="px-gutter-sm py-1.5 rounded-sm bg-surface-container-low border border-outline-variant flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="material-symbols-outlined text-primary text-[16px] shrink-0" aria-hidden="true">
+                      {furnMeta?.icon ?? 'chair'}
+                    </span>
+                    <span className="font-label text-label-sm text-on-surface-variant truncate">
+                      {furnMeta?.label ?? selectedFurniture.kind}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] text-primary uppercase shrink-0">
+                    {furnMeta?.mountType ?? 'floor'}
+                  </span>
+                </div>
 
-              <div className="grid grid-cols-2 gap-gutter-xs">
+                {/* Custom Label */}
                 <label className="flex flex-col gap-1">
-                  <span className="font-label text-[11px] text-on-surface-variant">Width (m)</span>
+                  <span className="font-label text-[11px] text-on-surface-variant">Object Label</span>
                   <input
-                    type="number"
-                    step="0.1"
-                    min={0.3}
-                    value={selectedFurniture.width}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (!Number.isFinite(v) || v < 0.3) return;
-                      handleUpdateSelectedFurniture({ width: Number(v.toFixed(2)) }, true);
-                    }}
-                    className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="font-label text-[11px] text-on-surface-variant">Depth (m)</span>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min={0.3}
-                    value={selectedFurniture.depth}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (!Number.isFinite(v) || v < 0.3) return;
-                      handleUpdateSelectedFurniture({ depth: Number(v.toFixed(2)) }, true);
-                    }}
-                    className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
-                  />
-                </label>
-              </div>
-
-              <div className="grid grid-cols-2 gap-gutter-xs">
-                <label className="flex flex-col gap-1">
-                  <span className="font-label text-[11px] text-on-surface-variant">X (m)</span>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={selectedFurniture.x}
+                    type="text"
+                    value={selectedFurniture.label ?? furnMeta?.label ?? ''}
                     onChange={(e) =>
-                      handleUpdateSelectedFurniture({ x: Number(e.target.value) || 0 }, true)
+                      handleUpdateSelectedFurniture({ label: e.target.value }, false)
                     }
-                    className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                    className="w-full bg-surface-container-low border border-outline rounded-sm px-2 py-1 font-body text-body-sm text-on-surface focus:outline-none focus:border-primary"
                   />
                 </label>
-                <label className="flex flex-col gap-1">
-                  <span className="font-label text-[11px] text-on-surface-variant">Y (m)</span>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={selectedFurniture.y}
-                    onChange={(e) =>
-                      handleUpdateSelectedFurniture({ y: Number(e.target.value) || 0 }, true)
-                    }
-                    className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
-                  />
-                </label>
-              </div>
 
-              <div className="grid grid-cols-2 gap-gutter-xs">
-                <button
-                  type="button"
-                  onClick={() => handleRotateEntity({ kind: 'furniture', id: selectedFurniture.id })}
-                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary font-label text-label-sm cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[15px]">rotate_right</span>
-                  <span>Rotate ({selectedFurniture.rotation}°)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDuplicateSelection}
-                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary font-label text-label-sm cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[15px]">control_point_duplicate</span>
-                  <span>Duplicate</span>
-                </button>
-              </div>
+                {/* Floor-Wise Placement & Room Assignment */}
+                <div className="grid grid-cols-2 gap-gutter-xs">
+                  <label className="flex flex-col gap-1">
+                    <span className="font-label text-[11px] text-on-surface-variant">Floor Level</span>
+                    <select
+                      value={furnFloor}
+                      onChange={(e) => {
+                        const targetFloor = Number(e.target.value);
+                        const roomsOnTarget = project.rooms.filter(
+                          (r) => getItemFloor(r) === targetFloor
+                        );
+                        const nextRoom =
+                          roomsOnTarget.find(
+                            (r) =>
+                              selectedFurniture.x >= r.x &&
+                              selectedFurniture.x <= r.x + r.width &&
+                              selectedFurniture.y >= r.y &&
+                              selectedFurniture.y <= r.y + r.height
+                          ) ?? roomsOnTarget[0];
+                        handleUpdateSelectedFurniture(
+                          {
+                            floor: targetFloor,
+                            roomId: nextRoom?.id ?? '',
+                          },
+                          true
+                        );
+                        if (targetFloor !== activeFloor) {
+                          setActiveFloor(targetFloor);
+                        }
+                        notify(
+                          `Moved ${selectedFurniture.label || furnMeta?.label || selectedFurniture.kind} to ${formatFloorLabel(targetFloor)}`
+                        );
+                      }}
+                      className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-body text-body-sm text-on-surface focus:outline-none focus:border-primary"
+                    >
+                      {projectFloors.map((fc) => (
+                        <option key={fc.floor} value={fc.floor}>
+                          {fc.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="font-label text-[11px] text-on-surface-variant">Room</span>
+                    <select
+                      value={selectedFurniture.roomId || ''}
+                      onChange={(e) => {
+                        const nextRoomId = e.target.value;
+                        const room = floorRoomsList.find((r) => r.id === nextRoomId);
+                        handleUpdateSelectedFurniture(
+                          room
+                            ? {
+                                roomId: room.id,
+                                x: Number((room.x + room.width / 2).toFixed(2)),
+                                y: Number((room.y + room.height / 2).toFixed(2)),
+                              }
+                            : { roomId: nextRoomId },
+                          true
+                        );
+                      }}
+                      className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-body text-body-sm text-on-surface focus:outline-none focus:border-primary"
+                    >
+                      <option value="">Unassigned</option>
+                      {floorRoomsList.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
 
-              <button
-                type="button"
-                onClick={() => handleEraseEntity({ kind: 'furniture', id: selectedFurniture.id })}
-                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-sm bg-surface-container-low border border-error text-error hover:bg-error/15 font-label text-label-sm cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[15px]">delete</span>
-                <span>Delete Furniture</span>
-              </button>
-            </div>
-          )}
+                {/* Real-World Dimensions (Width × Depth × Height) */}
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-label text-[10px] uppercase tracking-wider text-on-surface-variant">
+                      Dimensions (meters)
+                    </span>
+                    {furnMeta && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSelectedFurniture(
+                            {
+                              width: furnMeta.defaultWidth,
+                              depth: furnMeta.defaultDepth,
+                              height: furnMeta.defaultHeight,
+                              elevationZ: furnMeta.defaultElevationZ,
+                            },
+                            true
+                          )
+                        }
+                        className="font-mono text-[10px] text-primary hover:underline cursor-pointer"
+                      >
+                        Reset Default
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-gutter-xs">
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">Width (m)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.15}
+                        max={8}
+                        value={selectedFurniture.width}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v) || v < 0.15) return;
+                          handleUpdateSelectedFurniture({ width: Number(v.toFixed(2)) }, true);
+                        }}
+                        className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">Depth (m)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.1}
+                        max={6}
+                        value={selectedFurniture.depth}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v) || v < 0.1) return;
+                          handleUpdateSelectedFurniture({ depth: Number(v.toFixed(2)) }, true);
+                        }}
+                        className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">Height (m)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.1}
+                        max={4}
+                        value={effectiveH}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v) || v < 0.1) return;
+                          handleUpdateSelectedFurniture({ height: Number(v.toFixed(2)) }, true);
+                        }}
+                        className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* XYZ Positioning */}
+                <div className="flex flex-col gap-1">
+                  <span className="font-label text-[10px] uppercase tracking-wider text-on-surface-variant">
+                    XYZ Position (meters)
+                  </span>
+                  <div className="grid grid-cols-3 gap-gutter-xs">
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">X (m)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={selectedFurniture.x}
+                        onChange={(e) =>
+                          handleUpdateSelectedFurniture(
+                            { x: Number((Number(e.target.value) || 0).toFixed(2)) },
+                            true
+                          )
+                        }
+                        className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">Y (m)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={selectedFurniture.y}
+                        onChange={(e) =>
+                          handleUpdateSelectedFurniture(
+                            { y: Number((Number(e.target.value) || 0).toFixed(2)) },
+                            true
+                          )
+                        }
+                        className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="font-label text-[10px] text-on-surface-variant">Z Elev (m)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={Number(Math.max(0.2, ceilingM - 0.1).toFixed(2))}
+                        value={effectiveZ}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          if (!Number.isFinite(raw)) return;
+                          const clamped = Math.max(0, Math.min(Math.max(0.2, ceilingM - 0.1), raw));
+                          handleUpdateSelectedFurniture(
+                            { elevationZ: Number(clamped.toFixed(2)) },
+                            true
+                          );
+                        }}
+                        className="w-full bg-surface-container-low border border-outline rounded-sm px-1.5 py-1 font-mono text-mono-sm text-on-surface tabular-nums"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* Rotation Controls */}
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-label text-[10px] uppercase tracking-wider text-on-surface-variant">
+                      Rotation (°)
+                    </span>
+                    <input
+                      type="number"
+                      step={15}
+                      min={0}
+                      max={359}
+                      value={selectedFurniture.rotation}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (!Number.isFinite(raw)) return;
+                        const norm = ((Math.round(raw) % 360) + 360) % 360;
+                        handleUpdateSelectedFurniture({ rotation: norm }, true);
+                      }}
+                      className="w-16 bg-surface-container-low border border-outline rounded-sm px-1.5 py-0.5 font-mono text-[11px] text-on-surface text-right tabular-nums"
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-gutter-xs">
+                    <button
+                      type="button"
+                      onClick={() => handleRotateFurnitureBy(selectedFurniture.id, -15)}
+                      className="px-2 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary font-mono text-[11px] cursor-pointer"
+                    >
+                      -15°
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRotateFurnitureBy(selectedFurniture.id, 15)}
+                      className="px-2 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary font-mono text-[11px] cursor-pointer"
+                    >
+                      +15°
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRotateFurnitureBy(selectedFurniture.id, 90)}
+                      className="inline-flex items-center justify-center gap-0.5 px-2 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary font-mono text-[11px] cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                        rotate_right
+                      </span>
+                      <span>+90°</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Finish Color */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-label text-[11px] text-on-surface-variant">Finish Color</span>
+                  <div className="flex items-center gap-1">
+                    {Array.from(new Set(colorPresets)).slice(0, 6).map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        title={hex}
+                        onClick={() => handleUpdateSelectedFurniture({ color: hex }, true)}
+                        className={`w-4 h-4 rounded-sm border cursor-pointer ${
+                          (selectedFurniture.color ?? furnMeta?.defaultColor) === hex
+                            ? 'border-primary ring-1 ring-primary'
+                            : 'border-outline'
+                        }`}
+                        style={{ backgroundColor: hex }}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      aria-label="Custom finish color"
+                      value={selectedFurniture.color ?? furnMeta?.defaultColor ?? '#94A3B8'}
+                      onChange={(e) =>
+                        handleUpdateSelectedFurniture({ color: e.target.value }, true)
+                      }
+                      className="w-5 h-5 p-0 bg-transparent border border-outline rounded-sm cursor-pointer"
+                    />
+                  </div>
+                </div>
+
+                {/* Duplicate & Delete */}
+                <div className="grid grid-cols-2 gap-gutter-xs pt-1 border-t border-outline-variant">
+                  <button
+                    type="button"
+                    onClick={handleDuplicateSelection}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary font-label text-label-sm cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">control_point_duplicate</span>
+                    <span>Duplicate</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleEraseEntity({ kind: 'furniture', id: selectedFurniture.id })}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-sm bg-surface-container-low border border-error text-error hover:bg-error/15 font-label text-label-sm cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">delete</span>
+                    <span>Delete</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* 5. DEFAULT SITE OVERVIEW WHEN NOTHING IS SELECTED */}
           {!allSelected &&

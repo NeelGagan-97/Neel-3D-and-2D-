@@ -9,6 +9,7 @@ import {
   ElectricalPoint,
   ElectricalWire,
   FurnitureItem,
+  FurnitureKind,
   ProjectData,
   RoomZone,
   SelectedEntity,
@@ -60,6 +61,7 @@ import {
 } from '../utils/geometry';
 import { FURNITURE_MAP } from '../utils/studioEditor';
 import { ElectricalSymbolGlyph } from './ElectricalSymbolIcon';
+import { FURNITURE_DRAG_MIME } from './FurnitureApplianceLibraryMenu';
 
 interface FloorPlan2DProps {
   project: ProjectData;
@@ -73,6 +75,7 @@ interface FloorPlan2DProps {
   allSelected?: boolean;
   activeTool?: CanvasTool;
   pendingPlaceItem?: ElectricalItemType | null;
+  pendingPlaceFurniture?: FurnitureKind | null;
   showGrid?: boolean;
   snapEnabled?: boolean;
   zoom?: number;
@@ -110,6 +113,7 @@ interface FloorPlan2DProps {
     roomId: string,
     libraryItemId?: string
   ) => void;
+  onPlaceFurnitureAt?: (kind: FurnitureKind, x: number, y: number, roomId: string) => void;
   activeWireCategory?: WireCategory;
   allowInterFloorWiring?: boolean;
   onAddStaircase?: (x: number, y: number) => void;
@@ -200,6 +204,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   allSelected = false,
   activeTool = 'select',
   pendingPlaceItem = null,
+  pendingPlaceFurniture = null,
   showGrid = true,
   snapEnabled = true,
   zoom = 100,
@@ -227,6 +232,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   onDuplicateFurniture,
   onDuplicateWall,
   onPlacePointAt,
+  onPlaceFurnitureAt,
   activeWireCategory = 'phase',
   allowInterFloorWiring = false,
   onAddStaircase,
@@ -891,6 +897,32 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       }
       const targetRoom = findRoomAtPoint(project.rooms, snapped.x, snapped.y) ?? project.rooms[0];
       onPlacePointAt(pendingPlaceItem, snapped.x, snapped.y, targetRoom?.id ?? '');
+      return;
+    }
+
+    // Placing a furniture or appliance item via click-to-place
+    if (pendingPlaceFurniture && onPlaceFurnitureAt) {
+      if (!raw.inside) return;
+      if (isolatedRoom) {
+        const pad = 0.12;
+        const cx = Math.max(
+          isolatedRoom.x + pad,
+          Math.min(isolatedRoom.x + Math.max(pad * 2, isolatedRoom.width - pad), snapped.x)
+        );
+        const cy = Math.max(
+          isolatedRoom.y + pad,
+          Math.min(isolatedRoom.y + Math.max(pad * 2, isolatedRoom.height - pad), snapped.y)
+        );
+        onPlaceFurnitureAt(
+          pendingPlaceFurniture,
+          Number(cx.toFixed(2)),
+          Number(cy.toFixed(2)),
+          isolatedRoom.id
+        );
+        return;
+      }
+      const targetRoom = findRoomAtPoint(project.rooms, snapped.x, snapped.y) ?? project.rooms[0];
+      onPlaceFurnitureAt(pendingPlaceFurniture, snapped.x, snapped.y, targetRoom?.id ?? '');
       return;
     }
 
@@ -1635,6 +1667,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   const cursorClass = previewOnly
     ? ''
     : pendingPlaceItem ||
+        pendingPlaceFurniture ||
         activeTool === 'draw-wall' ||
         activeTool === 'hide-wall' ||
         activeTool === 'add-room' ||
@@ -1662,7 +1695,8 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     if (previewOnly) return;
     if (
       e.dataTransfer.types.includes('application/x-bluespace-electrical') ||
-      e.dataTransfer.types.includes('application/x-bluespace-library-item')
+      e.dataTransfer.types.includes('application/x-bluespace-library-item') ||
+      e.dataTransfer.types.includes(FURNITURE_DRAG_MIME)
     ) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
@@ -1670,7 +1704,36 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   };
 
   const handle2DDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (previewOnly || !onPlacePointAt) return;
+    if (previewOnly) return;
+    const furnitureKind = e.dataTransfer.getData(FURNITURE_DRAG_MIME) as FurnitureKind | '';
+    if (furnitureKind && onPlaceFurnitureAt) {
+      e.preventDefault();
+      const raw = clientToRawMeters(e.clientX, e.clientY);
+      const snapped = snapCoordinate(raw.x, raw.y, project, snapEnabled);
+      if (isolatedRoom) {
+        const pad = 0.12;
+        const cx = Math.max(
+          isolatedRoom.x + pad,
+          Math.min(isolatedRoom.x + Math.max(pad * 2, isolatedRoom.width - pad), snapped.x)
+        );
+        const cy = Math.max(
+          isolatedRoom.y + pad,
+          Math.min(isolatedRoom.y + Math.max(pad * 2, isolatedRoom.height - pad), snapped.y)
+        );
+        onPlaceFurnitureAt(
+          furnitureKind,
+          Number(cx.toFixed(2)),
+          Number(cy.toFixed(2)),
+          isolatedRoom.id
+        );
+        return;
+      }
+      const targetRoom = findRoomAtPoint(project.rooms, snapped.x, snapped.y) ?? project.rooms[0];
+      onPlaceFurnitureAt(furnitureKind, snapped.x, snapped.y, targetRoom?.id ?? '');
+      return;
+    }
+
+    if (!onPlacePointAt) return;
     const libraryItemId =
       e.dataTransfer.getData('application/x-bluespace-library-item') || undefined;
     const rawItemType = e.dataTransfer.getData('application/x-bluespace-electrical') as
@@ -2242,6 +2305,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     activeTool === 'draw-wall' ||
                     activeTool === 'dimension' ||
                     pendingPlaceItem ||
+                    pendingPlaceFurniture ||
                     allSelected
                   ) {
                     return;
@@ -2325,10 +2389,10 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     fontSize="7.5"
                     pointerEvents="none"
                   >
-                    {f.kind.replace('-', ' ').toUpperCase()}
+                    {(f.label?.trim() || furnMeta?.shortLabel || f.kind.replace(/-/g, ' ')).toUpperCase()}
                   </text>
                 )}
-                <title>{furnMeta?.label ?? f.kind}</title>
+                <title>{f.label?.trim() || furnMeta?.label || f.kind}</title>
               </g>
             );
           })}

@@ -1,5 +1,12 @@
 import { ELECTRICAL_LIBRARY_BY_ID } from '../data/electricalLibrary';
 import {
+  FURNITURE_CATALOG,
+  FURNITURE_MAP,
+  FurnitureCatalogItem,
+  getFurnitureEffectiveElevationZ,
+  getFurnitureEffectiveHeight,
+} from '../data/furnitureApplianceLibrary';
+import {
   CATALOG_MAP,
   ELECTRICAL_CATALOG,
   findRoomAtPoint,
@@ -50,29 +57,8 @@ export interface EditorHistoryState {
   future: ProjectData[];
 }
 
-export interface FurnitureCatalogItem {
-  kind: FurnitureItem['kind'];
-  label: string;
-  defaultWidth: number;
-  defaultDepth: number;
-  icon: string;
-}
-
-export const FURNITURE_CATALOG: FurnitureCatalogItem[] = [
-  { kind: 'sofa', label: 'Sofa & Coffee Table', defaultWidth: 2.2, defaultDepth: 1.5, icon: 'weekend' },
-  { kind: 'bed', label: 'Queen / King Bed', defaultWidth: 2.0, defaultDepth: 2.1, icon: 'bed' },
-  { kind: 'dining-table', label: 'Dining Table Set', defaultWidth: 1.6, defaultDepth: 1.2, icon: 'table_restaurant' },
-  { kind: 'kitchen-counter', label: 'Kitchen Counter', defaultWidth: 0.85, defaultDepth: 3.0, icon: 'countertops' },
-  { kind: 'vanity', label: 'Bathroom Vanity', defaultWidth: 1.2, defaultDepth: 0.6, icon: 'bathroom' },
-  { kind: 'tv-unit', label: 'TV Console Unit', defaultWidth: 0.5, defaultDepth: 2.0, icon: 'tv' },
-  { kind: 'desk', label: 'Study / Office Desk', defaultWidth: 1.4, defaultDepth: 0.7, icon: 'desk' },
-];
-
-export const FURNITURE_MAP: Record<FurnitureItem['kind'], FurnitureCatalogItem> =
-  FURNITURE_CATALOG.reduce((acc, item) => {
-    acc[item.kind] = item;
-    return acc;
-  }, {} as Record<FurnitureItem['kind'], FurnitureCatalogItem>);
+export { FURNITURE_CATALOG, FURNITURE_MAP };
+export type { FurnitureCatalogItem };
 
 export type FindCategoryFilter =
   | 'all'
@@ -261,7 +247,9 @@ export function getEntityFocusPoint(
   }
   if (entity.kind === 'furniture') {
     const fn = project.furniture.find((f) => f.id === entity.id);
-    return fn ? { x: fn.x, y: fn.y, z: 0.6, floor: getItemFloor(fn) } : null;
+    if (!fn) return null;
+    const zCenter = getFurnitureEffectiveElevationZ(fn) + getFurnitureEffectiveHeight(fn) * 0.5;
+    return { x: fn.x, y: fn.y, z: Number(zCenter.toFixed(2)), floor: getItemFloor(fn) };
   }
   if (entity.kind === 'opening') {
     const op = project.openings.find((o) => o.id === entity.id);
@@ -831,35 +819,40 @@ export function searchStudioComponents(
     });
   });
 
-  // 2. Placed Furniture
+  // 2. Placed Furniture & Appliances
   project.furniture.forEach((f) => {
     if (!matchesCategoryFilter(categoryFilter, 'furniture')) return;
     const meta = FURNITURE_MAP[f.kind];
     const roomName = roomNameById.get(f.roomId) ?? 'Floor Plan';
+    const displayLabel = f.label?.trim() || meta?.label || f.kind;
     const haystack = [
       f.id,
       f.kind,
       f.kind.replace(/-/g, ' '),
+      displayLabel,
       meta?.label ?? f.kind,
+      ...(meta?.keywords ?? []),
       roomName,
       'furniture',
+      'appliance',
     ].join(' ');
     if (!matchesQueryTokens(haystack, tokens)) return;
 
     const fl = getItemFloor(f);
+    const zCenter = getFurnitureEffectiveElevationZ(f) + getFurnitureEffectiveHeight(f) * 0.5;
     placedResults.push({
       key: `placed-furniture-${f.id}`,
       source: 'placed',
       entity: { kind: 'furniture', id: f.id },
-      title: meta?.label ?? f.kind,
+      title: displayLabel,
       subtitle: `${f.id} · ${roomName} · ${formatFloorLabel(fl)}`,
       badge: 'FURN',
-      category: 'Furniture',
+      category: 'Furniture & Appliances',
       icon: meta?.icon ?? 'chair',
       floor: fl,
       x: f.x,
       y: f.y,
-      z: 0.6,
+      z: Number(zCenter.toFixed(2)),
     });
   });
 

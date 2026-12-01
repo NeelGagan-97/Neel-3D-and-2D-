@@ -2,6 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  FURNITURE_MAP,
+  getFurnitureEffectiveElevationZ,
+} from '../data/furnitureApplianceLibrary';
 import { CATALOG_MAP, findRoomAtPoint, siteToMeters } from '../data/presets';
 import {
   applyElectricalVisibilityToScene,
@@ -35,6 +39,7 @@ import {
   ElectricalPoint,
   FloorView3DMode,
   FurnitureItem,
+  FurnitureKind,
   LightingMode,
   ProjectData,
   SavedCameraView,
@@ -51,6 +56,7 @@ import {
   WalkDirection,
 } from '../utils/studioEditor';
 import { FloorPlan2D } from './FloorPlan2D';
+import { FURNITURE_DRAG_MIME } from './FurnitureApplianceLibraryMenu';
 
 interface Viewport3DProps {
   project: ProjectData;
@@ -68,6 +74,7 @@ interface Viewport3DProps {
   lightingMode?: LightingMode;
   zoom?: number;
   pendingPlaceItem?: ElectricalItemType | null;
+  pendingPlaceFurniture?: FurnitureKind | null;
   previewOnly?: boolean;
   showPins?: boolean;
   onSelectEntity?: (entity: SelectedEntity, additive?: boolean) => void;
@@ -79,10 +86,20 @@ interface Viewport3DProps {
     roomId: string,
     libraryItemId?: string
   ) => void;
+  onPlaceFurnitureAt?: (kind: FurnitureKind, x: number, y: number, roomId: string) => void;
+  onCancelPendingPlaceFurniture?: () => void;
   onDuplicatePoint?: (pointId: string) => ElectricalPoint | null;
   onMovePoint?: (pointId: string, x: number, y: number, roomId: string) => void;
   onDuplicateFurniture?: (furnitureId: string) => FurnitureItem | null;
   onMoveFurniture?: (furnitureId: string, x: number, y: number, roomId: string) => void;
+  onUpdateFurniture?: (
+    furnitureId: string,
+    patch: Partial<FurnitureItem>,
+    recordHistory?: boolean
+  ) => void;
+  onRotateFurniture?: (furnitureId: string, deltaDeg: number) => void;
+  onDeleteFurniture?: (furnitureId: string) => void;
+  onOpenPropertiesInspector?: () => void;
   onRecordHistorySnapshot?: () => void;
   onCanvasContextMenu?: (pos: { x: number; y: number }) => void;
   onSwitchTo2D?: () => void;
@@ -192,15 +209,22 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
   lightingMode = 'daylight',
   zoom = 100,
   pendingPlaceItem = null,
+  pendingPlaceFurniture = null,
   previewOnly = false,
   showPins = true,
   onSelectEntity,
   onSelectPoint,
   onPlacePointAt,
+  onPlaceFurnitureAt,
+  onCancelPendingPlaceFurniture,
   onDuplicatePoint,
   onMovePoint,
   onDuplicateFurniture,
   onMoveFurniture,
+  onUpdateFurniture,
+  onRotateFurniture,
+  onDeleteFurniture,
+  onOpenPropertiesInspector,
   onRecordHistorySnapshot,
   onCanvasContextMenu,
   onSwitchTo2D,
@@ -231,14 +255,22 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
     return set;
   }, [selectedPointId, selectedEntities]);
 
+  const singleSelectedFurniture = useMemo<FurnitureItem | null>(() => {
+    if (previewOnly) return null;
+    if (selectedEntities.length !== 1 || selectedEntities[0].kind !== 'furniture') return null;
+    return project.furniture.find((f) => f.id === selectedEntities[0].id) ?? null;
+  }, [previewOnly, selectedEntities, project.furniture]);
+
   // Mutable refs so scene callbacks never recreate WebGL context
   const onSelectEntityRef = useRef(onSelectEntity);
   const onSelectRef = useRef(onSelectPoint);
   const onPlaceRef = useRef(onPlacePointAt);
+  const onPlaceFurnitureRef = useRef(onPlaceFurnitureAt);
   const onDuplicatePointRef = useRef(onDuplicatePoint);
   const onMovePointRef = useRef(onMovePoint);
   const onDuplicateFurnitureRef = useRef(onDuplicateFurniture);
   const onMoveFurnitureRef = useRef(onMoveFurniture);
+  const onUpdateFurnitureRef = useRef(onUpdateFurniture);
   const onRecordHistorySnapshotRef = useRef(onRecordHistorySnapshot);
   const onCanvasContextMenuRef = useRef(onCanvasContextMenu);
   const onCameraCaptureReadyRef = useRef(onCameraCaptureReady);
@@ -250,6 +282,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
   const isolatedRoomIdRef = useRef<string | null>(isolatedRoomId);
   const activeToolRef = useRef<CanvasTool>(activeTool);
   const pendingPlaceRef = useRef(pendingPlaceItem);
+  const pendingPlaceFurnitureRef = useRef(pendingPlaceFurniture);
   const projectRef = useRef(project);
   const activeFloorRef = useRef(activeFloor);
   const floorViewModeRef = useRef<FloorView3DMode>(floorViewMode);
@@ -266,10 +299,12 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
   onSelectEntityRef.current = onSelectEntity;
   onSelectRef.current = onSelectPoint;
   onPlaceRef.current = onPlacePointAt;
+  onPlaceFurnitureRef.current = onPlaceFurnitureAt;
   onDuplicatePointRef.current = onDuplicatePoint;
   onMovePointRef.current = onMovePoint;
   onDuplicateFurnitureRef.current = onDuplicateFurniture;
   onMoveFurnitureRef.current = onMoveFurniture;
+  onUpdateFurnitureRef.current = onUpdateFurniture;
   onRecordHistorySnapshotRef.current = onRecordHistorySnapshot;
   onCanvasContextMenuRef.current = onCanvasContextMenu;
   onCameraCaptureReadyRef.current = onCameraCaptureReady;
@@ -281,6 +316,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
   isolatedRoomIdRef.current = isolatedRoomId;
   activeToolRef.current = activeTool;
   pendingPlaceRef.current = pendingPlaceItem;
+  pendingPlaceFurnitureRef.current = pendingPlaceFurniture;
   projectRef.current = project;
   activeFloorRef.current = activeFloor;
   floorViewModeRef.current = floorViewMode;
@@ -398,6 +434,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
       clientY: number,
       libraryItemId?: string
     ) => void;
+    dropFurnitureAtClient: (kind: FurnitureKind, clientX: number, clientY: number) => void;
   } | null>(null);
 
   // Initialize Three.js WebGLRenderer once per initAttempt with full lifecycle protection
@@ -1461,6 +1498,17 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
         onPlaceRef.current(itemType, target.x, target.y, target.roomId, libraryItemId);
       };
 
+      const dropFurnitureAtClient = (kind: FurnitureKind, clientX: number, clientY: number) => {
+        if (previewOnly || !onPlaceFurnitureRef.current) return;
+        const isolatedRoom = isolatedRoomIdRef.current
+          ? projectRef.current.rooms.find((r) => r.id === isolatedRoomIdRef.current) ?? null
+          : null;
+        const targetFloor = isolatedRoom ? getItemFloor(isolatedRoom) : activeFloorRef.current;
+        const target = projectClientToFloorMeters(clientX, clientY, targetFloor);
+        if (!target) return;
+        onPlaceFurnitureRef.current(kind, target.x, target.y, target.roomId);
+      };
+
       const beginDragFromPin = (pointId: string, floorNum: number, clientX: number, clientY: number) => {
         if (previewOnly || cameraModeRef.current === 'fps') return;
         active3DDrag = {
@@ -1494,7 +1542,9 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
           return;
         }
 
-        if (previewOnly || e.button !== 0 || pendingPlaceRef.current) return;
+        if (previewOnly || e.button !== 0 || pendingPlaceRef.current || pendingPlaceFurnitureRef.current) {
+          return;
+        }
 
         const rect = createdRenderer.domElement.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
@@ -1571,6 +1621,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
               kind: 'furniture',
               id: dup.id,
               floorNum: getItemFloor(dup),
+              origZ: getFurnitureEffectiveElevationZ(dup),
               startX: e.clientX,
               startY: e.clientY,
               moved: false,
@@ -1611,18 +1662,22 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
         if (
           !e.ctrlKey &&
           !e.metaKey &&
-          !e.shiftKey &&
           fid &&
-          selectedIdsRef.current.has(fid) &&
-          onMoveFurnitureRef.current
+          onMoveFurnitureRef.current &&
+          (activeToolRef.current === 'select' || activeToolRef.current === 'move') &&
+          (!e.shiftKey || selectedIdsRef.current.has(fid))
         ) {
           const fn = projectRef.current.furniture.find((f) => f.id === fid);
           if (fn) {
+            if (!selectedIdsRef.current.has(fid) && !e.shiftKey) {
+              onSelectEntityRef.current?.({ kind: 'furniture', id: fn.id }, false);
+            }
             e.stopPropagation();
             active3DDrag = {
               kind: 'furniture',
               id: fn.id,
               floorNum: getItemFloor(fn),
+              origZ: getFurnitureEffectiveElevationZ(fn),
               startX: e.clientX,
               startY: e.clientY,
               moved: false,
@@ -1680,13 +1735,31 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
             return;
           }
 
+          if (active3DDrag.kind === 'furniture') {
+            if (e.shiftKey && onUpdateFurnitureRef.current) {
+              const { ceilingM } = siteToMeters(projectRef.current.site);
+              const origZ = active3DDrag.origZ ?? 0;
+              const deltaZ = -(e.clientY - active3DDrag.startY) * 0.01;
+              const nextZ = Number(
+                THREE.MathUtils.clamp(origZ + deltaZ, 0, Math.max(0.2, ceilingM - 0.15)).toFixed(2)
+              );
+              onUpdateFurnitureRef.current(active3DDrag.id, { elevationZ: nextZ }, false);
+              return;
+            }
+            const target = projectClientToFloorMeters(
+              e.clientX,
+              e.clientY,
+              active3DDrag.floorNum,
+              active3DDrag.origZ ?? 0
+            );
+            if (!target) return;
+            onMoveFurnitureRef.current?.(active3DDrag.id, target.x, target.y, target.roomId);
+            return;
+          }
+
           const target = projectClientToFloorMeters(e.clientX, e.clientY, active3DDrag.floorNum);
           if (!target) return;
-          if (active3DDrag.kind === 'point') {
-            onMovePointRef.current?.(active3DDrag.id, target.x, target.y, target.roomId);
-          } else {
-            onMoveFurnitureRef.current?.(active3DDrag.id, target.x, target.y, target.roomId);
-          }
+          onMovePointRef.current?.(active3DDrag.id, target.x, target.y, target.roomId);
           return;
         }
 
@@ -1747,6 +1820,23 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
           const target = projectClientToFloorMeters(e.clientX, e.clientY, targetFloor);
           if (target) {
             onPlaceRef.current(pendingPlaceRef.current, target.x, target.y, target.roomId);
+          }
+          return;
+        }
+
+        if (pendingPlaceFurnitureRef.current && onPlaceFurnitureRef.current) {
+          const isolatedRoom = isolatedRoomIdRef.current
+            ? projectRef.current.rooms.find((r) => r.id === isolatedRoomIdRef.current) ?? null
+            : null;
+          const targetFloor = isolatedRoom ? getItemFloor(isolatedRoom) : activeFloorRef.current;
+          const target = projectClientToFloorMeters(e.clientX, e.clientY, targetFloor);
+          if (target) {
+            onPlaceFurnitureRef.current(
+              pendingPlaceFurnitureRef.current,
+              target.x,
+              target.y,
+              target.roomId
+            );
           }
           return;
         }
@@ -2038,6 +2128,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
         exitFpsPointerLock,
         beginDragFromPin,
         dropElectricalAtClient,
+        dropFurnitureAtClient,
       };
       onCameraCaptureReadyRef.current?.(captureCurrentCameraView);
       onRegisterFpsPointerLockRef.current?.(requestFpsPointerLock);
@@ -2157,7 +2248,8 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
     if (previewOnly) return;
     if (
       e.dataTransfer.types.includes('application/x-bluespace-electrical') ||
-      e.dataTransfer.types.includes('application/x-bluespace-library-item')
+      e.dataTransfer.types.includes('application/x-bluespace-library-item') ||
+      e.dataTransfer.types.includes(FURNITURE_DRAG_MIME)
     ) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
@@ -2166,6 +2258,12 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
 
   const handle3DDrop = (e: React.DragEvent<HTMLDivElement>) => {
     if (previewOnly) return;
+    const furnitureKind = e.dataTransfer.getData(FURNITURE_DRAG_MIME) as FurnitureKind | '';
+    if (furnitureKind) {
+      e.preventDefault();
+      engineRef.current?.dropFurnitureAtClient(furnitureKind, e.clientX, e.clientY);
+      return;
+    }
     const libraryItemId =
       e.dataTransfer.getData('application/x-bluespace-library-item') || undefined;
     const itemType = e.dataTransfer.getData('application/x-bluespace-electrical') as
@@ -2187,7 +2285,7 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
         ref={mountRef}
         className={`absolute inset-0 w-full h-full ${
           viewportFailure ? 'pointer-events-none opacity-0' : ''
-        } ${pendingPlaceItem || activeTool === 'hide-wall' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
+        } ${pendingPlaceItem || pendingPlaceFurniture || activeTool === 'hide-wall' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
       />
 
       {/* Safe 2D Fallback + Diagnostic Banner when 3D initialization or rendering fails */}
@@ -2504,6 +2602,169 @@ const Viewport3DInner: React.FC<Viewport3DProps> = ({
               First-Person Mode · Click viewport to lock mouse · WASD Move · ESC Exit
             </span>
           )}
+        </div>
+      )}
+
+      {/* Compact Click-to-Place Furniture Banner */}
+      {!previewOnly && !viewportFailure && pendingPlaceFurniture && cameraMode !== 'fps' && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-md bg-surface-container border border-primary text-on-surface font-mono text-[11px] shadow-xl flex items-center gap-2 whitespace-nowrap select-none"
+        >
+          <span className="material-symbols-outlined text-primary text-[15px]" aria-hidden="true">
+            chair
+          </span>
+          <span>
+            Click anywhere in 3D to place{' '}
+            <strong className="text-primary">
+              {FURNITURE_MAP[pendingPlaceFurniture]?.label ?? pendingPlaceFurniture}
+            </strong>
+          </span>
+          {onCancelPendingPlaceFurniture && (
+            <button
+              type="button"
+              onClick={onCancelPendingPlaceFurniture}
+              className="px-2 py-0.5 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-error hover:text-error font-label text-[10px] uppercase cursor-pointer"
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Compact Solid 3D Furniture & Appliance Transform Bar (zero backdrop-blur) */}
+      {!previewOnly && !viewportFailure && singleSelectedFurniture && cameraMode !== 'fps' && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-24px)] px-2.5 py-1.5 rounded-md bg-surface-container border border-outline shadow-xl flex flex-wrap items-center gap-1.5 select-none"
+        >
+          <div className="flex items-center gap-1.5 pr-2 border-r border-outline-variant">
+            <span className="material-symbols-outlined text-primary text-[16px]" aria-hidden="true">
+              {FURNITURE_MAP[singleSelectedFurniture.kind]?.icon ?? 'chair'}
+            </span>
+            <span className="font-label text-label-sm text-on-surface whitespace-nowrap">
+              {singleSelectedFurniture.label?.trim() ||
+                FURNITURE_MAP[singleSelectedFurniture.kind]?.label ||
+                singleSelectedFurniture.kind}
+            </span>
+            <span className="font-mono text-[10px] text-on-surface-variant tabular-nums whitespace-nowrap">
+              X:{singleSelectedFurniture.x.toFixed(2)} Y:{singleSelectedFurniture.y.toFixed(2)} Z:
+              {getFurnitureEffectiveElevationZ(singleSelectedFurniture).toFixed(2)}m ·{' '}
+              {singleSelectedFurniture.rotation}°
+            </span>
+          </div>
+
+          {onRotateFurniture && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="Rotate -15°"
+                onClick={() => onRotateFurniture(singleSelectedFurniture.id, -15)}
+                className="px-1.5 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary hover:text-primary font-mono text-[10px] cursor-pointer"
+              >
+                -15°
+              </button>
+              <button
+                type="button"
+                title="Rotate +15°"
+                onClick={() => onRotateFurniture(singleSelectedFurniture.id, 15)}
+                className="px-1.5 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary hover:text-primary font-mono text-[10px] cursor-pointer"
+              >
+                +15°
+              </button>
+              <button
+                type="button"
+                title="Rotate +90°"
+                onClick={() => onRotateFurniture(singleSelectedFurniture.id, 90)}
+                className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary hover:text-primary font-mono text-[10px] cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                  rotate_right
+                </span>
+                <span>90°</span>
+              </button>
+            </div>
+          )}
+
+          {onUpdateFurniture && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="Lower elevation Z by 0.1m"
+                onClick={() => {
+                  const curZ = getFurnitureEffectiveElevationZ(singleSelectedFurniture);
+                  const nextZ = Number(Math.max(0, curZ - 0.1).toFixed(2));
+                  onUpdateFurniture(singleSelectedFurniture.id, { elevationZ: nextZ }, true);
+                }}
+                className="px-1.5 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary hover:text-primary font-mono text-[10px] cursor-pointer"
+              >
+                Z-
+              </button>
+              <button
+                type="button"
+                title="Raise elevation Z by 0.1m"
+                onClick={() => {
+                  const { ceilingM } = siteToMeters(project.site);
+                  const curZ = getFurnitureEffectiveElevationZ(singleSelectedFurniture);
+                  const nextZ = Number(
+                    Math.min(Math.max(0.2, ceilingM - 0.15), curZ + 0.1).toFixed(2)
+                  );
+                  onUpdateFurniture(singleSelectedFurniture.id, { elevationZ: nextZ }, true);
+                }}
+                className="px-1.5 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary hover:text-primary font-mono text-[10px] cursor-pointer"
+              >
+                Z+
+              </button>
+            </div>
+          )}
+
+          {onDuplicateFurniture && (
+            <button
+              type="button"
+              title="Duplicate item"
+              onClick={() => onDuplicateFurniture(singleSelectedFurniture.id)}
+              className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-sm bg-surface-container-high border border-outline text-on-surface hover:border-primary hover:text-primary font-label text-[10px] cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                control_point_duplicate
+              </span>
+              <span>Copy</span>
+            </button>
+          )}
+
+          {onOpenPropertiesInspector && (
+            <button
+              type="button"
+              title="Edit dimensions, XYZ, floor & finish"
+              onClick={onOpenPropertiesInspector}
+              className="inline-flex items-center gap-0.5 px-2 py-1 rounded-sm bg-primary/15 border border-primary/60 text-primary hover:bg-primary/25 font-label text-[10px] uppercase cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                tune
+              </span>
+              <span>Dimensions &amp; XYZ</span>
+            </button>
+          )}
+
+          {onDeleteFurniture && (
+            <button
+              type="button"
+              title="Delete item"
+              onClick={() => onDeleteFurniture(singleSelectedFurniture.id)}
+              className="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-surface-container-high border border-outline text-on-surface-variant hover:border-error hover:text-error cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                delete
+              </span>
+            </button>
+          )}
+
+          <span className="hidden lg:inline font-mono text-[10px] text-on-surface-variant pl-1 border-l border-outline-variant">
+            Drag to move · Shift+Drag for Z
+          </span>
         </div>
       )}
 

@@ -310,16 +310,78 @@ export interface DimensionAnnotation {
   y2: number;
 }
 
+export type FurnitureCategoryId =
+  | 'bedroom'
+  | 'living'
+  | 'dining'
+  | 'storage'
+  | 'kitchen'
+  | 'laundry-bath'
+  | 'climate-utilities'
+  | 'office';
+
+export type FurnitureKind =
+  // Existing core kinds (100% backwards-compatible)
+  | 'sofa'
+  | 'bed'
+  | 'dining-table'
+  | 'kitchen-counter'
+  | 'vanity'
+  | 'tv-unit'
+  | 'desk'
+  // Expanded furniture & storage models
+  | 'single-bed'
+  | 'l-sofa'
+  | 'armchair'
+  | 'coffee-table'
+  | 'dining-chair'
+  | 'office-chair'
+  | 'wardrobe'
+  | 'bedside-table'
+  | 'dressing-table'
+  | 'bookshelf'
+  | 'kitchen-cabinet'
+  | 'kitchen-island'
+  // Household appliances & fixtures
+  | 'smart-tv'
+  | 'refrigerator'
+  | 'washing-machine'
+  | 'dryer'
+  | 'microwave-oven'
+  | 'dishwasher'
+  | 'gas-stove'
+  | 'chimney-hood'
+  | 'water-purifier'
+  | 'split-ac'
+  | 'geyser'
+  | 'air-cooler'
+  | 'wc-toilet'
+  | 'bathtub';
+
 export interface FurnitureItem {
   id: string;
   floor?: number;
-  kind: 'sofa' | 'bed' | 'dining-table' | 'kitchen-counter' | 'vanity' | 'tv-unit' | 'desk';
+  kind: FurnitureKind;
+  /** Optional custom display name shown in inspector, 2D plan, and search */
+  label?: string;
+  category?: FurnitureCategoryId;
   roomId: string;
+  /** X position on active floor plan in meters */
   x: number;
+  /** Y position on active floor plan in meters (maps to world Z in 3D) */
   y: number;
+  /** Optional vertical elevation above active floor slab in meters (0 = floor-mounted, >0 = wall/countertop) */
+  elevationZ?: number;
+  /** Real-world width (local X axis) in meters */
   width: number;
+  /** Real-world depth (local Z axis in 3D / Y in 2D) in meters */
   depth: number;
+  /** Optional real-world height (vertical Y axis in 3D) in meters */
+  height?: number;
+  /** Rotation in degrees around vertical axis */
   rotation: number;
+  /** Optional custom primary finish hex color (e.g. '#5c3d28') */
+  color?: string;
 }
 
 export interface DistributionBoardConfig {
