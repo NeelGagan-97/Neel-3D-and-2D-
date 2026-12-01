@@ -3,6 +3,7 @@ import {
   AiDrawingAnalyzeResponse,
   AiDrawingImportMeta,
   AiDrawingType,
+  BuildingBoundsNorm,
   CalibrationConfig,
   DetectedColumn,
   DetectedDimension,
@@ -28,6 +29,7 @@ import {
   PdfVectorExtractionResult,
   ReconstructionQualityReport,
   ReferenceOverlayConfig,
+  RoomDimensionValidation,
   SymbolMappingDefinition,
   SymbolTargetDomain,
   UnsupportedDrawingElement,
@@ -139,7 +141,69 @@ export function createUncalibratedConfig(
 }
 
 /**
+ * Computes the normalized [minX, minY, maxX, maxY] footprint envelope of the building
+ * from approved walls (or all non-rejected walls / rooms when walls are sparse).
+ */
+export function computeBuildingFootprintBounds(
+  walls: DetectedWall[],
+  rooms: DetectedRoom[] = []
+): BuildingBoundsNorm | null {
+  const approvedWalls = walls.filter((w) => w.status === 'approved');
+  const sourceWalls =
+    approvedWalls.length >= 4
+      ? approvedWalls
+      : walls.filter((w) => w.status !== 'rejected');
+
+  if (sourceWalls.length >= 2) {
+    let minX = 1;
+    let maxX = 0;
+    let minY = 1;
+    let maxY = 0;
+    for (const w of sourceWalls) {
+      minX = Math.min(minX, clamp01(w.x1), clamp01(w.x2));
+      maxX = Math.max(maxX, clamp01(w.x1), clamp01(w.x2));
+      minY = Math.min(minY, clamp01(w.y1), clamp01(w.y2));
+      maxY = Math.max(maxY, clamp01(w.y1), clamp01(w.y2));
+    }
+    if (maxX - minX >= 0.04 && maxY - minY >= 0.04) {
+      return {
+        minX: Number(minX.toFixed(4)),
+        minY: Number(minY.toFixed(4)),
+        maxX: Number(maxX.toFixed(4)),
+        maxY: Number(maxY.toFixed(4)),
+      };
+    }
+  }
+
+  const activeRooms = rooms.filter((r) => r.status !== 'rejected');
+  if (activeRooms.length > 0) {
+    let minX = 1;
+    let maxX = 0;
+    let minY = 1;
+    let maxY = 0;
+    for (const r of activeRooms) {
+      minX = Math.min(minX, clamp01(r.x));
+      maxX = Math.max(maxX, clamp01(r.x + r.width));
+      minY = Math.min(minY, clamp01(r.y));
+      maxY = Math.max(maxY, clamp01(r.y + r.height));
+    }
+    if (maxX - minX >= 0.04 && maxY - minY >= 0.04) {
+      return {
+        minX: Number(minX.toFixed(4)),
+        minY: Number(minY.toFixed(4)),
+        maxX: Number(maxX.toFixed(4)),
+        maxY: Number(maxY.toFixed(4)),
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
  * Computes real-world drawing scale from two user-picked reference points and a known real distance.
+ * When buildingBoundsNorm is supplied, also computes exact calibrated site/building dimensions
+ * (excluding blank sheet margins).
  */
 export function computeTwoPointCalibration(params: {
   pointA: NormalizedPoint;
@@ -148,6 +212,9 @@ export function computeTwoPointCalibration(params: {
   unit: DrawingMeasurementUnit;
   imageWidthPx: number;
   imageHeightPx: number;
+  buildingBoundsNorm?: BuildingBoundsNorm | null;
+  targetSiteWidthMeters?: number;
+  targetSiteHeightMeters?: number;
 }): { ok: true; calibration: CalibrationConfig } | { ok: false; error: string } {
   const safeW = Math.max(1, params.imageWidthPx);
   const safeH = Math.max(1, params.imageHeightPx);
@@ -186,6 +253,14 @@ export function computeTwoPointCalibration(params: {
     };
   }
 
+  const bounds = params.buildingBoundsNorm ?? undefined;
+  const calibratedSiteWidthMeters = bounds
+    ? round2((bounds.maxX - bounds.minX) * drawingWidthMeters)
+    : undefined;
+  const calibratedSiteHeightMeters = bounds
+    ? round2((bounds.maxY - bounds.minY) * drawingHeightMeters)
+    : undefined;
+
   return {
     ok: true,
     calibration: {
@@ -196,10 +271,134 @@ export function computeTwoPointCalibration(params: {
       pointB: { x: clamp01(params.pointB.x), y: clamp01(params.pointB.y) },
       knownDistanceValue: params.knownDistanceValue,
       knownDistanceMeters: round2(knownDistanceMeters),
+      buildingBoundsNorm: bounds,
+      calibratedSiteWidthMeters,
+      calibratedSiteHeightMeters,
+      targetSiteWidthMeters: params.targetSiteWidthMeters,
+      targetSiteHeightMeters: params.targetSiteHeightMeters,
       drawingWidthMeters,
       drawingHeightMeters,
       pixelsPerMeter: round2(pixelsPerMeter),
-      note: `Calibrated via 2-point reference (${params.knownDistanceValue} ${params.unit} = ${round2(knownDistanceMeters)} m). Full canvas span: ${drawingWidthMeters} m × ${drawingHeightMeters} m.`,
+      pixelsPerMeterX: round2(pixelsPerMeter),
+      pixelsPerMeterY: round2(pixelsPerMeter),
+      note: calibratedSiteWidthMeters && calibratedSiteHeightMeters
+        ? `Calibrated via 2-point reference (${params.knownDistanceValue} ${params.unit}). Building footprint: ${calibratedSiteWidthMeters} m × ${calibratedSiteHeightMeters} m (${round2(calibratedSiteWidthMeters * M_TO_FT)} ft × ${round2(calibratedSiteHeightMeters * M_TO_FT)} ft).`
+        : `Calibrated via 2-point reference (${params.knownDistanceValue} ${params.unit} = ${round2(knownDistanceMeters)} m). Full canvas span: ${drawingWidthMeters} m × ${drawingHeightMeters} m.`,
+    },
+  };
+}
+
+/**
+ * Dual-Axis Building / Site Scale Calibration (e.g. 30 ft Horizontal × 60 ft Vertical).
+ * Calibrates horizontal X and vertical Y independently using the building footprint bounds
+ * (or explicit horizontal/vertical reference points) so generated site dimensions match the
+ * ground-truth drawing dimensions exactly (e.g., 30 ft × 60 ft) without blank-sheet margin error.
+ */
+export function computeDualAxisSiteCalibration(params: {
+  knownWidthValue: number;
+  knownHeightValue: number;
+  unit: DrawingMeasurementUnit;
+  imageWidthPx: number;
+  imageHeightPx: number;
+  buildingBoundsNorm: BuildingBoundsNorm;
+  pointAX?: NormalizedPoint;
+  pointBX?: NormalizedPoint;
+  pointAY?: NormalizedPoint;
+  pointBY?: NormalizedPoint;
+}): { ok: true; calibration: CalibrationConfig } | { ok: false; error: string } {
+  const safeW = Math.max(1, params.imageWidthPx);
+  const safeH = Math.max(1, params.imageHeightPx);
+
+  if (
+    !Number.isFinite(params.knownWidthValue) ||
+    params.knownWidthValue <= 0 ||
+    !Number.isFinite(params.knownHeightValue) ||
+    params.knownHeightValue <= 0
+  ) {
+    return {
+      ok: false,
+      error: 'Both horizontal width and vertical length must be positive numbers.',
+    };
+  }
+
+  const widthMeters = convertUnitToMeters(params.knownWidthValue, params.unit);
+  const heightMeters = convertUnitToMeters(params.knownHeightValue, params.unit);
+  if (widthMeters < 1 || widthMeters > 500 || heightMeters < 1 || heightMeters > 500) {
+    return {
+      ok: false,
+      error: 'Overall building dimensions must be between 1 m and 500 m.',
+    };
+  }
+
+  const bounds: BuildingBoundsNorm = {
+    minX: clamp01(params.buildingBoundsNorm.minX, 0),
+    minY: clamp01(params.buildingBoundsNorm.minY, 0),
+    maxX: clamp01(params.buildingBoundsNorm.maxX, 1),
+    maxY: clamp01(params.buildingBoundsNorm.maxY, 1),
+  };
+
+  const refSpanXNorm =
+    params.pointAX && params.pointBX
+      ? Math.abs(clamp01(params.pointBX.x) - clamp01(params.pointAX.x))
+      : bounds.maxX - bounds.minX;
+  const refSpanYNorm =
+    params.pointAY && params.pointBY
+      ? Math.abs(clamp01(params.pointBY.y) - clamp01(params.pointAY.y))
+      : bounds.maxY - bounds.minY;
+
+  if (refSpanXNorm < 0.04 || refSpanYNorm < 0.04) {
+    return {
+      ok: false,
+      error: 'Building footprint span is too small to calibrate. Ensure exterior walls are detected or traced first.',
+    };
+  }
+
+  const pxSpanX = refSpanXNorm * safeW;
+  const pxSpanY = refSpanYNorm * safeH;
+  const pixelsPerMeterX = pxSpanX / widthMeters;
+  const pixelsPerMeterY = pxSpanY / heightMeters;
+  const pixelsPerMeter = (pixelsPerMeterX + pixelsPerMeterY) * 0.5;
+
+  const drawingWidthMeters = round2(safeW / pixelsPerMeterX);
+  const drawingHeightMeters = round2(safeH / pixelsPerMeterY);
+
+  if (drawingWidthMeters > 800 || drawingHeightMeters > 800) {
+    return {
+      ok: false,
+      error: 'Derived sheet dimensions exceed 800 m. Verify units and building boundary walls.',
+    };
+  }
+
+  const siteW = Number(widthMeters.toFixed(4));
+  const siteH = Number(heightMeters.toFixed(4));
+
+  return {
+    ok: true,
+    calibration: {
+      calibrated: true,
+      method: 'dual-axis',
+      unit: params.unit,
+      pointA: params.pointAX ?? { x: bounds.minX, y: bounds.minY },
+      pointB: params.pointBX ?? { x: bounds.maxX, y: bounds.minY },
+      pointAY: params.pointAY ?? { x: bounds.minX, y: bounds.minY },
+      pointBY: params.pointBY ?? { x: bounds.minX, y: bounds.maxY },
+      knownDistanceValue: params.knownWidthValue,
+      knownDistanceMeters: round2(widthMeters),
+      knownWidthValue: params.knownWidthValue,
+      knownHeightValue: params.knownHeightValue,
+      knownWidthMeters: round2(widthMeters),
+      knownHeightMeters: round2(heightMeters),
+      buildingBoundsNorm: bounds,
+      calibratedSiteWidthMeters: siteW,
+      calibratedSiteHeightMeters: siteH,
+      targetSiteWidthMeters: siteW,
+      targetSiteHeightMeters: siteH,
+      drawingWidthMeters,
+      drawingHeightMeters,
+      pixelsPerMeter: round2(pixelsPerMeter),
+      pixelsPerMeterX: round2(pixelsPerMeterX),
+      pixelsPerMeterY: round2(pixelsPerMeterY),
+      note: `Dual-axis calibrated site dimensions: ${params.knownWidthValue} ${params.unit} × ${params.knownHeightValue} ${params.unit} (${round2(siteW)} m × ${round2(siteH)} m).`,
     },
   };
 }
@@ -215,6 +414,7 @@ export function createConfirmedNativeUnitCalibration(params: {
   imageWidthPx: number;
   imageHeightPx: number;
   sourceLabel?: string;
+  buildingBoundsNorm?: BuildingBoundsNorm | null;
 }): { ok: true; calibration: CalibrationConfig } | { ok: false; error: string } {
   const safeW = Math.max(1, params.imageWidthPx);
   const safeH = Math.max(1, params.imageHeightPx);
@@ -235,9 +435,16 @@ export function createConfirmedNativeUnitCalibration(params: {
       unit: params.unit,
       knownDistanceValue: wM,
       knownDistanceMeters: wM,
+      buildingBoundsNorm: params.buildingBoundsNorm ?? undefined,
+      calibratedSiteWidthMeters: wM,
+      calibratedSiteHeightMeters: hM,
+      targetSiteWidthMeters: wM,
+      targetSiteHeightMeters: hM,
       drawingWidthMeters: wM,
       drawingHeightMeters: hM,
       pixelsPerMeter,
+      pixelsPerMeterX: round2(safeW / wM),
+      pixelsPerMeterY: round2(safeH / hM),
       note: `Confirmed native ${params.sourceLabel || 'CAD/BIM'} scale (${params.unit}): ${wM} m × ${hM} m (${pixelsPerMeter} px/m).`,
     },
   };
@@ -331,6 +538,15 @@ export function buildModelFromLocalConversion(params: {
     polygon: Array.isArray(r.polygon) && r.polygon.length >= 3
       ? r.polygon.map((p) => ({ x: clamp01(p.x, 0), y: clamp01(p.y, 0) }))
       : undefined,
+    labelledWidthMeters:
+      typeof r.labelledWidthMeters === 'number' && Number.isFinite(r.labelledWidthMeters)
+        ? round2(r.labelledWidthMeters)
+        : undefined,
+    labelledHeightMeters:
+      typeof r.labelledHeightMeters === 'number' && Number.isFinite(r.labelledHeightMeters)
+        ? round2(r.labelledHeightMeters)
+        : undefined,
+    labelledDimensionText: typeof r.labelledDimensionText === 'string' ? r.labelledDimensionText : undefined,
     confidence: clamp01(r.confidence, 0.75),
     status: r.status === 'approved' || r.status === 'uncertain' || r.status === 'rejected' ? r.status : 'approved',
     source: r.source === 'manual' ? 'manual' : 'ai',
@@ -450,16 +666,18 @@ function normalizeRoomType(raw: unknown): RoomType {
   if (typeof raw !== 'string') return 'custom';
   const cleaned = raw.trim().toLowerCase().replace(/\s+/g, '-') as RoomType;
   if (VALID_ROOM_TYPES.has(cleaned)) return cleaned;
+  if (cleaned.includes('master-bed') || cleaned.includes('m-bed') || cleaned.includes('mbr')) return 'master-bedroom';
   if (cleaned.includes('bed')) return 'bedroom';
+  if (cleaned.includes('common-bath') || cleaned.includes('common-toilet')) return 'common-bathroom';
   if (cleaned.includes('bath') || cleaned.includes('toilet') || cleaned.includes('wc')) return 'bathroom';
   if (cleaned.includes('kitchen')) return 'kitchen';
   if (cleaned.includes('living') || cleaned.includes('lounge')) return 'living';
   if (cleaned.includes('dining')) return 'dining';
-  if (cleaned.includes('balcony') || cleaned.includes('terrace')) return 'balcony';
+  if (cleaned.includes('balcony') || cleaned.includes('terrace') || cleaned.includes('veranda') || cleaned.includes('porch')) return 'balcony';
   if (cleaned.includes('study') || cleaned.includes('office')) return 'study';
   if (cleaned.includes('store')) return 'store';
-  if (cleaned.includes('utility')) return 'utility';
-  if (cleaned.includes('pooja') || cleaned.includes('prayer')) return 'pooja';
+  if (cleaned.includes('utility') || cleaned.includes('wash') || cleaned.includes('parking') || cleaned.includes('garage') || cleaned.includes('portico')) return 'utility';
+  if (cleaned.includes('pooja') || cleaned.includes('puja') || cleaned.includes('prayer')) return 'pooja';
   if (cleaned.includes('hall') || cleaned.includes('foyer')) return 'hall';
   return 'custom';
 }
@@ -1470,8 +1688,211 @@ function isSegmentAngledOrCurved(w: DetectedWall): boolean {
 }
 
 /**
- * Evaluates whether the reconstructed model faithfully reproduces the drawing
- * and blocks generation when only a few bounding boxes or severely incomplete geometry exist.
+ * Parses room dimension pairs like "12'-0\" x 10'-6\"", "10' x 12'", "3.6m x 4.2m", "3600 x 3000" into meters.
+ */
+export function parseRoomDimensionPairFromText(
+  text: string,
+  defaultUnit: DrawingMeasurementUnit = 'ft'
+): { widthMeters: number; heightMeters: number } | null {
+  if (!text || typeof text !== 'string') return null;
+  const norm = text
+    .replace(/[’‘′]/g, "'")
+    .replace(/[”“″]/g, '"')
+    .replace(/[×X*]/g, 'x');
+  const pairMatch = norm.match(
+    /(\d+(?:\.\d+)?\s*(?:'\s*[-]?\s*\d+(?:\.\d+)?\s*"?|'|ft\.?|m|cm|mm)?)\s*x\s*(\d+(?:\.\d+)?\s*(?:'\s*[-]?\s*\d+(?:\.\d+)?\s*"?|'|ft\.?|m|cm|mm)?)/i
+  );
+  if (!pairMatch) return null;
+
+  const parseSingle = (rawPart: string): number | null => {
+    const part = rawPart.trim();
+    const ftIn = part.match(/^(\d+(?:\.\d+)?)\s*'\s*[-]?\s*(\d+(?:\.\d+)?)\s*"?$/);
+    if (ftIn) {
+      const ft = Number(ftIn[1]);
+      const inch = Number(ftIn[2]);
+      if (Number.isFinite(ft) && Number.isFinite(inch) && inch < 12) {
+        return ft * FT_TO_M + inch * 0.0254;
+      }
+    }
+    const parsed = parseDimensionTextToMeters(part);
+    if (parsed && parsed.meters > 0) return parsed.meters;
+    const bare = part.match(/^(\d+(?:\.\d+)?)$/);
+    if (bare) {
+      const v = Number(bare[1]);
+      if (Number.isFinite(v) && v > 0) {
+        if (defaultUnit === 'ft' && v >= 2 && v <= 120) return v * FT_TO_M;
+        if (defaultUnit === 'mm' && v >= 500 && v <= 100000) return v / 1000;
+        if (defaultUnit === 'cm' && v >= 50 && v <= 10000) return v / 100;
+        if (v >= 0.8 && v <= 60) return v;
+      }
+    }
+    return null;
+  };
+
+  const d1 = parseSingle(pairMatch[1]);
+  const d2 = parseSingle(pairMatch[2]);
+  if (d1 && d2 && d1 >= 0.4 && d2 >= 0.4 && d1 <= 150 && d2 <= 150) {
+    return { widthMeters: round2(d1), heightMeters: round2(d2) };
+  }
+  return null;
+}
+
+/**
+ * Geometric wall regularization in normalized coordinates:
+ * - Straightens near-H/V walls (within 3.5°).
+ * - Snaps endpoints to corners & T-junctions within snapTol so corners close without gaps.
+ * - Eliminates duplicate/overlapping segments and prunes tiny isolated fragments.
+ * - Flags disconnected floating segments as 'uncertain' instead of falsely marking them 'approved'.
+ */
+export function regularizeWallGeometry(
+  walls: DetectedWall[],
+  options?: { snapTol?: number; orthoDeg?: number }
+): { walls: DetectedWall[]; floatingWallsCount: number } {
+  if (walls.length === 0) return { walls: [], floatingWallsCount: 0 };
+  const snapTol = options?.snapTol ?? 0.014;
+  const orthoTan = Math.tan(((options?.orthoDeg ?? 3.5) * Math.PI) / 180);
+
+  // 1. Straighten near-orthogonal segments (skipping curved wall chords)
+  const working: DetectedWall[] = walls
+    .map((w) => {
+      if (w.status === 'rejected' || w.isCurvedSegment) return { ...w };
+      let { x1, y1, x2, y2 } = w;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      if (Math.abs(dy) <= Math.abs(dx) * orthoTan) {
+        const ym = Number(((y1 + y2) * 0.5).toFixed(4));
+        y1 = ym;
+        y2 = ym;
+      } else if (Math.abs(dx) <= Math.abs(dy) * orthoTan) {
+        const xm = Number(((x1 + x2) * 0.5).toFixed(4));
+        x1 = xm;
+        x2 = xm;
+      }
+      return { ...w, x1, y1, x2, y2 };
+    })
+    .filter((w) => w.status === 'rejected' || Math.hypot(w.x2 - w.x1, w.y2 - w.y1) >= (w.isCurvedSegment ? 0.004 : 0.01));
+
+  // 2. Cluster endpoints to snap corners cleanly (approved + uncertain walls)
+  const activeIndices = working
+    .map((w, idx) => (w.status !== 'rejected' && !w.isCurvedSegment ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const clusters: Array<Array<{ x: number; y: number }>> = [];
+  const addPointToCluster = (x: number, y: number) => {
+    for (const c of clusters) {
+      const cx = c.reduce((acc, p) => acc + p.x, 0) / c.length;
+      const cy = c.reduce((acc, p) => acc + p.y, 0) / c.length;
+      if (Math.hypot(x - cx, y - cy) <= snapTol) {
+        c.push({ x, y });
+        return;
+      }
+    }
+    clusters.push([{ x, y }]);
+  };
+
+  for (const idx of activeIndices) {
+    addPointToCluster(working[idx].x1, working[idx].y1);
+    addPointToCluster(working[idx].x2, working[idx].y2);
+  }
+
+  const centroids = clusters.map((c) => ({
+    x: Number((c.reduce((acc, p) => acc + p.x, 0) / c.length).toFixed(4)),
+    y: Number((c.reduce((acc, p) => acc + p.y, 0) / c.length).toFixed(4)),
+  }));
+
+  const snapPt = (x: number, y: number) => {
+    let bestX = x;
+    let bestY = y;
+    let bestD = snapTol;
+    for (const c of centroids) {
+      const d = Math.hypot(x - c.x, y - c.y);
+      if (d < bestD) {
+        bestD = d;
+        bestX = c.x;
+        bestY = c.y;
+      }
+    }
+    return { x: bestX, y: bestY };
+  };
+
+  for (const idx of activeIndices) {
+    const p1 = snapPt(working[idx].x1, working[idx].y1);
+    const p2 = snapPt(working[idx].x2, working[idx].y2);
+    working[idx].x1 = p1.x;
+    working[idx].y1 = p1.y;
+    working[idx].x2 = p2.x;
+    working[idx].y2 = p2.y;
+  }
+
+  // 3. Snap dangling endpoints onto perpendicular T-junction walls
+  for (const i of activeIndices) {
+    const w = working[i];
+    for (const end of [1, 2] as const) {
+      const px = end === 1 ? w.x1 : w.x2;
+      const py = end === 1 ? w.y1 : w.y2;
+      let bestProj: { x: number; y: number } | null = null;
+      let bestD = snapTol;
+      for (const j of activeIndices) {
+        if (i === j) continue;
+        const other = working[j];
+        const vx = other.x2 - other.x1;
+        const vy = other.y2 - other.y1;
+        const l2 = vx * vx + vy * vy;
+        if (l2 < 1e-8) continue;
+        const t = Math.max(0, Math.min(1, ((px - other.x1) * vx + (py - other.y1) * vy) / l2));
+        const qx = other.x1 + t * vx;
+        const qy = other.y1 + t * vy;
+        const d = Math.hypot(px - qx, py - qy);
+        if (d > 1e-5 && d < bestD) {
+          bestD = d;
+          bestProj = { x: Number(qx.toFixed(4)), y: Number(qy.toFixed(4)) };
+        }
+      }
+      if (bestProj) {
+        if (end === 1) {
+          w.x1 = bestProj.x;
+          w.y1 = bestProj.y;
+        } else {
+          w.x2 = bestProj.x;
+          w.y2 = bestProj.y;
+        }
+      }
+    }
+  }
+
+  // 4. Count disconnected/floating approved walls (both endpoints unconnected)
+  const approvedList = working.filter((w) => w.status === 'approved');
+  let floatingWallsCount = 0;
+  if (approvedList.length >= 2) {
+    const isConnected = (selfId: string, px: number, py: number): boolean =>
+      approvedList.some((other) => {
+        if (other.id === selfId) return false;
+        const vx = other.x2 - other.x1;
+        const vy = other.y2 - other.y1;
+        const l2 = vx * vx + vy * vy;
+        if (l2 < 1e-8) return false;
+        const t = Math.max(0, Math.min(1, ((px - other.x1) * vx + (py - other.y1) * vy) / l2));
+        return Math.hypot(px - (other.x1 + t * vx), py - (other.y1 + t * vy)) <= 0.018;
+      });
+
+    for (const w of approvedList) {
+      if (w.isCurvedSegment) continue;
+      if (!isConnected(w.id, w.x1, w.y1) && !isConnected(w.id, w.x2, w.y2)) {
+        floatingWallsCount += 1;
+      }
+    }
+  }
+
+  return { walls: working, floatingWallsCount };
+}
+
+/**
+ * Evaluates whether the reconstructed model faithfully reproduces the drawing:
+ * - Blocks incomplete bounding-box oversimplifications
+ * - Rejects overall site dimensions that deviate >5% from target calibrated reference dimensions
+ * - Cross-validates labelled room dimensions against reconstructed geometry
+ * - Flags floating/disconnected walls, overlapping rooms, and uncertain geometry honestly
+ * - Never falsely claims 100% accuracy without passing explicit scale + room + topology validation
  */
 export function evaluateReconstructionCompleteness(
   model: IntermediateDrawingModel | null,
@@ -1484,6 +1905,7 @@ export function evaluateReconstructionCompleteness(
       score: 0,
       blockers: ['No drawing geometry has been extracted or traced yet.'],
       warnings: [],
+      roomValidations: [],
       metrics: {
         approvedWalls: 0,
         externalWalls: 0,
@@ -1501,6 +1923,11 @@ export function evaluateReconstructionCompleteness(
         approvedLabels: 0,
         uncertainCount: 0,
         wallEnvelopeCoverage: 0,
+        overallDimensionStatus: 'uncalibrated',
+        validatedRoomsCount: 0,
+        mismatchedRoomsCount: 0,
+        floatingWallsCount: 0,
+        overlappingRoomsCount: 0,
       },
     };
   }
@@ -1534,19 +1961,110 @@ export function evaluateReconstructionCompleteness(
   ];
   const uncertainCount = allItems.filter((i) => i.status === 'uncertain').length;
 
+  const footprintBounds = computeBuildingFootprintBounds(model.walls, model.rooms);
   let wallEnvelopeCoverage = 0;
-  if (approvedWalls.length > 0) {
-    let minX = 1;
-    let maxX = 0;
-    let minY = 1;
-    let maxY = 0;
+  if (approvedWalls.length > 0 && footprintBounds) {
+    wallEnvelopeCoverage = round2(
+      Math.max(0, (footprintBounds.maxX - footprintBounds.minX) * (footprintBounds.maxY - footprintBounds.minY))
+    );
+  }
+
+  // Topology checks: floating walls (respecting wall junctions, door/window jambs & columns) & polygon-aware overlapping rooms
+  const approvedOpeningsList = model.openings.filter((o) => o.status === 'approved');
+  const approvedColumnsList = model.columns.filter((c) => c.status === 'approved');
+  let floatingWallsCount = 0;
+  if (approvedWalls.length >= 2) {
+    const isEndpointAnchored = (selfId: string, px: number, py: number): boolean => {
+      const touchesWall = approvedWalls.some((other) => {
+        if (other.id === selfId) return false;
+        const vx = other.x2 - other.x1;
+        const vy = other.y2 - other.y1;
+        const l2 = vx * vx + vy * vy;
+        if (l2 < 1e-8) return false;
+        const t = Math.max(0, Math.min(1, ((px - other.x1) * vx + (py - other.y1) * vy) / l2));
+        return Math.hypot(px - (other.x1 + t * vx), py - (other.y1 + t * vy)) <= 0.025;
+      });
+      if (touchesWall) return true;
+      const touchesOpeningJamb = approvedOpeningsList.some(
+        (op) => Math.hypot(px - op.x, py - op.y) <= Math.max(0.04, op.widthNorm * 0.75)
+      );
+      if (touchesOpeningJamb) return true;
+      const touchesColumn = approvedColumnsList.some(
+        (col) => Math.hypot(px - col.x, py - col.y) <= Math.max(0.03, Math.hypot(col.widthNorm, col.heightNorm))
+      );
+      if (touchesColumn) return true;
+      return approvedRooms.some((room) => {
+        const poly =
+          Array.isArray(room.polygon) && room.polygon.length >= 3
+            ? room.polygon
+            : [
+                { x: room.x, y: room.y },
+                { x: room.x + room.width, y: room.y },
+                { x: room.x + room.width, y: room.y + room.height },
+                { x: room.x, y: room.y + room.height },
+              ];
+        for (let k = 0; k < poly.length; k += 1) {
+          const a = poly[k];
+          const b = poly[(k + 1) % poly.length];
+          const vx = b.x - a.x;
+          const vy = b.y - a.y;
+          const l2 = vx * vx + vy * vy;
+          if (l2 < 1e-8) continue;
+          const t = Math.max(0, Math.min(1, ((px - a.x) * vx + (py - a.y) * vy) / l2));
+          if (Math.hypot(px - (a.x + t * vx), py - (a.y + t * vy)) <= 0.02) {
+            return true;
+          }
+        }
+        return false;
+      });
+    };
+
     for (const w of approvedWalls) {
-      minX = Math.min(minX, w.x1, w.x2);
-      maxX = Math.max(maxX, w.x1, w.x2);
-      minY = Math.min(minY, w.y1, w.y2);
-      maxY = Math.max(maxY, w.y1, w.y2);
+      if (w.isCurvedSegment) continue;
+      if (!isEndpointAnchored(w.id, w.x1, w.y1) && !isEndpointAnchored(w.id, w.x2, w.y2)) {
+        floatingWallsCount += 1;
+      }
     }
-    wallEnvelopeCoverage = round2(Math.max(0, (maxX - minX) * (maxY - minY)));
+  }
+
+  let overlappingRoomsCount = 0;
+  for (let i = 0; i < approvedRooms.length; i += 1) {
+    for (let j = i + 1; j < approvedRooms.length; j += 1) {
+      const a = approvedRooms[i];
+      const b = approvedRooms[j];
+      const ix0 = Math.max(a.x, b.x);
+      const iy0 = Math.max(a.y, b.y);
+      const ix1 = Math.min(a.x + a.width, b.x + b.width);
+      const iy1 = Math.min(a.y + a.height, b.y + b.height);
+      const ix = Math.max(0, ix1 - ix0);
+      const iy = Math.max(0, iy1 - iy0);
+      const interArea = ix * iy;
+      const minArea = Math.min(a.width * a.height, b.width * b.height);
+      if (minArea > 1e-5 && interArea / minArea > 0.22) {
+        const aPoly = Array.isArray(a.polygon) && a.polygon.length >= 3 ? a.polygon : null;
+        const bPoly = Array.isArray(b.polygon) && b.polygon.length >= 3 ? b.polygon : null;
+        if (!aPoly && !bPoly) {
+          overlappingRoomsCount += 1;
+        } else {
+          // Sample 4x4 grid across bounding intersection to avoid false positives on chamfered/L-shaped rooms
+          let bothInside = 0;
+          const gridN = 4;
+          for (let gx = 0; gx < gridN; gx += 1) {
+            for (let gy = 0; gy < gridN; gy += 1) {
+              const sx = ix0 + ((gx + 0.5) / gridN) * ix;
+              const sy = iy0 + ((gy + 0.5) / gridN) * iy;
+              const inA = aPoly ? pointInPolygon(sx, sy, aPoly) : true;
+              const inB = bPoly ? pointInPolygon(sx, sy, bPoly) : true;
+              if (inA && inB) bothInside += 1;
+            }
+          }
+          const estOverlapArea = (bothInside / (gridN * gridN)) * interArea;
+          if (estOverlapArea / minArea > 0.22) {
+            overlappingRoomsCount += 1;
+          }
+        }
+      }
+    }
   }
 
   const blockers: string[] = [];
@@ -1590,25 +2108,198 @@ export function evaluateReconstructionCompleteness(
     }
   }
 
-  if (calibration && !calibration.calibrated) {
-    warnings.push('Scale is not yet calibrated. Use 2-point calibration or a detected PDF dimension for exact metric accuracy.');
+  // Overall building dimension calibration & accuracy validation
+  let calibratedSiteWidthMeters: number | undefined;
+  let calibratedSiteHeightMeters: number | undefined;
+  let overallDimensionStatus: 'validated' | 'mismatch' | 'uncalibrated' = 'uncalibrated';
+
+  // Compute physical meters-per-norm-unit for X and Y
+  const scaleXPerNorm =
+    calibration && calibration.calibrated
+      ? calibration.buildingBoundsNorm &&
+        calibration.calibratedSiteWidthMeters &&
+        calibration.buildingBoundsNorm.maxX - calibration.buildingBoundsNorm.minX > 0.02
+        ? calibration.calibratedSiteWidthMeters /
+          (calibration.buildingBoundsNorm.maxX - calibration.buildingBoundsNorm.minX)
+        : calibration.drawingWidthMeters
+      : 0;
+  const scaleYPerNorm =
+    calibration && calibration.calibrated
+      ? calibration.buildingBoundsNorm &&
+        calibration.calibratedSiteHeightMeters &&
+        calibration.buildingBoundsNorm.maxY - calibration.buildingBoundsNorm.minY > 0.02
+        ? calibration.calibratedSiteHeightMeters /
+          (calibration.buildingBoundsNorm.maxY - calibration.buildingBoundsNorm.minY)
+        : calibration.drawingHeightMeters
+      : 0;
+
+  if (calibration && calibration.calibrated) {
+    if (footprintBounds) {
+      calibratedSiteWidthMeters = round2((footprintBounds.maxX - footprintBounds.minX) * scaleXPerNorm);
+      calibratedSiteHeightMeters = round2((footprintBounds.maxY - footprintBounds.minY) * scaleYPerNorm);
+    } else {
+      calibratedSiteWidthMeters = round2(calibration.calibratedSiteWidthMeters ?? calibration.drawingWidthMeters);
+      calibratedSiteHeightMeters = round2(calibration.calibratedSiteHeightMeters ?? calibration.drawingHeightMeters);
+    }
+
+    overallDimensionStatus = 'validated';
+
+    // Strict check: if target overall dimensions are specified (e.g. 30 ft × 60 ft), reject > 5% deviation!
+    if (
+      calibration.targetSiteWidthMeters &&
+      calibration.targetSiteHeightMeters &&
+      calibratedSiteWidthMeters &&
+      calibratedSiteHeightMeters
+    ) {
+      const errW = Math.abs(calibratedSiteWidthMeters - calibration.targetSiteWidthMeters) / calibration.targetSiteWidthMeters;
+      const errH = Math.abs(calibratedSiteHeightMeters - calibration.targetSiteHeightMeters) / calibration.targetSiteHeightMeters;
+      if (errW > 0.05 || errH > 0.05) {
+        overallDimensionStatus = 'mismatch';
+        const isFt = calibration.unit === 'ft' || calibration.unit === 'in';
+        const fmt = (m: number) => (isFt ? `${round2(m * M_TO_FT)} ft` : `${round2(m)} m`);
+        blockers.push(
+          `Incorrect overall site dimensions: reconstructed footprint is ${fmt(calibratedSiteWidthMeters)} × ${fmt(calibratedSiteHeightMeters)}, which deviates from target ${fmt(calibration.targetSiteWidthMeters)} × ${fmt(calibration.targetSiteHeightMeters)} by ${Math.round(Math.max(errW, errH) * 100)}%. Recalibrate scale or fix exterior wall bounds before accepting.`
+        );
+      }
+    }
+  } else if (calibration && !calibration.calibrated) {
+    warnings.push('Scale is not yet calibrated. Use Dual-Axis Overall Site (e.g. 30 ft × 60 ft) or 2-point calibration for exact accuracy.');
+  }
+
+  // Per-room dimension validation against source OCR/vector dimension labels
+  const roomValidations: NonNullable<ReconstructionQualityReport['roomValidations']> = [];
+  let validatedRoomsCount = 0;
+  let mismatchedRoomsCount = 0;
+
+  if (calibration && calibration.calibrated && scaleXPerNorm > 0 && scaleYPerNorm > 0) {
+    const unitForLabels = calibration.unit;
+    for (const room of approvedRooms) {
+      const actualW = round2(room.width * scaleXPerNorm);
+      const actualH = round2(room.height * scaleYPerNorm);
+
+      let expectedW = room.labelledWidthMeters;
+      let expectedH = room.labelledHeightMeters;
+
+      if (!expectedW || !expectedH) {
+        const fromNameOrNote =
+          parseRoomDimensionPairFromText(room.labelledDimensionText ?? '', unitForLabels) ??
+          parseRoomDimensionPairFromText(room.name, unitForLabels) ??
+          parseRoomDimensionPairFromText(room.note ?? '', unitForLabels);
+        if (fromNameOrNote) {
+          expectedW = fromNameOrNote.widthMeters;
+          expectedH = fromNameOrNote.heightMeters;
+        } else {
+          // Search text labels inside this room's bounds for a dimension pair
+          const innerDimText = model.textLabels.find(
+            (tl) =>
+              tl.status !== 'rejected' &&
+              tl.x >= room.x - 0.01 &&
+              tl.x <= room.x + room.width + 0.01 &&
+              tl.y >= room.y - 0.01 &&
+              tl.y <= room.y + room.height + 0.01 &&
+              parseRoomDimensionPairFromText(tl.text, unitForLabels) !== null
+          );
+          if (innerDimText) {
+            const parsed = parseRoomDimensionPairFromText(innerDimText.text, unitForLabels);
+            if (parsed) {
+              expectedW = parsed.widthMeters;
+              expectedH = parsed.heightMeters;
+            }
+          }
+        }
+      }
+
+      if (expectedW && expectedH) {
+        // Match either direct (W, H) or swapped (H, W) orientation because drawings sometimes label L×W vs W×L
+        const errDirectW = Math.abs(actualW - expectedW) / expectedW;
+        const errDirectH = Math.abs(actualH - expectedH) / expectedH;
+        const errSwapW = Math.abs(actualW - expectedH) / expectedH;
+        const errSwapH = Math.abs(actualH - expectedW) / expectedW;
+        const useSwap = Math.max(errSwapW, errSwapH) < Math.max(errDirectW, errDirectH);
+        const wErr = useSwap ? errSwapW : errDirectW;
+        const hErr = useSwap ? errSwapH : errDirectH;
+        const matched = wErr <= 0.12 && hErr <= 0.12;
+        const validation: RoomDimensionValidation = {
+          status: matched ? 'matched' : 'mismatch',
+          actualWidthMeters: actualW,
+          actualHeightMeters: actualH,
+          expectedWidthMeters: useSwap ? expectedH : expectedW,
+          expectedHeightMeters: useSwap ? expectedW : expectedH,
+          widthErrorPct: Math.round(wErr * 100),
+          heightErrorPct: Math.round(hErr * 100),
+          note: matched
+            ? `Validated against source label (${round2(actualW * M_TO_FT)}' × ${round2(actualH * M_TO_FT)}')`
+            : `Dimension mismatch: reconstructed ${round2(actualW * M_TO_FT)}' × ${round2(actualH * M_TO_FT)}' vs labelled ${round2((useSwap ? expectedH : expectedW) * M_TO_FT)}' × ${round2((useSwap ? expectedW : expectedH) * M_TO_FT)}'`,
+        };
+        roomValidations.push({ roomId: room.id, roomName: room.name, validation });
+        if (matched) {
+          validatedRoomsCount += 1;
+        } else {
+          mismatchedRoomsCount += 1;
+          warnings.push(`${room.name}: ${validation.note}`);
+        }
+      } else {
+        roomValidations.push({
+          roomId: room.id,
+          roomName: room.name,
+          validation: {
+            status: 'unverified',
+            actualWidthMeters: actualW,
+            actualHeightMeters: actualH,
+            note: 'No labelled dimension pair attached to verify against source drawing',
+          },
+        });
+      }
+    }
+  }
+
+  if (floatingWallsCount > 0) {
+    warnings.push(
+      `${floatingWallsCount} disconnected/floating wall segment(s) detected. Snap corners or reject stray lines before accepting.`
+    );
+  }
+  if (overlappingRoomsCount > 0) {
+    warnings.push(
+      `${overlappingRoomsCount} overlapping room boundary pair(s) detected. Review and adjust room boundaries.`
+    );
   }
   if (uncertainCount > 0) {
-    warnings.push(`${uncertainCount} uncertain detection(s) require review or approval before export.`);
+    warnings.push(`${uncertainCount} uncertain detection(s) require manual verification before export.`);
   }
   if (unmappedSymbols > 0) {
     warnings.push(`${unmappedSymbols} detected symbol(s) are not mapped to your symbol library.`);
   }
 
+  // Honest, validation-backed accuracy score — NEVER claims 100% without passing scale + geometry validation
   let score = 0;
-  if (approvedWalls.length >= 4) score += 35;
-  else score += approvedWalls.length * 6;
+  if (approvedWalls.length >= 4) score += 30;
+  else score += approvedWalls.length * 5;
   if (internalWalls > 0) score += 15;
   if (approvedRooms.length > 0) score += 15;
-  if (approvedOpenings > 0 || approvedColumns > 0 || approvedFurniture > 0) score += 10;
-  if (approvedSymbols.length > 0) score += 15;
-  if (calibration?.calibrated) score += 10;
-  score = Math.max(0, Math.min(100, score));
+  if (approvedOpenings > 0 || approvedColumns > 0 || model.staircases.some((s) => s.status === 'approved')) score += 10;
+  if (calibration?.calibrated && overallDimensionStatus === 'validated') score += 15;
+  if (validatedRoomsCount > 0 && mismatchedRoomsCount === 0) score += 10;
+  else if (approvedSymbols.length > 0) score += 10;
+  if (floatingWallsCount === 0 && overlappingRoomsCount === 0 && uncertainCount === 0) score += 5;
+
+  // Deductions & honest ceilings
+  if (mismatchedRoomsCount > 0) score -= Math.min(25, mismatchedRoomsCount * 8);
+  if (floatingWallsCount > 0) {
+    score -= Math.min(15, Math.max(2, Math.round((floatingWallsCount / Math.max(4, approvedWalls.length)) * 40)));
+  }
+  if (overlappingRoomsCount > 0) score -= Math.min(15, overlappingRoomsCount * 6);
+  if (floatingWallsCount > 0 || overlappingRoomsCount > 0) score = Math.min(score, 94);
+  if (uncertainCount > 0) score = Math.min(score, 92);
+  if (!calibration?.calibrated || overallDimensionStatus !== 'validated') {
+    score = Math.min(score, 85);
+  } else if (approvedRooms.length > 0 && validatedRoomsCount === 0) {
+    // Cannot claim 100% accuracy when no room dimensions have been validated against source labels
+    score = Math.min(score, 94);
+  }
+  if (blockers.length > 0) {
+    score = Math.min(score, 55);
+  }
+  score = Math.max(0, Math.min(100, Math.round(score)));
 
   const status: ReconstructionQualityReport['status'] =
     totalApprovedCore === 0 ? 'empty' : blockers.length > 0 ? 'incomplete' : 'ready';
@@ -1618,6 +2309,7 @@ export function evaluateReconstructionCompleteness(
     score,
     blockers,
     warnings,
+    roomValidations,
     metrics: {
       approvedWalls: approvedWalls.length,
       externalWalls,
@@ -1635,6 +2327,13 @@ export function evaluateReconstructionCompleteness(
       approvedLabels,
       uncertainCount,
       wallEnvelopeCoverage,
+      calibratedSiteWidthMeters,
+      calibratedSiteHeightMeters,
+      overallDimensionStatus,
+      validatedRoomsCount,
+      mismatchedRoomsCount,
+      floatingWallsCount,
+      overlappingRoomsCount,
     },
   };
 }
@@ -1741,20 +2440,57 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
   const defaultWallThickM = Math.max(0.1, Math.min(0.5, metadata.defaultWallThicknessM || 0.15));
   const defaultCeilingM = Math.max(2.4, Math.min(6, metadata.defaultCeilingHeightM || 3.0));
 
-  // If merging into an existing project, apply UNIFORM isotropic scaling so aspect ratio & angles are NEVER distorted
+  // If merging into an existing project, apply UNIFORM isotropic scaling so aspect ratio & angles are NEVER distorted.
+  // For new projects with calibrated buildingBoundsNorm (e.g. Dual-Axis 30 ft × 60 ft), normalize building origin
+  // cleanly to (0, 0) so site.length × site.width equals exact calibrated building dimensions without blank margins!
   const targetDims = isMerge && existingProject ? siteToMeters(existingProject.site) : null;
+  const bounds = !isMerge ? calibration.buildingBoundsNorm : undefined;
+  const hasFootprintBounds =
+    Boolean(bounds) &&
+    bounds!.maxX - bounds!.minX > 0.04 &&
+    bounds!.maxY - bounds!.minY > 0.04;
+
+  const originX = hasFootprintBounds ? bounds!.minX : 0;
+  const originY = hasFootprintBounds ? bounds!.minY : 0;
+
+  const siteWExact = hasFootprintBounds
+    ? Math.max(
+        1,
+        calibration.calibratedSiteWidthMeters ??
+          (bounds!.maxX - bounds!.minX) * spanW
+      )
+    : spanW;
+  const siteHExact = hasFootprintBounds
+    ? Math.max(
+        1,
+        calibration.calibratedSiteHeightMeters ??
+          (bounds!.maxY - bounds!.minY) * spanH
+      )
+    : spanH;
+
   const uniformFit = targetDims
     ? Math.min(1, targetDims.lengthM / spanW, targetDims.widthM / spanH)
     : 1;
-  const mapW = round2(spanW * uniformFit);
-  const mapH = round2(spanH * uniformFit);
 
-  const toXM = (nx: number) => round2(clamp01(nx) * mapW);
-  const toYM = (ny: number) => round2(clamp01(ny) * mapH);
+  // Physical meters per normalized [0..1] sheet coordinate unit
+  const scaleXPerNorm = hasFootprintBounds
+    ? siteWExact / (bounds!.maxX - bounds!.minX)
+    : spanW * uniformFit;
+  const scaleYPerNorm = hasFootprintBounds
+    ? siteHExact / (bounds!.maxY - bounds!.minY)
+    : spanH * uniformFit;
 
-  // 1. Walls (approved only — preserve short chords >= 0.05m so curved walls remain smooth!)
-  const newWalls: CustomWall[] = model.walls
-    .filter((w) => w.status === 'approved')
+  const mapW = round2(hasFootprintBounds ? siteWExact : spanW * uniformFit);
+  const mapH = round2(hasFootprintBounds ? siteHExact : spanH * uniformFit);
+
+  const toXM = (nx: number) => round2((clamp01(nx) - originX) * scaleXPerNorm);
+  const toYM = (ny: number) => round2((clamp01(ny) - originY) * scaleYPerNorm);
+
+  // 1. Walls (approved only — regularize corners/straightness & deduplicate before emitting CAD walls)
+  const { walls: regularizedWalls } = regularizeWallGeometry(
+    model.walls.filter((w) => w.status === 'approved')
+  );
+  const rawMetricWalls: CustomWall[] = regularizedWalls
     .map((w, idx): CustomWall => ({
       id: `${idPrefix}-wall-${idx + 1}`,
       floor: targetFloor,
@@ -1762,12 +2498,25 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
       y1: toYM(w.y1),
       x2: toXM(w.x2),
       y2: toYM(w.y2),
-      thickness: w.thicknessMeters ?? (w.wallKind === 'external' ? Math.max(defaultWallThickM, 0.2) : defaultWallThickM),
+      thickness: w.thicknessMeters ?? (w.wallKind === 'external' ? Math.max(defaultWallThickM, 0.23) : defaultWallThickM),
       wallKind: w.wallKind,
       isCurvedSegment: w.isCurvedSegment || undefined,
       curveGroupId: w.curveGroupId,
     }))
     .filter((w) => Math.hypot(w.x2 - w.x1, w.y2 - w.y1) >= (w.isCurvedSegment ? 0.05 : 0.12));
+
+  // Deduplicate any coincident metric walls after rounding
+  const newWalls: CustomWall[] = [];
+  for (const w of rawMetricWalls) {
+    const dup = newWalls.some(
+      (ex) =>
+        (Math.hypot(ex.x1 - w.x1, ex.y1 - w.y1) < 0.06 &&
+          Math.hypot(ex.x2 - w.x2, ex.y2 - w.y2) < 0.06) ||
+        (Math.hypot(ex.x1 - w.x2, ex.y1 - w.y2) < 0.06 &&
+          Math.hypot(ex.x2 - w.x1, ex.y2 - w.y1) < 0.06)
+    );
+    if (!dup) newWalls.push(w);
+  }
 
   const hasExplicitWallNetwork = newWalls.length >= 4;
 
@@ -1786,8 +2535,8 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
         floor: targetFloor,
         x: toXM(r.x),
         y: toYM(r.y),
-        width: Math.max(0.5, round2(r.width * mapW)),
-        height: Math.max(0.5, round2(r.height * mapH)),
+        width: Math.max(0.5, round2(r.width * scaleXPerNorm)),
+        height: Math.max(0.5, round2(r.height * scaleYPerNorm)),
         wallThickness: defaultWallThickM,
         floorFinish: r.roomType.includes('bath') || r.roomType === 'kitchen' ? 'tile' : 'wood',
         noAutoWalls: hasExplicitWallNetwork || Boolean(metricPoly),
@@ -1804,7 +2553,7 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
       kind: o.kind,
       x: toXM(o.x),
       y: toYM(o.y),
-      width: Math.max(0.5, Math.min(4.0, round2(o.widthNorm * mapW))),
+      width: Math.max(0.5, Math.min(4.0, round2(o.widthNorm * scaleXPerNorm))),
       rotation: o.rotationDeg,
       swingDirection: o.kind === 'door' ? o.swingDirection : undefined,
     }));
@@ -1821,7 +2570,7 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
       x: toXM(s.x),
       y: toYM(s.y),
       rotation: s.rotationDeg,
-      width: Math.max(0.9, Math.min(3.0, round2(s.widthNorm * mapW))),
+      width: Math.max(0.9, Math.min(3.5, round2(s.widthNorm * scaleXPerNorm))),
       riserHeight: 0.17,
       treadDepth: 0.25,
       steps: s.steps ?? 14,
@@ -1859,8 +2608,8 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
         roomId: findContainingRoomId(fx, fy, combinedRooms),
         x: fx,
         y: fy,
-        width: Math.max(0.4, Math.min(6, round2(f.widthNorm * mapW))),
-        depth: Math.max(0.4, Math.min(4, round2(f.heightNorm * mapH))),
+        width: Math.max(0.4, Math.min(6, round2(f.widthNorm * scaleXPerNorm))),
+        depth: Math.max(0.4, Math.min(4, round2(f.heightNorm * scaleYPerNorm))),
         rotation: f.rotationDeg,
       };
     });
@@ -1966,8 +2715,8 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
       label: c.label,
       x: toXM(c.x),
       y: toYM(c.y),
-      width: Math.max(0.2, round2(c.widthNorm * mapW)),
-      height: Math.max(0.2, round2(c.heightNorm * mapH)),
+      width: Math.max(0.2, round2(c.widthNorm * scaleXPerNorm)),
+      height: Math.max(0.2, round2(c.heightNorm * scaleYPerNorm)),
     }));
 
   // Exclude legend-text, title-block, and duplicate room labels already rendered by RoomZone so text never overlaps
@@ -2017,6 +2766,25 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
     excludedUncertainOrRejected,
   };
 
+  // Preserve locked reference overlay with exact metric alignment to the building footprint origin (0,0)
+  const alignedReferenceOverlay: ReferenceOverlayConfig | undefined = params.referenceOverlay
+    ? hasFootprintBounds
+      ? {
+          ...params.referenceOverlay,
+          offsetXMeters: round2(-originX * scaleXPerNorm),
+          offsetYMeters: round2(-originY * scaleYPerNorm),
+          widthMeters: round2(scaleXPerNorm),
+          heightMeters: round2(scaleYPerNorm),
+        }
+      : {
+          ...params.referenceOverlay,
+          offsetXMeters: 0,
+          offsetYMeters: 0,
+          widthMeters: mapW,
+          heightMeters: mapH,
+        }
+    : undefined;
+
   const importMeta: AiDrawingImportMeta = {
     importedAt: new Date().toISOString(),
     sourceFileName: source.originalFileName,
@@ -2025,7 +2793,13 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
     sourceKind: model.sourceKind,
     drawingType: metadata.drawingType,
     measurementUnit: metadata.measurementUnit,
-    scaleLabel: metadata.scaleLabel || (calibration.calibrated ? 'Calibrated (2-Point)' : 'Uncalibrated'),
+    scaleLabel:
+      metadata.scaleLabel ||
+      (calibration.calibrated
+        ? calibration.method === 'dual-axis'
+          ? `Calibrated (${calibration.knownWidthValue} ${calibration.unit} × ${calibration.knownHeightValue} ${calibration.unit})`
+          : 'Calibrated (2-Point)'
+        : 'Uncalibrated'),
     calibrated: calibration.calibrated,
     calibrationNote: calibration.note,
     drawingWidthMeters: mapW,
@@ -2033,7 +2807,7 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
     providerModel: model.providerModel,
     suppressAutoSitePerimeter: hasExplicitWallNetwork,
     approvedFor3D: false,
-    referenceOverlay: params.referenceOverlay,
+    referenceOverlay: alignedReferenceOverlay,
     symbolMappingsUsed: symbolMappings
       .filter((s) => s.enabled)
       .map((s) => ({
@@ -2110,13 +2884,22 @@ export function generateEditable2DProjectFromModel(params: ConvertTo2DParams): C
     };
   }
 
-  // Create a clean new Blue Space project in native units ('ft' if user chose ft/in, else 'm')
+  // Create a clean new Blue Space project in native units ('ft' if user chose ft/in or calibrated in ft/in, else 'm')
   const siteUnits: 'm' | 'ft' =
-    metadata.measurementUnit === 'ft' || metadata.measurementUnit === 'in' ? 'ft' : 'm';
+    metadata.measurementUnit === 'ft' ||
+    metadata.measurementUnit === 'in' ||
+    calibration.unit === 'ft' ||
+    calibration.unit === 'in'
+      ? 'ft'
+      : 'm';
   const lengthInSiteUnits =
-    siteUnits === 'ft' ? round2(mapW * M_TO_FT) : round2(mapW);
+    siteUnits === 'ft'
+      ? round2((hasFootprintBounds ? siteWExact : mapW) * M_TO_FT)
+      : round2(hasFootprintBounds ? siteWExact : mapW);
   const widthInSiteUnits =
-    siteUnits === 'ft' ? round2(mapH * M_TO_FT) : round2(mapH);
+    siteUnits === 'ft'
+      ? round2((hasFootprintBounds ? siteHExact : mapH) * M_TO_FT)
+      : round2(hasFootprintBounds ? siteHExact : mapH);
   const ceilingInSiteUnits =
     siteUnits === 'ft' ? round2(defaultCeilingM * M_TO_FT) : round2(defaultCeilingM);
   const wallThickInSiteUnits =

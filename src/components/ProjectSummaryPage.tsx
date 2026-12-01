@@ -1601,7 +1601,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Quantity</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Price/Unit (₹)</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Wattage (W)</th>
-                  <th scope="col" className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface-variant text-right">Estimated Cost (₹)</th>
+                  <th scope="col" className="pl-gutter-lg pr-1 py-gutter-md font-label text-label-md text-on-surface-variant text-right translate-x-2">Estimated Cost (₹)</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-center w-12 no-print">
                     <span className="sr-only">Delete</span>
                   </th>

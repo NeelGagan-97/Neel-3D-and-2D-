@@ -125,16 +125,17 @@ ROOM_KEYWORD_RULES: List[Tuple[str, str]] = [
     (r"\b(guest\s*bed(?:room)?)\b", "guest-bedroom"),
     (r"\b(bed\s*room|bedroom|bed\s*\d*|br\s*\d*)\b", "bedroom"),
     (r"\b(kitchen|kitch|pantry|kitchenette)\b", "kitchen"),
-    (r"\b(common\s*bath|c\.?\s*bath|common\s*toilet)\b", "common-bathroom"),
-    (r"\b(bath(?:room)?|toilet|wash\s*room|w\.?c\.?|lavatory|powder\s*room|ensuite|restroom)\b", "bathroom"),
-    (r"\b(living(?:\s*room)?|lounge|drawing\s*room|family\s*room|great\s*room)\b", "living"),
+    (r"\b(common\s*bath|c\.?\s*bath|common\s*toilet|c\.?\s*toilet)\b", "common-bathroom"),
+    (r"\b(attached\s*toilet|att\.?\s*toilet|bath(?:room)?|toilet|wash\s*room|w\.?c\.?|lavatory|powder\s*room|ensuite|restroom)\b", "bathroom"),
+    (r"\b(living\s*[/&]\s*dining|living(?:\s*room)?|lounge|drawing\s*room|family\s*room|great\s*room)\b", "living"),
     (r"\b(dining(?:\s*room)?|dinning)\b", "dining"),
     (r"\b(hall|foyer|entry|entrance|lobby|vestibule|corridor|passage|hallway)\b", "hall"),
-    (r"\b(balcony|terrace|veranda|verandah|deck|patio|porch|sit\s*out)\b", "balcony"),
+    (r"\b(balcony|terrace|veranda|verandah|deck|patio|porch|sit\s*out|open\s*terrace)\b", "balcony"),
     (r"\b(study|office|home\s*office|work\s*space|den|library)\b", "study"),
-    (r"\b(utility|laundry|wash\s*area|service)\b", "utility"),
+    (r"\b(car\s*park(?:ing)?|parking|portico|garage|carport)\b", "utility"),
+    (r"\b(utility|laundry|wash\s*area|wash|service|ots|duct)\b", "utility"),
     (r"\b(store(?:\s*room)?|storage|closet|walk[- ]?in|wardrobe|dress(?:ing)?)\b", "store"),
-    (r"\b(pooja|puja|prayer|mandir)\b", "pooja"),
+    (r"\b(pooja(?:\s*room)?|puja(?:\s*room)?|prayer(?:\s*room)?|mandir)\b", "pooja"),
 ]
 
 STAIR_KEYWORD_RE = re.compile(r"\b(stair(?:case|s|well)?|steps?|up\s*\d*|dn\s*\d*|down)\b", re.I)
@@ -248,7 +249,7 @@ def parse_dimension_to_meters(text: str, default_unit: str = "m") -> Optional[Tu
 
 
 def parse_room_size_pair(text: str, default_unit: str = "m") -> Optional[Tuple[float, float, str]]:
-    """Parses room dimensions like 12'x14', 12'-6" x 10'-0", 3.6m x 4.2m, 3600 x 4200."""
+    """Parses room dimensions like 12'x14', 12'-6" x 10'-0", 10'0" X 11'6", 3.6m x 4.2m, 3600 x 4200."""
     norm = (
         text.replace("’", "'")
         .replace("‘", "'")
@@ -258,20 +259,27 @@ def parse_room_size_pair(text: str, default_unit: str = "m") -> Optional[Tuple[f
         .replace("″", '"')
         .replace("×", "x")
         .replace("X", "x")
+        .replace("*", "x")
     )
-    parts = re.split(r"\s*x\s*", norm)
-    if len(parts) != 2:
+    # Match an embedded pair inside a larger label string (e.g. "BEDROOM 12'-0\" x 10'-6\"")
+    m_pair = re.search(
+        r"(\d+(?:\.\d+)?\s*(?:'\s*[-]?\s*\d+(?:\.\d+)?\s*\"?|'|ft\.?|m|cm|mm)?)\s*x\s*(\d+(?:\.\d+)?\s*(?:'\s*[-]?\s*\d+(?:\.\d+)?\s*\"?|'|ft\.?|m|cm|mm)?)",
+        norm,
+        re.I,
+    )
+    if not m_pair:
         return None
-    d1 = parse_dimension_to_meters(parts[0], default_unit)
-    d2 = parse_dimension_to_meters(parts[1], default_unit)
+    p1, p2 = m_pair.group(1).strip(), m_pair.group(2).strip()
+    d1 = parse_dimension_to_meters(p1, default_unit)
+    d2 = parse_dimension_to_meters(p2, default_unit)
     if d1 and d2:
         return (d1[0], d2[0], d1[1])
-    # Try bare decimal meters like 3.5 x 4.2
-    m1 = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", parts[0])
-    m2 = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", parts[1])
+    # Try bare decimal numbers like 3.5 x 4.2 or 12 x 10
+    m1 = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", p1)
+    m2 = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", p2)
     if m1 and m2:
         v1, v2 = float(m1.group(1)), float(m2.group(1))
-        if default_unit == "ft" and 3 <= v1 <= 100 and 3 <= v2 <= 100:
+        if default_unit == "ft" and 3 <= v1 <= 120 and 3 <= v2 <= 120:
             return (round4(v1 * FT_TO_M), round4(v2 * FT_TO_M), "ft")
         if 1.0 <= v1 <= 40.0 and 1.0 <= v2 <= 40.0:
             return (round4(v1), round4(v2), "m")
@@ -607,33 +615,48 @@ def build_rooms_from_walls_shapely(
                 r_type = "custom"
                 conf = 0.68
 
-        # Look for room dimension text inside the room
+        # Look for room dimension text inside the room or directly beneath the room label
         dim_note = None
-        for lbl in text_labels:
-            pt = Point(lbl["x"], lbl["y"])
-            if poly.contains(pt):
-                pair = parse_room_size_pair(lbl.get("text", ""))
-                if pair:
-                    dim_note = f"Detected size: {lbl['text']}"
-                    break
+        labelled_w_m = None
+        labelled_h_m = None
+        labelled_dim_txt = None
+        # First check if the room label itself embeds the dimension pair
+        pair_self = parse_room_size_pair(r_name)
+        if pair_self:
+            labelled_w_m, labelled_h_m, _ = pair_self
+            labelled_dim_txt = r_name
+            dim_note = f"Labelled size constraint: {r_name}"
+        else:
+            for lbl in text_labels:
+                pt = Point(lbl["x"], lbl["y"])
+                if poly.contains(pt) or poly.distance(pt) < 0.014:
+                    pair = parse_room_size_pair(lbl.get("text", ""))
+                    if pair:
+                        labelled_w_m, labelled_h_m, _ = pair
+                        labelled_dim_txt = lbl["text"].strip()
+                        dim_note = f"Labelled size constraint: {labelled_dim_txt}"
+                        break
 
-        rooms.append(
-            {
-                "id": f"loc-room-{len(rooms) + 1}",
-                "name": r_name[:56],
-                "roomType": r_type,
-                "x": round4(minx),
-                "y": round4(miny),
-                "width": round4(rw),
-                "height": round4(rh),
-                "polygon": [{"x": round4(c[0]), "y": round4(c[1])} for c in coords[:24]],
-                "confidence": conf,
-                "status": "approved" if conf >= 0.72 else "uncertain",
-                "source": "ai",
-                "origin": origin,
-                "note": dim_note or f"Shapely reconstructed enclosed space ({len(coords)} vertices)",
-            }
-        )
+        room_entry: Dict[str, Any] = {
+            "id": f"loc-room-{len(rooms) + 1}",
+            "name": r_name[:56],
+            "roomType": r_type,
+            "x": round4(minx),
+            "y": round4(miny),
+            "width": round4(rw),
+            "height": round4(rh),
+            "polygon": [{"x": round4(c[0]), "y": round4(c[1])} for c in coords[:24]],
+            "confidence": conf,
+            "status": "approved" if conf >= 0.72 else "uncertain",
+            "source": "ai",
+            "origin": origin,
+            "note": dim_note or f"Shapely reconstructed enclosed space ({len(coords)} vertices)",
+        }
+        if labelled_w_m is not None and labelled_h_m is not None:
+            room_entry["labelledWidthMeters"] = round2(labelled_w_m)
+            room_entry["labelledHeightMeters"] = round2(labelled_h_m)
+            room_entry["labelledDimensionText"] = labelled_dim_txt
+        rooms.append(room_entry)
 
     # If Shapely polygonize produced no rooms (e.g. open-plan with wide openings) but room labels exist,
     # synthesize uncertain room regions around detected room labels so user can inspect/confirm
@@ -828,7 +851,224 @@ def pair_parallel_wall_lines(
             w["status"] = "approved" if w["confidence"] >= 0.72 else "uncertain"
             w["source"] = "ai"
 
+    walls = regularize_wall_network(walls)
     return walls, windows
+
+
+def regularize_wall_network(
+    walls: List[Dict[str, Any]],
+    ortho_angle_deg: float = 3.5,
+    snap_tol: float = 0.016,
+    merge_dist_tol: float = 0.008,
+    merge_gap_tol: float = 0.015,
+    min_floating_len: float = 0.03,
+) -> List[Dict[str, Any]]:
+    """
+    Reconstructs clean, continuous architectural wall geometry:
+    1. Snaps near-horizontal/near-vertical walls to exact orthogonal axes.
+    2. Merges collinear overlapping or nearly touching wall segments.
+    3. Snaps endpoints to corners and T-junctions within snap_tol so corners close cleanly.
+    4. Removes duplicate parallel overlays and tiny disconnected micro-fragments.
+    5. Marks remaining disconnected/floating segments as 'uncertain' instead of 'approved'.
+    """
+    if not walls:
+        return []
+
+    ortho_tan = math.tan(math.radians(ortho_angle_deg))
+    cleaned: List[Dict[str, Any]] = []
+
+    # Step 1: Straighten near-orthogonal segments
+    for w in walls:
+        x1, y1, x2, y2 = float(w["x1"]), float(w["y1"]), float(w["x2"]), float(w["y2"])
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy)
+        if L < 0.012:
+            continue
+        if abs(dy) <= abs(dx) * ortho_tan:
+            ym = (y1 + y2) * 0.5
+            y1 = y2 = ym
+        elif abs(dx) <= abs(dy) * ortho_tan:
+            xm = (x1 + x2) * 0.5
+            x1 = x2 = xm
+        item = dict(w)
+        item["x1"], item["y1"], item["x2"], item["y2"] = clamp01(x1), clamp01(y1), clamp01(x2), clamp01(y2)
+        cleaned.append(item)
+
+    # Step 2: Merge collinear overlapping/near-touching wall segments (preserving external kind & thickest width)
+    cleaned.sort(key=lambda s: math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"]), reverse=True)
+    used = [False] * len(cleaned)
+    merged: List[Dict[str, Any]] = []
+    for i in range(len(cleaned)):
+        if used[i]:
+            continue
+        used[i] = True
+        base = dict(cleaned[i])
+        L = math.hypot(base["x2"] - base["x1"], base["y2"] - base["y1"])
+        if L < 1e-6:
+            continue
+        ux, uy = (base["x2"] - base["x1"]) / L, (base["y2"] - base["y1"]) / L
+        nx, ny = -uy, ux
+        ang = math.atan2(uy, ux) % math.pi
+        ox, oy = base["x1"], base["y1"]
+        min_t, max_t = 0.0, L
+
+        changed = True
+        while changed:
+            changed = False
+            for j in range(len(cleaned)):
+                if used[j]:
+                    continue
+                cand = cleaned[j]
+                cL = math.hypot(cand["x2"] - cand["x1"], cand["y2"] - cand["y1"])
+                if cL < 1e-6:
+                    used[j] = True
+                    continue
+                cang = math.atan2(cand["y2"] - cand["y1"], cand["x2"] - cand["x1"]) % math.pi
+                if min(abs(ang - cang), math.pi - abs(ang - cang)) > 0.065:
+                    continue
+                d1 = abs((cand["x1"] - ox) * nx + (cand["y1"] - oy) * ny)
+                d2 = abs((cand["x2"] - ox) * nx + (cand["y2"] - oy) * ny)
+                if max(d1, d2) > merge_dist_tol:
+                    continue
+                t1 = (cand["x1"] - ox) * ux + (cand["y1"] - oy) * uy
+                t2 = (cand["x2"] - ox) * ux + (cand["y2"] - oy) * uy
+                cmin, cmax = min(t1, t2), max(t1, t2)
+                if cmin <= max_t + merge_gap_tol and cmax >= min_t - merge_gap_tol:
+                    min_t = min(min_t, cmin)
+                    max_t = max(max_t, cmax)
+                    if cand.get("wallKind") == "external":
+                        base["wallKind"] = "external"
+                    base["thicknessMeters"] = max(
+                        float(base.get("thicknessMeters") or 0.15),
+                        float(cand.get("thicknessMeters") or 0.15),
+                    )
+                    base["confidence"] = max(float(base.get("confidence", 0.75)), float(cand.get("confidence", 0.75)))
+                    used[j] = True
+                    changed = True
+
+        base["x1"] = round4(clamp01(ox + ux * min_t))
+        base["y1"] = round4(clamp01(oy + uy * min_t))
+        base["x2"] = round4(clamp01(ox + ux * max_t))
+        base["y2"] = round4(clamp01(oy + uy * max_t))
+        merged.append(base)
+
+    # Step 3: Endpoint-to-endpoint corner clustering & endpoint-to-segment T-junction snapping
+    pts: List[Tuple[float, float]] = []
+    for w in merged:
+        pts.append((w["x1"], w["y1"]))
+        pts.append((w["x2"], w["y2"]))
+
+    clusters: List[List[Tuple[float, float]]] = []
+    for p in pts:
+        placed = False
+        for c in clusters:
+            cx = sum(q[0] for q in c) / len(c)
+            cy = sum(q[1] for q in c) / len(c)
+            if math.hypot(p[0] - cx, p[1] - cy) <= snap_tol:
+                c.append(p)
+                placed = True
+                break
+        if not placed:
+            clusters.append([p])
+
+    centroids = [(sum(q[0] for q in c) / len(c), sum(q[1] for q in c) / len(c)) for c in clusters]
+
+    def snap_corner(px: float, py: float) -> Tuple[float, float]:
+        best = (px, py)
+        best_d = snap_tol
+        for cx, cy in centroids:
+            d = math.hypot(px - cx, py - cy)
+            if d < best_d:
+                best_d = d
+                best = (cx, cy)
+        return best
+
+    for w in merged:
+        w["x1"], w["y1"] = [round4(v) for v in snap_corner(w["x1"], w["y1"])]
+        w["x2"], w["y2"] = [round4(v) for v in snap_corner(w["x2"], w["y2"])]
+
+    # Snap dangling endpoints onto perpendicular T-junction walls within snap_tol
+    for i, w in enumerate(merged):
+        for end_idx in (1, 2):
+            px, py = (w["x1"], w["y1"]) if end_idx == 1 else (w["x2"], w["y2"])
+            best_proj = None
+            best_d = snap_tol
+            for j, other in enumerate(merged):
+                if i == j:
+                    continue
+                vx, vy = other["x2"] - other["x1"], other["y2"] - other["y1"]
+                l2 = vx * vx + vy * vy
+                if l2 < 1e-8:
+                    continue
+                t = max(0.0, min(1.0, ((px - other["x1"]) * vx + (py - other["y1"]) * vy) / l2))
+                qx, qy = other["x1"] + t * vx, other["y1"] + t * vy
+                d = math.hypot(px - qx, py - qy)
+                if 1e-5 < d < best_d:
+                    best_d = d
+                    best_proj = (qx, qy)
+            if best_proj is not None:
+                if end_idx == 1:
+                    w["x1"], w["y1"] = round4(best_proj[0]), round4(best_proj[1])
+                else:
+                    w["x2"], w["y2"] = round4(best_proj[0]), round4(best_proj[1])
+
+    # Re-enforce exact H/V if snapped slightly off-axis
+    deduped: List[Dict[str, Any]] = []
+    for w in merged:
+        dx, dy = w["x2"] - w["x1"], w["y2"] - w["y1"]
+        L = math.hypot(dx, dy)
+        if L < 0.014:
+            continue
+        if abs(dy) <= abs(dx) * ortho_tan:
+            ym = round4((w["y1"] + w["y2"]) * 0.5)
+            w["y1"] = w["y2"] = ym
+        elif abs(dx) <= abs(dy) * ortho_tan:
+            xm = round4((w["x1"] + w["x2"]) * 0.5)
+            w["x1"] = w["x2"] = xm
+        # Eliminate exact/near-exact duplicate segments
+        is_dup = False
+        for ex in deduped:
+            same = math.hypot(w["x1"] - ex["x1"], w["y1"] - ex["y1"]) < 0.01 and math.hypot(w["x2"] - ex["x2"], w["y2"] - ex["y2"]) < 0.01
+            rev = math.hypot(w["x1"] - ex["x2"], w["y1"] - ex["y2"]) < 0.01 and math.hypot(w["x2"] - ex["x1"], w["y2"] - ex["y1"]) < 0.01
+            if same or rev:
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append(w)
+
+    # Step 4: Evaluate endpoint connectivity so floating fragments are pruned or flagged uncertain
+    def endpoint_connected(idx_self: int, px: float, py: float, tol: float = 0.018) -> bool:
+        for k, other in enumerate(deduped):
+            if k == idx_self:
+                continue
+            vx, vy = other["x2"] - other["x1"], other["y2"] - other["y1"]
+            l2 = vx * vx + vy * vy
+            if l2 < 1e-8:
+                continue
+            t = max(0.0, min(1.0, ((px - other["x1"]) * vx + (py - other["y1"]) * vy) / l2))
+            if math.hypot(px - (other["x1"] + t * vx), py - (other["y1"] + t * vy)) <= tol:
+                return True
+        return False
+
+    final_walls: List[Dict[str, Any]] = []
+    for idx, w in enumerate(deduped):
+        L = math.hypot(w["x2"] - w["x1"], w["y2"] - w["y1"])
+        c1 = endpoint_connected(idx, w["x1"], w["y1"])
+        c2 = endpoint_connected(idx, w["x2"], w["y2"])
+        if not c1 and not c2:
+            if L < min_floating_len:
+                # Prune tiny isolated floating noise micro-segment
+                continue
+            w["status"] = "uncertain"
+            w["confidence"] = min(float(w.get("confidence", 0.65)), 0.62)
+            w["note"] = "Disconnected floating wall segment — verify against source drawing"
+        elif (not c1 or not c2) and L < 0.035 and not w.get("paired"):
+            w["status"] = "uncertain"
+            w["confidence"] = min(float(w.get("confidence", 0.68)), 0.66)
+        w["id"] = f"vec-wall-{len(final_walls) + 1}"
+        final_walls.append(w)
+
+    return final_walls
 
 
 def compute_overall_building_dimensions(
@@ -839,8 +1079,11 @@ def compute_overall_building_dimensions(
 ) -> Optional[Dict[str, Any]]:
     if not walls:
         return None
-    xs = [w["x1"] for w in walls] + [w["x2"] for w in walls]
-    ys = [w["y1"] for w in walls] + [w["y2"] for w in walls]
+    # Prefer approved structural walls so floating title-block/sheet-border lines don't inflate building bounds
+    approved = [w for w in walls if w.get("status") == "approved"]
+    source_walls = approved if len(approved) >= 4 else walls
+    xs = [w["x1"] for w in source_walls] + [w["x2"] for w in source_walls]
+    ys = [w["y1"] for w in source_walls] + [w["y2"] for w in source_walls]
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
     w_norm = max(0.0, max_x - min_x)
@@ -1273,6 +1516,40 @@ def run_opencv_tesseract_recognition(
     # --- STEP D: Staircase Detection (parallel equally-spaced treads + OCR keywords) ---
     staircases = detect_staircases_from_lines_and_text(raw_wall_segs, text_labels)
 
+    # --- STEP D2: Structural Column Detection (compact solid squares/rectangles along wall grid) ---
+    columns: List[Dict[str, Any]] = []
+    col_contours, _ = cv2.findContours(thick_walls_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_col_px = max(6, int(round(min_dim * 0.008)))
+    max_col_px = max(24, int(round(min_dim * 0.045)))
+    for cnt in col_contours:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if not (min_col_px <= bw <= max_col_px and min_col_px <= bh <= max_col_px):
+            continue
+        aspect = bw / float(max(1, bh))
+        if not (0.55 <= aspect <= 1.8):
+            continue
+        area = cv2.contourArea(cnt)
+        fill = area / float(max(1, bw * bh))
+        if fill < 0.72:
+            continue
+        cx_n = round4((bx + bw * 0.5) / float(pw))
+        cy_n = round4((by + bh * 0.5) / float(ph))
+        if any(math.hypot(c["x"] - cx_n, c["y"] - cy_n) < 0.025 for c in columns):
+            continue
+        columns.append(
+            {
+                "id": f"cv-col-{len(columns) + 1}",
+                "label": f"C{len(columns) + 1}",
+                "x": cx_n,
+                "y": cy_n,
+                "widthNorm": round4(bw / float(pw)),
+                "heightNorm": round4(bh / float(ph)),
+                "confidence": 0.76,
+                "status": "uncertain",
+                "source": "ai",
+            }
+        )
+
     # --- STEP E: Reconstruct Rooms via Shapely Polygonization + OCR Room Labels ---
     rooms = build_rooms_from_walls_shapely(walls, text_labels, ocr_dimensions, origin="raster-cv")
 
@@ -1285,7 +1562,7 @@ def run_opencv_tesseract_recognition(
         "walls": walls,
         "rooms": rooms,
         "openings": openings,
-        "columns": [],
+        "columns": columns[:64],
         "staircases": staircases,
         "furniture": [],
         "symbols": [],
@@ -1298,7 +1575,7 @@ def run_opencv_tesseract_recognition(
         "warnings": warnings,
         "summary": (
             f"Local OpenCV + Tesseract + Shapely conversion detected {len(walls)} wall(s), "
-            f"{len(rooms)} room(s), {len(openings)} door/window opening(s), "
+            f"{len(rooms)} room(s), {len(openings)} door/window opening(s), {len(columns[:64])} column(s), "
             f"{len(staircases)} staircase(s), and {len(ocr_dimensions)} dimension label(s). "
             f"Confirm scale calibration before converting to 2D CAD."
         ),

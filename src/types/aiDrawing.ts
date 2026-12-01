@@ -132,22 +132,47 @@ export interface SymbolTemplate {
   updatedAt: string;
 }
 
+export interface BuildingBoundsNorm {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
 export interface CalibrationConfig {
-  /** True only when user explicitly completes 2-point calibration or confirms known real dimensions */
+  /** True only when user explicitly completes 2-point, dual-axis site, or confirmed native CAD calibration */
   calibrated: boolean;
-  method: 'two-point' | 'declared-scale' | 'uncalibrated-estimated';
+  method: 'two-point' | 'dual-axis' | 'declared-scale' | 'uncalibrated-estimated';
   unit: DrawingMeasurementUnit;
-  /** Point A and B in normalized image coordinates [0..1] when method === 'two-point' */
+  /** Point A and B in normalized image coordinates [0..1] when method === 'two-point' or horizontal axis of 'dual-axis' */
   pointA?: NormalizedPoint;
   pointB?: NormalizedPoint;
+  /** Optional vertical reference axis points when method === 'dual-axis' */
+  pointAY?: NormalizedPoint;
+  pointBY?: NormalizedPoint;
   /** User-entered real-world distance between pointA and pointB in `unit` */
   knownDistanceValue?: number;
   knownDistanceMeters?: number;
+  /** User-entered horizontal & vertical site/building reference dimensions (e.g. 30 ft × 60 ft) */
+  knownWidthValue?: number;
+  knownHeightValue?: number;
+  knownWidthMeters?: number;
+  knownHeightMeters?: number;
+  /** Normalized building footprint envelope used to align calibrated site dimensions cleanly to (0,0) */
+  buildingBoundsNorm?: BuildingBoundsNorm;
+  /** Exact calibrated building/site dimensions in meters (excluding blank sheet margins) */
+  calibratedSiteWidthMeters?: number;
+  calibratedSiteHeightMeters?: number;
+  /** Optional expected/target overall site dimensions in meters used for strict accuracy validation */
+  targetSiteWidthMeters?: number;
+  targetSiteHeightMeters?: number;
   /** Derived horizontal & vertical span of the prepared image in meters */
   drawingWidthMeters: number;
   drawingHeightMeters: number;
   /** Derived pixels per meter (null if uncalibrated) */
   pixelsPerMeter: number | null;
+  pixelsPerMeterX?: number | null;
+  pixelsPerMeterY?: number | null;
   /** Warning banner note if uncalibrated */
   note: string;
 }
@@ -173,6 +198,17 @@ export interface DetectedWall {
   note?: string;
 }
 
+export interface RoomDimensionValidation {
+  status: 'matched' | 'mismatch' | 'unverified';
+  actualWidthMeters?: number;
+  actualHeightMeters?: number;
+  expectedWidthMeters?: number;
+  expectedHeightMeters?: number;
+  widthErrorPct?: number;
+  heightErrorPct?: number;
+  note?: string;
+}
+
 export interface DetectedRoom {
   id: string;
   name: string;
@@ -183,6 +219,11 @@ export interface DetectedRoom {
   height: number;
   /** Exact normalized polygon boundary (3+ vertices) for irregular/angled/curved spaces */
   polygon?: NormalizedPoint[];
+  /** Parsed source label dimensions (e.g. from "12'-0\" x 10'-0\"") used as geometric constraints & validation */
+  labelledWidthMeters?: number;
+  labelledHeightMeters?: number;
+  labelledDimensionText?: string;
+  dimensionValidation?: RoomDimensionValidation;
   confidence: number;
   status: DetectionStatus;
   source: 'ai' | 'manual';
@@ -464,6 +505,11 @@ export interface ReconstructionQualityReport {
   score: number; // 0..100
   blockers: string[];
   warnings: string[];
+  roomValidations?: Array<{
+    roomId: string;
+    roomName: string;
+    validation: RoomDimensionValidation;
+  }>;
   metrics: {
     approvedWalls: number;
     externalWalls: number;
@@ -481,6 +527,13 @@ export interface ReconstructionQualityReport {
     approvedLabels: number;
     uncertainCount: number;
     wallEnvelopeCoverage: number; // 0..1 bounding span coverage of wall network
+    calibratedSiteWidthMeters?: number;
+    calibratedSiteHeightMeters?: number;
+    overallDimensionStatus?: 'validated' | 'mismatch' | 'uncalibrated';
+    validatedRoomsCount?: number;
+    mismatchedRoomsCount?: number;
+    floatingWallsCount?: number;
+    overlappingRoomsCount?: number;
   };
 }
 
@@ -541,6 +594,11 @@ export interface ReferenceOverlayConfig {
   heightPx: number;
   opacity: number; // 0..1
   visible: boolean;
+  /** Optional calibrated sheet origin offset & physical span in meters so underlay aligns pixel-for-pixel with site (0,0) */
+  offsetXMeters?: number;
+  offsetYMeters?: number;
+  widthMeters?: number;
+  heightMeters?: number;
 }
 
 export interface AiDrawingImportMeta {

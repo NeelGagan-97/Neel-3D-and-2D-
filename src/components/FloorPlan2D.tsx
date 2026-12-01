@@ -1835,12 +1835,17 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             showReferencePdf && (
               <image
                 href={referenceOverlay.dataUrl}
-                x={PAD}
-                y={PAD}
-                width={(fullProject.aiDrawingImport?.drawingWidthMeters ?? lengthM) * SCALE}
-                height={(fullProject.aiDrawingImport?.drawingHeightMeters ?? widthM) * SCALE}
+                x={PAD + (referenceOverlay.offsetXMeters ?? 0) * SCALE}
+                y={PAD + (referenceOverlay.offsetYMeters ?? 0) * SCALE}
+                width={(referenceOverlay.widthMeters ?? fullProject.aiDrawingImport?.drawingWidthMeters ?? lengthM) * SCALE}
+                height={(referenceOverlay.heightMeters ?? fullProject.aiDrawingImport?.drawingHeightMeters ?? widthM) * SCALE}
                 opacity={referencePdfOpacity}
-                preserveAspectRatio="xMinYMin meet"
+                preserveAspectRatio={
+                  typeof referenceOverlay.widthMeters === 'number' &&
+                  typeof referenceOverlay.heightMeters === 'number'
+                    ? 'none'
+                    : 'xMinYMin meet'
+                }
                 pointerEvents="none"
                 data-reference-pdf-overlay="true"
               />

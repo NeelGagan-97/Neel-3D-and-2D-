@@ -65,6 +65,8 @@ import {
 import {
   buildModelFromLocalConversion,
   buildVectorSeedModel,
+  computeBuildingFootprintBounds,
+  computeDualAxisSiteCalibration,
   computeTwoPointCalibration,
   ConvertTo2DResult,
   createConfirmedNativeUnitCalibration,
@@ -76,6 +78,7 @@ import {
   mergeVectorAndAiModels,
   normalizeAiAnalysisResponse,
   recalculateRoomBoundariesFromWalls,
+  regularizeWallGeometry,
 } from '../../utils/aiDrawingConverter';
 import {
   buildAiVectorContext,
@@ -186,8 +189,12 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
     pointB: NormalizedPoint;
   } | null>(null);
   const [calDistanceInput, setCalDistanceInput] = useState('');
-  const [calUnitInput, setCalUnitInput] = useState<DrawingMeasurementUnit>('m');
+  const [calUnitInput, setCalUnitInput] = useState<DrawingMeasurementUnit>('ft');
   const [calError, setCalError] = useState<string | null>(null);
+  const [showSiteCalForm, setShowSiteCalForm] = useState(false);
+  const [siteWidthInput, setSiteWidthInput] = useState('30');
+  const [siteHeightInput, setSiteHeightInput] = useState('60');
+  const [siteCalUnitInput, setSiteCalUnitInput] = useState<DrawingMeasurementUnit>('ft');
 
   const [model, setModel] = useState<IntermediateDrawingModel>(() => createEmptyIntermediateModel(1));
   const [historyPast, setHistoryPast] = useState<IntermediateDrawingModel[]>([]);
@@ -810,16 +817,16 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
   };
 
   const handleDeduplicateWalls = () => {
-    const { walls: cleanedWalls, removedDuplicatesCount } = deduplicateAndClassifyWallCandidates(model.walls);
-    if (removedDuplicatesCount === 0) {
-      onNotify?.('info', 'No overlapping or duplicate wall segments found.');
-      return;
-    }
+    const { walls: deduped, removedDuplicatesCount } = deduplicateAndClassifyWallCandidates(model.walls);
+    const { walls: regularized, floatingWallsCount } = regularizeWallGeometry(deduped);
     handleModelChange({
       ...model,
-      walls: cleanedWalls,
+      walls: regularized,
     });
-    onNotify?.('success', `Removed ${removedDuplicatesCount} duplicate / overlapping wall candidate(s).`);
+    onNotify?.(
+      'success',
+      `Regularized wall network: straightened orthogonal walls, snapped corners/T-junctions, removed ${removedDuplicatesCount} duplicate(s)${floatingWallsCount > 0 ? ` (${floatingWallsCount} disconnected segment(s) flagged for review)` : ''}.`
+    );
   };
 
   const handleRecalculateRooms = () => {
@@ -845,6 +852,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
     if (!source || !pendingCalPoints) return;
     setCalError(null);
     const val = Number(calDistanceInput);
+    const buildingBoundsNorm = computeBuildingFootprintBounds(model.walls, model.rooms);
     const result = computeTwoPointCalibration({
       pointA: pendingCalPoints.pointA,
       pointB: pendingCalPoints.pointB,
@@ -852,6 +860,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
       unit: calUnitInput,
       imageWidthPx: source.imageWidthPx,
       imageHeightPx: source.imageHeightPx,
+      buildingBoundsNorm,
     });
     if (!result.ok) {
       setCalError(result.error);
@@ -860,6 +869,38 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
     setCalibration(result.calibration);
     setPendingCalPoints(null);
     setCalDistanceInput('');
+    setReviewMode('select');
+    onNotify?.('success', result.calibration.note);
+  };
+
+  const handleApplyDualAxisSiteCalibration = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!source) return;
+    setCalError(null);
+    const bounds = computeBuildingFootprintBounds(model.walls, model.rooms);
+    if (!bounds) {
+      setCalError('Detect or trace exterior building walls first so overall site dimensions can lock to the building footprint.');
+      return;
+    }
+    const result = computeDualAxisSiteCalibration({
+      knownWidthValue: Number(siteWidthInput),
+      knownHeightValue: Number(siteHeightInput),
+      unit: siteCalUnitInput,
+      imageWidthPx: source.imageWidthPx,
+      imageHeightPx: source.imageHeightPx,
+      buildingBoundsNorm: bounds,
+    });
+    if (!result.ok) {
+      setCalError(result.error);
+      return;
+    }
+    setCalibration(result.calibration);
+    setMetadata((prev) => ({
+      ...prev,
+      measurementUnit: siteCalUnitInput,
+    }));
+    setShowSiteCalForm(false);
+    setPendingCalPoints(null);
     setReviewMode('select');
     onNotify?.('success', result.calibration.note);
   };
@@ -1799,16 +1840,28 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                   <div className="min-w-0">
                     <div className="font-semibold">
                       {calibration.calibrated
-                        ? `Overall Building Span: ${calibration.drawingWidthMeters} m × ${calibration.drawingHeightMeters} m (${(calibration.drawingWidthMeters * 3.28084).toFixed(1)} ft × ${(calibration.drawingHeightMeters * 3.28084).toFixed(1)} ft)`
+                        ? (() => {
+                            const wM =
+                              qualityReport.metrics.calibratedSiteWidthMeters ??
+                              calibration.calibratedSiteWidthMeters ??
+                              calibration.drawingWidthMeters;
+                            const hM =
+                              qualityReport.metrics.calibratedSiteHeightMeters ??
+                              calibration.calibratedSiteHeightMeters ??
+                              calibration.drawingHeightMeters;
+                            return `Calibrated Site: ${(wM * 3.28084).toFixed(1)} ft × ${(hM * 3.28084).toFixed(1)} ft (${wM.toFixed(2)} m × ${hM.toFixed(2)} m)`;
+                          })()
                         : 'Scale NOT Calibrated'}
                     </div>
                     <div className="text-[11px] opacity-85 truncate">
                       {calibration.calibrated && calibration.pixelsPerMeter
-                        ? `${calibration.knownDistanceValue} ${calibration.unit} · ${calibration.pixelsPerMeter} px/m (${(1000 / calibration.pixelsPerMeter).toFixed(2)} mm/px)`
-                        : 'Confirm a known dimension (ft, in, mm, m) or native CAD/BIM units'}
+                        ? calibration.method === 'dual-axis'
+                          ? `Dual-Axis H×V (${calibration.knownWidthValue} ${calibration.unit} × ${calibration.knownHeightValue} ${calibration.unit}) · ${calibration.pixelsPerMeter} px/m`
+                          : `${calibration.knownDistanceValue} ${calibration.unit} · ${calibration.pixelsPerMeter} px/m`
+                        : 'Set Overall Site H×V (e.g. 30 ft × 60 ft) or pick 2 reference points'}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     {!calibration.calibrated && source.nativeSpanMeters && (
                       <button
                         type="button"
@@ -1821,18 +1874,108 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => setReviewMode('calibrate')}
+                      onClick={() => {
+                        setShowSiteCalForm((prev) => !prev);
+                        setCalError(null);
+                      }}
+                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-sky-600 hover:bg-sky-500 text-white shrink-0"
+                      title="Calibrate horizontal width and vertical length (e.g. 30 ft × 60 ft) directly to the building footprint"
+                    >
+                      Site H × V
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSiteCalForm(false);
+                        setReviewMode('calibrate');
+                      }}
                       className={`px-2.5 py-1 rounded text-[11px] font-semibold shrink-0 ${
                         calibration.calibrated
                           ? 'bg-[#0d1117] border border-slate-700 text-white hover:border-slate-500'
                           : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
                       }`}
                     >
-                      {calibration.calibrated ? 'Recalibrate' : 'Calibrate Scale'}
+                      {calibration.calibrated ? '2-Point' : '2-Point Scale'}
                     </button>
                   </div>
                 </div>
               </div>
+
+              {/* Dual-Axis Overall Site Calibration Strip (Horizontal × Vertical e.g. 30 ft × 60 ft) */}
+              {showSiteCalForm && (
+                <form
+                  onSubmit={handleApplyDualAxisSiteCalibration}
+                  className="bg-sky-500/10 border border-sky-500/40 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5">
+                    <div className="text-xs text-sky-200 font-semibold">
+                      Overall Building / Site Scale Calibration (Horizontal Width × Vertical Length)
+                    </div>
+                    <div className="text-[11px] text-slate-300">
+                      Locks horizontal and vertical axes directly to the exterior building footprint (e.g. 30 ft × 60 ft) and keeps the original drawing aligned underneath.
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1 text-[11px] text-slate-300">
+                      <span>H:</span>
+                      <input
+                        type="number"
+                        step="any"
+                        min="1"
+                        required
+                        value={siteWidthInput}
+                        onChange={(e) => setSiteWidthInput(e.target.value)}
+                        className="w-20 px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-600 text-white"
+                        placeholder="30"
+                      />
+                    </label>
+                    <span className="text-slate-400 text-xs">×</span>
+                    <label className="flex items-center gap-1 text-[11px] text-slate-300">
+                      <span>V:</span>
+                      <input
+                        type="number"
+                        step="any"
+                        min="1"
+                        required
+                        value={siteHeightInput}
+                        onChange={(e) => setSiteHeightInput(e.target.value)}
+                        className="w-20 px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-600 text-white"
+                        placeholder="60"
+                      />
+                    </label>
+                    <select
+                      value={siteCalUnitInput}
+                      onChange={(e) => setSiteCalUnitInput(e.target.value as DrawingMeasurementUnit)}
+                      className="px-2 py-1 text-xs rounded bg-[#0d1117] border border-slate-600 text-white"
+                    >
+                      {UNIT_OPTIONS.map((u) => (
+                        <option key={u.value} value={u.value}>
+                          {u.value}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="submit"
+                      className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                    >
+                      Apply Site Scale
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSiteCalForm(false);
+                        setCalError(null);
+                      }}
+                      className="px-2 py-1 rounded bg-slate-800 text-slate-300 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {calError && (
+                    <div className="w-full text-[11px] text-rose-300 mt-1">{calError}</div>
+                  )}
+                </form>
+              )}
 
               {/* Inline 2-Point Calibration Distance Input Modal Strip */}
               {pendingCalPoints && (
@@ -1886,7 +2029,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                       required
                       value={calDistanceInput}
                       onChange={(e) => setCalDistanceInput(e.target.value)}
-                      placeholder="e.g. 12 or 3600"
+                      placeholder="e.g. 30 or 60"
                       className="w-32 px-2.5 py-1 text-xs rounded bg-[#0d1117] border border-slate-600 text-white"
                     />
                     <select
@@ -1923,7 +2066,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 </form>
               )}
 
-              {/* Reconstruction Fidelity & Completeness Gate */}
+              {/* Reconstruction Fidelity, Overall Site & Room Dimension Accuracy Gate */}
               <div
                 className={`rounded-xl p-3 border text-xs space-y-2 ${
                   qualityReport.status === 'ready'
@@ -1934,11 +2077,11 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold flex items-center gap-2">
                     <span>
-                      Reconstruction Fidelity: {qualityReport.score}% (
+                      Validated Accuracy Score: {qualityReport.score}% (
                       {qualityReport.status === 'ready'
                         ? 'Ready for 2D CAD'
                         : qualityReport.status === 'incomplete'
-                        ? 'Incomplete — Correction Required'
+                        ? 'Validation Failed — Correction Required'
                         : 'No Geometry Yet'}
                       )
                     </span>
@@ -1954,11 +2097,15 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                     </span>
                     <span>
                       Rooms: <strong>{qualityReport.metrics.approvedRooms}</strong>
-                      {qualityReport.metrics.polygonRooms > 0
-                        ? ` (${qualityReport.metrics.polygonRooms} poly)`
-                        : ''}
+                      {(qualityReport.metrics.validatedRoomsCount ?? 0) > 0 && (
+                        <span className="text-emerald-400"> · {qualityReport.metrics.validatedRoomsCount} matched</span>
+                      )}
+                      {(qualityReport.metrics.mismatchedRoomsCount ?? 0) > 0 && (
+                        <span className="text-amber-400"> · {qualityReport.metrics.mismatchedRoomsCount} mismatch</span>
+                      )}
                     </span>
                     <span>Openings: <strong>{qualityReport.metrics.approvedOpenings}</strong></span>
+                    <span>Cols: <strong>{qualityReport.metrics.approvedColumns}</strong></span>
                     <span>Stairs: <strong>{model.staircases.filter((s) => s.status === 'approved').length}</strong></span>
                     <span>Dims: <strong>{model.dimensions.filter((d) => d.status === 'approved').length}</strong></span>
                   </div>
@@ -1969,6 +2116,16 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
                       <div key={i} className="flex items-start gap-1.5 text-[11px] text-rose-200 font-medium">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-400" />
                         <span>{b}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {qualityReport.warnings.length > 0 && (
+                  <div className="space-y-0.5 pt-1 border-t border-slate-800/80">
+                    {qualityReport.warnings.slice(0, 5).map((w, i) => (
+                      <div key={i} className="flex items-start gap-1.5 text-[11px] text-amber-200/95">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-400" />
+                        <span>{w}</span>
                       </div>
                     ))}
                   </div>

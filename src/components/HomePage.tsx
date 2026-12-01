@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { computeProjectMetrics, INITIAL_PROJECTS } from '../data/presets';
+import { computeProjectMetrics } from '../data/presets';
 import { ParsedImportPreview, projectStorage } from '../services/projectStorage';
 import { ProjectData, ScreenId, ViewMode } from '../types/design';
 import { downloadProjectJson } from '../utils/exporters';
@@ -8,7 +8,6 @@ import { FloorPlan2D } from './FloorPlan2D';
 import { ImportProjectPreviewModal } from './ImportProjectPreviewModal';
 import { Navbar } from './Navbar';
 import { ProjectCreationInput, ProjectCreationModal } from './ProjectCreationModal';
-import { Viewport3D } from './Viewport3D';
 import { AiDrawingImporterModal } from './aiDrawing/AiDrawingImporterModal';
 
 interface HomePageProps {
@@ -53,11 +52,6 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [importPreview, setImportPreview] = useState<ParsedImportPreview | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  const heroProject =
-    projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? INITIAL_PROJECTS[0];
-  const heroMetrics = computeProjectMetrics(heroProject);
-  const heroUnitSuffix = heroProject.site.units === 'ft' ? "'" : 'm';
-
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -92,7 +86,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-surface text-on-surface">
+    <div className="min-h-screen flex flex-col bg-surface bg-[linear-gradient(rgba(11,17,32,0.58),rgba(11,17,32,0.78)),url('/assets/aistudio/Designing_modern_luxury_living_room_9e913f04_2K_124e05fd.png')] bg-cover bg-center bg-fixed bg-no-repeat text-on-surface">
       <Navbar
         activeScreen="home"
         onNavigate={(s) => onNavigate(s)}
@@ -112,7 +106,7 @@ export const HomePage: React.FC<HomePageProps> = ({
 
       <main className="flex-1">
         {/* Hero Section */}
-        <section className="border-b border-outline-variant bg-surface-container-low overflow-x-clip">
+        <section className="border-b border-outline-variant bg-surface-container-low/55 backdrop-blur-[2px] overflow-x-clip">
           <div className="max-w-7xl mx-auto px-gutter-lg lg:px-gutter-xl py-section">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-2xl items-center">
               <div className="lg:col-span-5 flex flex-col gap-gutter-lg">
@@ -193,184 +187,6 @@ export const HomePage: React.FC<HomePageProps> = ({
                     <span className="font-body text-body-sm text-on-surface-variant">Room-Wise BOQ</span>
                   </div>
                 </div>
-              </div>
-
-              <div className="lg:col-span-7">
-                <div className="bg-surface-container border border-outline rounded-xl overflow-hidden lg:translate-x-4 xl:translate-x-6">
-                  <div className="px-gutter-lg py-gutter-sm border-b border-outline-variant bg-surface-container-high flex items-center justify-between gap-gutter-sm">
-                    <div className="flex items-center gap-gutter-sm min-w-0">
-                      <span className="material-symbols-outlined text-primary text-[18px]" aria-hidden="true">
-                        view_in_ar
-                      </span>
-                      <span className="font-mono text-mono-sm text-on-surface truncate uppercase">
-                        3D VIEWPORT · {heroProject.name}
-                      </span>
-                    </div>
-                    <span className="font-mono text-mono-sm text-secondary tabular-nums shrink-0">
-                      {heroProject.site.length}{heroUnitSuffix} × {heroProject.site.width}{heroUnitSuffix} • {heroMetrics.totalKw.toFixed(2)} kW
-                    </span>
-                  </div>
-                  <div className="relative aspect-video bg-surface">
-                    <Viewport3D
-                      project={heroProject}
-                      previewOnly={true}
-                      lightingMode="daylight"
-                      showPins={false}
-                    />
-                    <div className="pointer-events-none absolute bottom-3 right-3 px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline text-on-surface-variant font-mono text-mono-sm">
-                      Drag to Orbit 3D Cutaway
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Core Capabilities: 4 Feature Cards */}
-        <section className="max-w-7xl mx-auto px-gutter-lg lg:px-gutter-xl py-section">
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-gutter-md mb-gutter-2xl">
-            <div className="flex flex-col gap-gutter-xs">
-              <h2 className="font-headline text-headline-lg-mobile lg:text-headline-lg text-on-surface">
-                Engineering Capabilities
-              </h2>
-              <p className="font-body text-body-md text-on-surface-variant max-w-prose">
-                Unified architectural drafting and electrical load estimation inside one browser workspace.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('studio', '3d')}
-              className="font-label text-label-md text-primary hover:underline inline-flex items-center gap-gutter-xs cursor-pointer self-start md:self-auto"
-            >
-              <span>Open Design Studio</span>
-              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                arrow_forward
-              </span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter-lg items-stretch">
-            <article className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md h-full">
-              <header className="flex items-center justify-between gap-gutter-md">
-                <div className="w-10 h-10 rounded-md bg-primary-container border border-primary flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-primary text-[22px]" aria-hidden="true">
-                    floor_lamp
-                  </span>
-                </div>
-                <span className="font-mono text-mono-sm text-on-surface-variant">2D CAD</span>
-              </header>
-              <div className="flex flex-col gap-gutter-xs">
-                <h3 className="font-headline text-headline-sm text-on-surface">Custom Floor Plans</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Configure exact site boundaries, wall thicknesses, and room zones with parametric doors and windows.
-                </p>
-              </div>
-            </article>
-
-            <article className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md h-full">
-              <header className="flex items-center justify-between gap-gutter-md">
-                <div className="w-10 h-10 rounded-md bg-primary-container border border-primary flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-primary text-[22px]" aria-hidden="true">
-                    deployed_code
-                  </span>
-                </div>
-                <span className="font-mono text-mono-sm text-on-surface-variant">3D BIM</span>
-              </header>
-              <div className="flex flex-col gap-gutter-xs">
-                <h3 className="font-headline text-headline-sm text-on-surface">3D Home Designer</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Switch instantaneously between 2D blueprints and 3D Orbit or First-Person views under Daylight and Evening lighting.
-                </p>
-              </div>
-            </article>
-
-            <article className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md h-full">
-              <header className="flex items-center justify-between gap-gutter-md">
-                <div className="w-10 h-10 rounded-md bg-secondary-container border border-secondary flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-secondary text-[22px]" aria-hidden="true">
-                    electrical_services
-                  </span>
-                </div>
-                <span className="font-mono text-mono-sm text-on-surface-variant">LOAD</span>
-              </header>
-              <div className="flex flex-col gap-gutter-xs">
-                <h3 className="font-headline text-headline-sm text-on-surface">Electrical Planner</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Place fans, LEDs, switchboards, 5A/16A sockets, ACs, and geysers with exact X/Y/Z mounting heights and circuits.
-                </p>
-              </div>
-            </article>
-
-            <article className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md h-full">
-              <header className="flex items-center justify-between gap-gutter-md">
-                <div className="w-10 h-10 rounded-md bg-secondary-container border border-secondary flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-secondary text-[22px]" aria-hidden="true">
-                    receipt_long
-                  </span>
-                </div>
-                <span className="font-mono text-mono-sm text-on-surface-variant">BOQ</span>
-              </header>
-              <div className="flex flex-col gap-gutter-xs">
-                <h3 className="font-headline text-headline-sm text-on-surface">Smart BOQ</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Generate room-wise electrical schedules, total connected load in kW, and exportable PDF/Excel cost estimates.
-                </p>
-              </div>
-            </article>
-          </div>
-        </section>
-
-        {/* How It Works */}
-        <section className="border-y border-outline-variant bg-surface-container-low">
-          <div className="max-w-7xl mx-auto px-gutter-lg lg:px-gutter-xl py-section">
-            <div className="flex flex-col gap-gutter-xs mb-gutter-2xl">
-              <h2 className="font-headline text-headline-lg-mobile lg:text-headline-lg text-on-surface">
-                How It Works
-              </h2>
-              <p className="font-body text-body-md text-on-surface-variant">
-                From empty plot dimensions to an engineering-ready electrical schedule in three steps.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-lg">
-              <div className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-mono-md text-primary">STEP 1</span>
-                  <span className="material-symbols-outlined text-on-surface-variant text-[22px]" aria-hidden="true">
-                    square_foot
-                  </span>
-                </div>
-                <h3 className="font-headline text-headline-sm text-on-surface">Configure Site &amp; Rooms</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Set site length, width, ceiling height, and wall thickness. Drop Living, Bedroom, Kitchen, and Balcony zones onto the 2D grid.
-                </p>
-              </div>
-
-              <div className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-mono-md text-primary">STEP 2</span>
-                  <span className="material-symbols-outlined text-on-surface-variant text-[22px]" aria-hidden="true">
-                    lightbulb
-                  </span>
-                </div>
-                <h3 className="font-headline text-headline-sm text-on-surface">Place Electrical Points in 3D</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Drag fans, lights, switches, sockets, and heavy appliances. Fine-tune X/Y/Z coordinates, rotation, and circuit assignment.
-                </p>
-              </div>
-
-              <div className="bg-surface-container border border-outline-variant rounded-lg p-gutter-xl flex flex-col gap-gutter-md">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-mono-md text-secondary">STEP 3</span>
-                  <span className="material-symbols-outlined text-on-surface-variant text-[22px]" aria-hidden="true">
-                    analytics
-                  </span>
-                </div>
-                <h3 className="font-headline text-headline-sm text-on-surface">Export Load &amp; Smart BOQ</h3>
-                <p className="font-body text-body-md text-on-surface-variant">
-                  Review room-wise breakdowns, total connected load, and itemized Bill of Quantities. Download PDF, Excel, or request a quote.
-                </p>
               </div>
             </div>
           </div>

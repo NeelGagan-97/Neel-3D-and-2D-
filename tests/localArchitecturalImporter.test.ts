@@ -6,9 +6,15 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   buildModelFromLocalConversion,
+  computeBuildingFootprintBounds,
+  computeDualAxisSiteCalibration,
   computeTwoPointCalibration,
   createConfirmedNativeUnitCalibration,
+  createEmptyIntermediateModel,
+  deduplicateAndClassifyWallCandidates,
+  evaluateReconstructionCompleteness,
   generateEditable2DProjectFromModel,
+  regularizeWallGeometry,
 } from '../src/utils/aiDrawingConverter';
 import { createDefaultDrawingLayers, loadSymbolMappings } from '../src/services/symbolMappingStorage';
 import { projectStorage } from '../src/services/projectStorage';
@@ -584,6 +590,180 @@ async function runTests() {
       console.log(
         `   OK 2D CAD Schema: ${built.project.customWalls.length} editable walls, ${built.project.rooms.length} rooms, ${built.project.openings.length} openings -> passed .bluespace round-trip!`
       );
+    }
+
+    // Step 11: 30 ft × 60 ft Residential Plan Accuracy Validation, Dual-Axis Calibration & Underlay Alignment
+    console.log('11. Verifying 30 ft × 60 ft residential plan calibration, regularization, room validation & underlay...');
+    const plan30x60 = createEmptyIntermediateModel(1);
+    const bx0 = 0.1;
+    const bx1 = 0.9; // 0.80 norm = 30 ft (9.144 m)
+    const by0 = 0.1;
+    const by1 = 0.9; // 0.80 norm = 60 ft (18.288 m)
+    const fxNorm = (ftX: number) => bx0 + (ftX / 30) * (bx1 - bx0);
+    const fyNorm = (ftY: number) => by0 + (ftY / 60) * (by1 - by0);
+
+    // Outer 30x60 perimeter with slight jitter + duplicate line + internal partitions
+    const rawWalls30x60 = [
+      { id: 'w-top', x1: bx0, y1: by0, x2: bx1, y2: by0 + 0.002, wallKind: 'external' as const, thicknessMeters: 0.23, confidence: 0.96, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-top-dup', x1: bx0, y1: by0, x2: bx1, y2: by0, wallKind: 'external' as const, thicknessMeters: 0.23, confidence: 0.85, status: 'approved' as const, source: 'ai' as const },
+      { id: 'w-right', x1: bx1, y1: by0 + 0.004, x2: bx1, y2: by1, wallKind: 'external' as const, thicknessMeters: 0.23, confidence: 0.96, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-bottom', x1: bx1, y1: by1, x2: bx0, y2: by1, wallKind: 'external' as const, thicknessMeters: 0.23, confidence: 0.96, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-left', x1: bx0, y1: by1, x2: bx0, y2: by0, wallKind: 'external' as const, thicknessMeters: 0.23, confidence: 0.96, status: 'approved' as const, source: 'manual' as const },
+      // Internal partitions matching 30x60 layout
+      { id: 'w-h1', x1: bx0, y1: fyNorm(15), x2: bx1, y2: fyNorm(15), wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-h2', x1: bx0, y1: fyNorm(25), x2: bx1, y2: fyNorm(25), wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-h3', x1: bx0, y1: fyNorm(43), x2: bx1, y2: fyNorm(43), wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-v1', x1: fxNorm(15), y1: by0, x2: fxNorm(15), y2: fyNorm(15), wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-v2', x1: fxNorm(12), y1: fyNorm(15), x2: fxNorm(12), y2: fyNorm(25), wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-v3', x1: fxNorm(20), y1: fyNorm(15), x2: fxNorm(20), y2: fyNorm(25), wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+      { id: 'w-v4', x1: fxNorm(16), y1: fyNorm(43), x2: fxNorm(16), y2: by1, wallKind: 'internal' as const, thicknessMeters: 0.15, confidence: 0.94, status: 'approved' as const, source: 'manual' as const },
+    ];
+
+    const dedup30 = deduplicateAndClassifyWallCandidates(rawWalls30x60);
+    assert.ok(dedup30.removedDuplicatesCount >= 1, 'Duplicate perimeter wall must be removed');
+    const reg30 = regularizeWallGeometry(dedup30.walls);
+    assert.equal(reg30.floatingWallsCount, 0, 'Connected 30x60 wall network must have 0 floating walls');
+    plan30x60.walls = reg30.walls;
+
+    const makeRoom = (
+      id: string,
+      name: string,
+      roomType: 'bedroom' | 'kitchen' | 'utility' | 'living' | 'bathroom' | 'balcony' | 'hall',
+      xFt0: number,
+      yFt0: number,
+      xFt1: number,
+      yFt1: number
+    ) => {
+      const wFt = xFt1 - xFt0;
+      const hFt = yFt1 - yFt0;
+      const x0 = fxNorm(xFt0);
+      const y0 = fyNorm(yFt0);
+      const x1 = fxNorm(xFt1);
+      const y1 = fyNorm(yFt1);
+      return {
+        id,
+        name,
+        roomType,
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+        polygon: [
+          { x: x0, y: y0 },
+          { x: x1, y: y0 },
+          { x: x1, y: y1 },
+          { x: x0, y: y1 },
+        ],
+        labelledWidthMeters: Number((wFt * 0.3048).toFixed(3)),
+        labelledHeightMeters: Number((hFt * 0.3048).toFixed(3)),
+        labelledDimensionText: `${wFt}'-0" x ${hFt}'-0"`,
+        confidence: 0.95,
+        status: 'approved' as const,
+        source: 'manual' as const,
+      };
+    };
+
+    plan30x60.rooms = [
+      makeRoom('r-bed1', 'Master Bedroom', 'bedroom', 0, 0, 15, 15),
+      makeRoom('r-bed2', 'Bedroom 2', 'bedroom', 15, 0, 30, 15),
+      makeRoom('r-kit', 'Kitchen', 'kitchen', 0, 15, 12, 25),
+      makeRoom('r-pooja', 'Pooja Room', 'hall', 12, 15, 20, 20),
+      makeRoom('r-wash', 'Wash Area', 'utility', 12, 20, 20, 25),
+      makeRoom('r-t1', 'Attached Toilet', 'bathroom', 20, 15, 30, 20),
+      makeRoom('r-t2', 'Common Toilet', 'bathroom', 20, 20, 30, 25),
+      makeRoom('r-liv', 'Living / Dining', 'living', 0, 25, 22, 43),
+      makeRoom('r-stair', 'Staircase', 'hall', 22, 25, 30, 43),
+      makeRoom('r-ver', 'Verandah', 'balcony', 0, 43, 16, 60),
+      makeRoom('r-park', 'Car Parking', 'utility', 16, 43, 30, 60),
+    ];
+    plan30x60.openings = [
+      { id: 'op-d1', kind: 'door', x: fxNorm(15), y: fyNorm(15), widthNorm: 0.08, rotationDeg: 0, swingDirection: 'left-in', confidence: 0.92, status: 'approved', source: 'manual' },
+      { id: 'op-w1', kind: 'window', x: fxNorm(7.5), y: by0, widthNorm: 0.12, rotationDeg: 0, confidence: 0.92, status: 'approved', source: 'manual' },
+    ];
+    plan30x60.columns = [
+      { id: 'col-1', label: 'C1', x: bx0, y: by0, widthNorm: 0.02, heightNorm: 0.01, confidence: 0.95, status: 'approved', source: 'manual' },
+    ];
+    plan30x60.staircases = [
+      { id: 'st-1', x: fxNorm(22), y: fyNorm(25), widthNorm: fxNorm(30) - fxNorm(22), heightNorm: fyNorm(43) - fyNorm(25), rotationDeg: 0, label: 'Staircase', confidence: 0.93, status: 'approved', source: 'manual' },
+    ];
+
+    const bounds30x60 = computeBuildingFootprintBounds(plan30x60.walls, plan30x60.rooms);
+    assert.ok(bounds30x60, '30x60 building footprint bounds must be detected');
+    const dualCal = computeDualAxisSiteCalibration({
+      knownWidthValue: 30,
+      knownHeightValue: 60,
+      unit: 'ft',
+      imageWidthPx: 1200,
+      imageHeightPx: 2400,
+      buildingBoundsNorm: bounds30x60!,
+    });
+    assert.equal(dualCal.ok, true, 'Dual-axis 30x60 ft calibration must succeed');
+
+    if (dualCal.ok) {
+      const reportValid = evaluateReconstructionCompleteness(plan30x60, dualCal.calibration, 'Architectural Floor Plan');
+      assert.equal(reportValid.metrics.overallDimensionStatus, 'validated');
+      assert.equal(reportValid.metrics.validatedRoomsCount, 11, 'All 11 labelled rooms must match calibrated geometry');
+      assert.equal(reportValid.metrics.mismatchedRoomsCount, 0);
+      assert.equal(reportValid.blockers.length, 0);
+
+      // Verify strict rejection when overall dimensions are wrong (>5% off target 30x60 ft)
+      const wrongCal = {
+        ...dualCal.calibration,
+        calibratedSiteWidthMeters: 12.0, // ~39.4 ft instead of 30 ft
+        targetSiteWidthMeters: 9.144,
+      };
+      const reportWrong = evaluateReconstructionCompleteness(plan30x60, wrongCal, 'Architectural Floor Plan');
+      assert.equal(reportWrong.metrics.overallDimensionStatus, 'mismatch');
+      assert.equal(reportWrong.status, 'incomplete', 'Incorrect overall dimensions must block acceptance');
+      assert.ok(reportWrong.blockers.some((b) => b.toLowerCase().includes('overall calibrated site dimensions')));
+
+      // Verify honesty rule: uncertain geometry caps accuracy below 100%
+      const uncertainModel = {
+        ...plan30x60,
+        columns: [{ ...plan30x60.columns[0], status: 'uncertain' as const }],
+      };
+      const reportUncertain = evaluateReconstructionCompleteness(uncertainModel, dualCal.calibration, 'Architectural Floor Plan');
+      assert.ok(reportUncertain.score < 100, `Expected score < 100 with uncertain item, got ${reportUncertain.score}`);
+
+      // Verify exact 30 ft × 60 ft output project + pixel-aligned locked reference underlay
+      const built30x60 = generateEditable2DProjectFromModel({
+        model: plan30x60,
+        calibration: dualCal.calibration,
+        metadata: {
+          projectName: '30x60 Reference Residence',
+          drawingType: 'Architectural Floor Plan',
+          measurementUnit: 'ft',
+          scaleLabel: '1:100',
+          defaultCeilingHeightM: 3.0,
+          defaultWallThicknessM: 0.23,
+          targetFloor: 1,
+          importTarget: 'new-project',
+          notes: '',
+        },
+        source: {
+          originalFileName: 'reference_30x60.png',
+          mimeType: 'image/png',
+          selectedPage: 1,
+        },
+        referenceOverlay: {
+          dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          widthPx: 1200,
+          heightPx: 2400,
+          opacity: 0.35,
+          visible: true,
+        },
+        symbolMappings: loadSymbolMappings(),
+        layers: createDefaultDrawingLayers(),
+      });
+      assert.equal(built30x60.project.site.units, 'ft');
+      assert.equal(built30x60.project.site.length, 30, 'Calibrated site length must equal 30 ft');
+      assert.equal(built30x60.project.site.width, 60, 'Calibrated site width must equal 60 ft');
+      assert.equal(built30x60.project.rooms.length, 11, 'All 11 rooms must be preserved');
+      const overlay30 = built30x60.project.aiDrawingImport?.referenceOverlay;
+      assert.ok(overlay30?.visible, 'Original drawing underlay must be visible and preserved');
+      assert.ok((overlay30?.offsetXMeters ?? 0) < 0, 'Underlay X offset must account for left margin');
+      assert.ok((overlay30?.offsetYMeters ?? 0) < 0, 'Underlay Y offset must account for top margin');
+      console.log('   OK 30×60 ft Accuracy: exact 30 ft × 60 ft site, 11/11 validated rooms, rejected wrong scale, pixel-aligned underlay.');
     }
 
     console.log('\nALL LOCAL INTELLIGENT ARCHITECTURAL CONVERSION TESTS PASSED!');
