@@ -1030,7 +1030,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
               <Sparkles className="w-4 h-4 text-sky-400" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-bold text-white truncate">
+              <h2 className="font-headline text-sm sm:text-base font-bold text-white truncate">
                 Upload Drawing &amp; Intelligent Architectural Conversion
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
@@ -1085,7 +1085,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
             <div className="max-w-3xl mx-auto space-y-4">
               <div className="bg-[#11161f] border border-slate-800 rounded-xl p-5 space-y-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-white">Drawing & Target Project Info</h3>
+                  <h3 className="font-headline text-sm font-semibold text-white">Drawing & Target Project Info</h3>
                   <p className="text-xs text-slate-400 mt-0.5">
                     Define the project name, drawing type, measurement units, and whether to create a new Blue Space project or merge into the active floor.
                   </p>
@@ -1604,7 +1604,7 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
               <div className="bg-[#11161f] border border-emerald-500/35 rounded-xl p-5 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <h3 className="font-headline text-sm font-semibold text-white flex items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-emerald-400" />
                       Intelligent Architectural Conversion (100% Local &amp; API-Free)
                     </h3>
@@ -1687,13 +1687,13 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <h3 className="font-headline text-sm font-semibold text-white flex items-center gap-2">
                       <Ruler className={`w-4 h-4 ${calibration.calibrated ? 'text-emerald-400' : 'text-amber-400'}`} />
                       {calibration.calibrated
                         ? `Scale Calibrated — ${calibration.drawingWidthMeters} m × ${calibration.drawingHeightMeters} m`
                         : 'Scale Calibration Required (Feet, Inches, Millimetres, cm, or m)'}
                     </h3>
-                    <p className="text-xs text-slate-300 mt-0.5">
+                    <p className={`text-xs text-slate-300 mt-0.5 ${calibration.calibrated ? 'font-mono' : ''}`}>
                       {calibration.calibrated && calibration.pixelsPerMeter
                         ? `${calibration.knownDistanceValue} ${calibration.unit} reference · Scale factor: ${calibration.pixelsPerMeter} px/m (${(1000 / calibration.pixelsPerMeter).toFixed(2)} mm/px)`
                         : 'Never guessed automatically — confirm a known drawing dimension (ft, in, mm) or confirm native CAD/BIM units before converting to 2D CAD.'}

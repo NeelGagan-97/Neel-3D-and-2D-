@@ -291,7 +291,7 @@ export const SymbolMappingManager: React.FC<SymbolMappingManagerProps> = ({
       >
         <div className="flex items-center justify-between">
           <div>
-            <h4 className="text-sm font-semibold text-white">
+            <h4 className="font-headline text-sm font-semibold text-white">
               {editingId ? 'Edit Symbol Mapping' : 'Define Drawing Symbol'}
             </h4>
             <p className="text-[11px] text-slate-400">

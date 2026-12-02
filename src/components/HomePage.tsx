@@ -110,15 +110,6 @@ export const HomePage: React.FC<HomePageProps> = ({
           <div className="max-w-7xl mx-auto px-gutter-lg lg:px-gutter-xl py-section">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-2xl items-center">
               <div className="lg:col-span-5 flex flex-col gap-gutter-lg">
-                <div className="inline-flex items-center gap-gutter-sm self-start px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline">
-                  <span className="material-symbols-outlined text-secondary text-[16px]" aria-hidden="true">
-                    bolt
-                  </span>
-                  <span className="font-mono text-mono-sm text-on-surface-variant uppercase">
-                    2D CAD • 3D BIM • Electrical BOQ
-                  </span>
-                </div>
-
                 <h1 className="font-display text-display-lg-mobile lg:text-display-lg text-on-surface text-balance">
                   Design Your Home. Plan Every Electrical Detail.
                 </h1>

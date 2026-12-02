@@ -926,8 +926,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         y={(room.y + room.height / 2) * vbH}
                         textAnchor="middle"
                         dominantBaseline="middle"
+                        fontFamily="var(--font-body)"
                         fontSize={12}
-                        fontWeight={700}
+                        fontWeight={600}
                         fill="#0f172a"
                         stroke="#ffffff"
                         strokeWidth={3}
@@ -1087,8 +1088,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         x={(st.x + st.widthNorm / 2) * vbW}
                         y={(st.y + st.heightNorm / 2) * vbH}
                         textAnchor="middle"
+                        fontFamily="var(--font-body)"
                         fontSize={10}
-                        fontWeight={700}
+                        fontWeight={600}
                         fill="#831843"
                       >
                         {st.label}
@@ -1135,7 +1137,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         stroke={isSel ? '#38bdf8' : STATUS_COLORS[furn.status]}
                         strokeWidth={isSel ? 2.5 : 1.5}
                       />
-                      <text y={3} textAnchor="middle" fontSize={8} fontWeight={600} fill="#e9d5ff">
+                      <text y={3} textAnchor="middle" fontFamily="var(--font-body)" fontSize={8} fontWeight={600} fill="#e9d5ff">
                         {furn.label.slice(0, 12)}
                       </text>
                     </g>
@@ -1210,7 +1212,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         stroke={isSel ? '#ffffff' : STATUS_COLORS[op.status]}
                         strokeWidth={isSel ? 2.5 : 1.5}
                       />
-                      <text y={3} textAnchor="middle" fontSize={8} fontWeight={700} fill="#0f172a">
+                      <text y={3} textAnchor="middle" fontFamily="var(--font-mono)" fontSize={8} fontWeight={500} fill="#0f172a">
                         {op.kind === 'door' ? 'D' : 'W'}
                       </text>
                     </g>
@@ -1279,8 +1281,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                       <text
                         y={3}
                         textAnchor="middle"
+                        fontFamily="var(--font-mono)"
                         fontSize={8}
-                        fontWeight={800}
+                        fontWeight={500}
                         fill="#0f172a"
                       >
                         {sym.status === 'uncertain' ? '?' : sym.symbolCode.slice(0, 3)}
@@ -1318,8 +1321,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                           x={((dim.x1 + dim.x2) / 2) * vbW}
                           y={((dim.y1 + dim.y2) / 2) * vbH - 5}
                           textAnchor="middle"
+                          fontFamily="var(--font-mono)"
                           fontSize={10}
-                          fontWeight={700}
+                          fontWeight={500}
                           fill={isExact ? '#0e7490' : '#b45309'}
                           stroke="#ffffff"
                           strokeWidth={2.5}
@@ -1360,6 +1364,7 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                           key={lbl.id}
                           x={x}
                           y={y}
+                          fontFamily="var(--font-body)"
                           fontSize={11}
                           fontWeight={600}
                           fill={isSel ? '#0284c7' : '#334155'}
@@ -1431,8 +1436,9 @@ export const DrawingReviewCanvas: React.FC<DrawingReviewCanvasProps> = ({
                         x={((calPointA.x + pointerHover.x) / 2) * vbW}
                         y={((calPointA.y + pointerHover.y) / 2) * vbH - 8}
                         textAnchor="middle"
+                        fontFamily="var(--font-mono)"
                         fontSize={11}
-                        fontWeight={700}
+                        fontWeight={500}
                         fill="#0284c7"
                         stroke="#ffffff"
                         strokeWidth={3}

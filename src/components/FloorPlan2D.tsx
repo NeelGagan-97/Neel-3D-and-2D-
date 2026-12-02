@@ -2132,7 +2132,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 x={18}
                 y={26}
                 fill="#4E6B94"
-                fontFamily="Red Hat Mono, monospace"
+                fontFamily="var(--font-mono)"
                 fontSize="10"
                 fontWeight="600"
               >
@@ -2206,7 +2206,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                       y={uy + uh / 2}
                       textAnchor="middle"
                       fill="#64748B"
-                      fontFamily="Red Hat Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fontSize="8"
                     >
                       {formatFloorLabel(activeFloor - 1)}: {ur.name}
@@ -2225,7 +2225,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 y={PAD + planH / 2 - 8}
                 textAnchor="middle"
                 fill="#7A8CA8"
-                fontFamily="Instrument Sans, sans-serif"
+                fontFamily="var(--font-body)"
                 fontSize="13"
                 fontWeight="600"
               >
@@ -2238,7 +2238,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 y={PAD + planH / 2 + 12}
                 textAnchor="middle"
                 fill="#4E6280"
-                fontFamily="Red Hat Mono, monospace"
+                fontFamily="var(--font-mono)"
                 fontSize="10"
               >
                 SITE BOUNDARY: {siteLenLabel} × {siteWidLabel} ({formatArea(lengthM * widthM, units)})
@@ -2249,7 +2249,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
           {/* 4-Side Site Measurement Annotations (hidden when isolated inside a 2D area) */}
           {!previewOnly && !effectiveArea2D && (
-            <g fontFamily="Red Hat Mono, monospace" fontSize="10.5">
+            <g fontFamily="var(--font-mono)" fontSize="10.5">
               {/* TOP Dimension */}
               <line x1={PAD} y1={PAD - 24} x2={PAD + planW} y2={PAD - 24} stroke="#00A8FF" strokeWidth="1" strokeDasharray="3,3" />
               <line x1={PAD} y1={PAD - 30} x2={PAD} y2={PAD - 18} stroke="#00A8FF" strokeWidth="1.2" />
@@ -2311,7 +2311,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   y={PAD + 14}
                   textAnchor="end"
                   fill={floorBounds.exceedsSite ? '#FDBA74' : '#7DD3FC'}
-                  fontFamily="Red Hat Mono, monospace"
+                  fontFamily="var(--font-mono)"
                   fontSize="9.5"
                 >
                   FLOOR BOUNDARY: {formatLength(floorBounds.lengthM, units, 1)} × {formatLength(floorBounds.widthM, units, 1)}
@@ -2466,7 +2466,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   textAnchor="middle"
                   dominantBaseline="middle"
                   fill={isInvalidDraft ? '#FFE2B3' : '#F5F7FA'}
-                  fontFamily="Instrument Sans, sans-serif"
+                  fontFamily="var(--font-body)"
                   fontSize={previewOnly ? 8.5 : Math.min(12, Math.max(8.5, rw / 11))}
                   fontWeight="600"
                   pointerEvents="none"
@@ -2482,7 +2482,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                       textAnchor="middle"
                       dominantBaseline="middle"
                       fill="#7DD3FC"
-                      fontFamily="Red Hat Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fontSize="9.5"
                       pointerEvents="none"
                     >
@@ -2495,7 +2495,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                         textAnchor="middle"
                         dominantBaseline="middle"
                         fill="#94A3B8"
-                        fontFamily="Red Hat Mono, monospace"
+                        fontFamily="var(--font-mono)"
                         fontSize="8.5"
                         pointerEvents="none"
                       >
@@ -2655,7 +2655,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     textAnchor="middle"
                     dominantBaseline="middle"
                     fill={isActiveFindFurn ? '#FFE2B3' : isSelFurn ? '#E0F4FF' : '#94A3B8'}
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="7.5"
                     pointerEvents="none"
                   >
@@ -2878,7 +2878,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y="3"
                     textAnchor="middle"
                     fill="#E0F4FF"
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="10"
                   >
                     {formatLength(
@@ -3060,7 +3060,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y={(y1 + y2) / 2 - 7}
                     textAnchor="middle"
                     fill="#FFE2B3"
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="9"
                   >
                     {formatLength(lenM, units, 1)}
@@ -3212,7 +3212,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y={-6}
                     textAnchor="middle"
                     fill={isSelStair ? '#E0F4FF' : '#CBD5E1'}
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="8.5"
                     pointerEvents="none"
                   >
@@ -3440,7 +3440,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                       y="2.5"
                       textAnchor="middle"
                       fill="#E0F4FF"
-                      fontFamily="Red Hat Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fontSize="8.2"
                     >
                       {isSelWire
@@ -3753,7 +3753,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y="1.5"
                     textAnchor="middle"
                     fill="#E0F4FF"
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="8.2"
                   >
                     {metrics.lastSegmentLengthM.toFixed(2)}m ∠{metrics.lastSegmentAngleDeg.toFixed(0)}° · Click point to connect or canvas to bend · Esc cancel
@@ -3964,7 +3964,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                                   ? '#FFE2B3'
                                   : '#C5CDD8'
                     }
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize={isSelected || isActiveFind ? '9.5' : '8.5'}
                     fontWeight={isSelected || isActiveFind || pt.category === 'Distribution' ? '700' : '500'}
                     pointerEvents="none"
@@ -4014,7 +4014,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                             y={cy + 3}
                             textAnchor="middle"
                             fill="#E2E8F0"
-                            fontFamily="Red Hat Mono, monospace"
+                            fontFamily="var(--font-mono)"
                             fontSize="7.5"
                           >
                             {col.label}
@@ -4073,7 +4073,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                         y={ly}
                         textAnchor="middle"
                         fill={lbl.kind === 'room-label' ? '#E2E8F0' : '#94A3B8'}
-                        fontFamily="Red Hat Mono, monospace"
+                        fontFamily="var(--font-mono)"
                         fontSize={lbl.kind === 'room-label' ? '8.5' : '7.5'}
                         fontWeight={lbl.kind === 'room-label' ? '600' : '400'}
                       >
@@ -4128,7 +4128,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y="-3"
                     textAnchor="middle"
                     fill="#E0F4FF"
-                    fontFamily="Instrument Sans, sans-serif"
+                    fontFamily="var(--font-body)"
                     fontSize="9.5"
                     fontWeight="600"
                   >
@@ -4139,7 +4139,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y="9"
                     textAnchor="middle"
                     fill="#7DD3FC"
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="8"
                   >
                     {formatLength(effectiveSelectedArea2D.bounds.width, units, 1)} ×{' '}
@@ -4203,7 +4203,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                       y="2.5"
                       textAnchor="middle"
                       fill="#E0F4FF"
-                      fontFamily="Red Hat Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fontSize="7.8"
                     >
                       {formatLength(edgeLenM, units, 1)}
@@ -4221,7 +4221,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y="-4"
                     textAnchor="middle"
                     fill="#F5F7FA"
-                    fontFamily="Instrument Sans, sans-serif"
+                    fontFamily="var(--font-body)"
                     fontSize="10.5"
                     fontWeight="600"
                   >
@@ -4232,7 +4232,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     y="10"
                     textAnchor="middle"
                     fill="#7DD3FC"
-                    fontFamily="Red Hat Mono, monospace"
+                    fontFamily="var(--font-mono)"
                     fontSize="8.5"
                   >
                     {formatLength(effectiveArea2D.bounds.width, units, 1)} ×{' '}
@@ -4273,7 +4273,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 y={PAD + 21}
                 textAnchor="middle"
                 fill="#00A8FF"
-                fontFamily="Red Hat Mono, monospace"
+                fontFamily="var(--font-mono)"
                 fontSize="9.5"
                 fontWeight="600"
               >

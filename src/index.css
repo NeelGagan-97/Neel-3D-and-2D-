@@ -55,75 +55,81 @@
   --spacing-page-margin: 24px;
 
   /* Font Families */
-  --font-display: "Red Hat Text", sans-serif;
-  --font-headline: "Red Hat Text", sans-serif;
-  --font-title: "Instrument Sans", sans-serif;
-  --font-body: "Instrument Sans", sans-serif;
-  --font-label: "Instrument Sans", sans-serif;
-  --font-mono: "Red Hat Mono", monospace;
+  --font-display: "Space Grotesk", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-headline: "Space Grotesk", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-title: "Space Grotesk", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-label: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Typography Scale */
   --text-display-lg: 48px;
   --text-display-lg--line-height: 54px;
-  --text-display-lg--letter-spacing: -0.5px;
+  --text-display-lg--letter-spacing: -0.025em;
   --text-display-lg--font-weight: 700;
 
   --text-display-lg-mobile: 32px;
   --text-display-lg-mobile--line-height: 38px;
-  --text-display-lg-mobile--letter-spacing: -0.25px;
+  --text-display-lg-mobile--letter-spacing: -0.02em;
   --text-display-lg-mobile--font-weight: 700;
 
   --text-headline-lg: 36px;
   --text-headline-lg--line-height: 44px;
-  --text-headline-lg--letter-spacing: -0.25px;
+  --text-headline-lg--letter-spacing: -0.02em;
   --text-headline-lg--font-weight: 700;
 
   --text-headline-lg-mobile: 26px;
   --text-headline-lg-mobile--line-height: 32px;
-  --text-headline-lg-mobile--letter-spacing: -0.25px;
+  --text-headline-lg-mobile--letter-spacing: -0.015em;
   --text-headline-lg-mobile--font-weight: 700;
 
   --text-headline-md: 24px;
   --text-headline-md--line-height: 30px;
+  --text-headline-md--letter-spacing: -0.015em;
   --text-headline-md--font-weight: 600;
 
   --text-headline-sm: 18px;
   --text-headline-sm--line-height: 24px;
+  --text-headline-sm--letter-spacing: -0.01em;
   --text-headline-sm--font-weight: 600;
 
   --text-title-md: 16px;
   --text-title-md--line-height: 22px;
+  --text-title-md--letter-spacing: -0.01em;
   --text-title-md--font-weight: 600;
 
   --text-title-sm: 14px;
   --text-title-sm--line-height: 20px;
+  --text-title-sm--letter-spacing: -0.005em;
   --text-title-sm--font-weight: 600;
 
   --text-body-lg: 16px;
-  --text-body-lg--line-height: 24px;
+  --text-body-lg--line-height: 25px;
+  --text-body-lg--letter-spacing: -0.005em;
   --text-body-lg--font-weight: 400;
 
   --text-body-md: 14px;
-  --text-body-md--line-height: 20px;
+  --text-body-md--line-height: 21px;
   --text-body-md--font-weight: 400;
 
   --text-body-sm: 12px;
-  --text-body-sm--line-height: 16px;
+  --text-body-sm--line-height: 17px;
   --text-body-sm--font-weight: 400;
 
   --text-label-lg: 14px;
   --text-label-lg--line-height: 20px;
-  --text-label-lg--letter-spacing: 0.25px;
+  --text-label-lg--letter-spacing: 0.01em;
   --text-label-lg--font-weight: 600;
 
   --text-label-md: 12px;
   --text-label-md--line-height: 16px;
-  --text-label-md--letter-spacing: 0.25px;
+  --text-label-md--letter-spacing: 0.015em;
   --text-label-md--font-weight: 600;
 
   --text-label-sm: 11px;
   --text-label-sm--line-height: 14px;
-  --text-label-sm--letter-spacing: 0.5px;
+  --text-label-sm--letter-spacing: 0.03em;
   --text-label-sm--font-weight: 600;
 
   --text-mono-md: 13px;
@@ -138,6 +144,44 @@
   --transition-duration-state-change: 100ms;
   --transition-duration-panel-toggle: 150ms;
   --transition-duration-viewport-transition: 250ms;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-family: var(--font-body);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-headline);
+    letter-spacing: -0.015em;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  optgroup {
+    font-family: inherit;
+  }
+
+  code,
+  kbd,
+  samp,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 .material-symbols-outlined {

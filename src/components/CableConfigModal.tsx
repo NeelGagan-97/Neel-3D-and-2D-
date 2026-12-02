@@ -198,7 +198,7 @@ export const CableConfigModal: React.FC<CableConfigModalProps> = ({
             <div className="flex flex-col">
               <h2
                 id="cable-config-modal-title"
-                className="font-label text-label-md text-on-surface uppercase tracking-wider"
+                className="font-headline text-label-md text-on-surface uppercase tracking-wider"
               >
                 Cable Configuration — Route Cable
               </h2>

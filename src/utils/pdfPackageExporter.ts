@@ -277,7 +277,7 @@ function drawAlignedTable(
     // Header row
     ctx.fillStyle = headerFill;
     ctx.fillRect(rect.x, y, rect.w, headerH);
-    ctx.font = `700 ${fontSize}px sans-serif`;
+    ctx.font = `700 ${fontSize}px "Inter", sans-serif`;
     ctx.fillStyle = headerText;
     ctx.textBaseline = 'middle';
     columns.forEach((col, i) => {
@@ -309,7 +309,7 @@ function drawAlignedTable(
       ctx.lineTo(rect.x + rect.w, y + rowH);
       ctx.stroke();
 
-      ctx.font = `${row.style?.bold ? '700' : '500'} ${fontSize}px sans-serif`;
+      ctx.font = `${row.style?.bold ? '700' : '500'} ${fontSize}px "Inter", sans-serif`;
       ctx.fillStyle = row.style?.textColor ?? '#1E293B';
       ctx.textBaseline = 'middle';
 
@@ -419,54 +419,54 @@ export function drawTitleBlockAndFrame(
 
   // Col 1: Brand + Ref
   ctx.fillStyle = '#0F172A';
-  ctx.font = `bold ${fLarge}px sans-serif`;
+  ctx.font = `bold ${fLarge}px "Inter", sans-serif`;
   ctx.fillText(truncateText(ctx, 'BLUE SPACE CAD', col1W - padX * 2), x1 + padX, tbY + Math.round(tbInnerH * 0.28));
   ctx.fillStyle = '#0284C7';
-  ctx.font = `bold ${fSmall}px sans-serif`;
+  ctx.font = `bold ${fSmall}px "Inter", sans-serif`;
   ctx.fillText(truncateText(ctx, 'ARCHITECTURAL & ELECTRICAL SUITE', col1W - padX * 2), x1 + padX, tbY + Math.round(tbInnerH * 0.5));
   ctx.fillStyle = '#475569';
-  ctx.font = `${fSmall}px monospace`;
+  ctx.font = `${fSmall}px "JetBrains Mono", monospace`;
   ctx.fillText(truncateText(ctx, `REF: ${meta.refCode}`, col1W - padX * 2), x1 + padX, tbY + Math.round(tbInnerH * 0.72));
   ctx.fillText(truncateText(ctx, `TYPE: ${meta.buildingTypeLabel}`, col1W - padX * 2), x1 + padX, tbY + Math.round(tbInnerH * 0.9));
 
   // Col 2: Project + Sheet Title
   ctx.fillStyle = '#475569';
-  ctx.font = `bold ${fTiny}px sans-serif`;
+  ctx.font = `bold ${fTiny}px "Inter", sans-serif`;
   ctx.fillText('PROJECT NAME', x2 + padX, tbY + Math.round(tbInnerH * 0.2));
   ctx.fillStyle = '#0F172A';
-  ctx.font = `bold ${fLarge}px sans-serif`;
+  ctx.font = `bold ${fLarge}px "Inter", sans-serif`;
   ctx.fillText(truncateText(ctx, meta.projectName, col2W - padX * 2), x2 + padX, tbY + Math.round(tbInnerH * 0.44));
   ctx.fillStyle = '#475569';
-  ctx.font = `bold ${fTiny}px sans-serif`;
+  ctx.font = `bold ${fTiny}px "Inter", sans-serif`;
   ctx.fillText('DRAWING TITLE', x2 + padX, tbY + Math.round(tbInnerH * 0.64));
   ctx.fillStyle = '#0369A1';
-  ctx.font = `bold ${fMed}px sans-serif`;
+  ctx.font = `bold ${fMed}px "Inter", sans-serif`;
   const titleLine = `${meta.sheetTitle}${meta.floorLabel ? ` — ${meta.floorLabel}` : ''}`;
   ctx.fillText(truncateText(ctx, titleLine, col2W - padX * 2), x2 + padX, tbY + Math.round(tbInnerH * 0.86));
 
   // Col 3: Scale / Units / Date
   ctx.fillStyle = '#475569';
-  ctx.font = `bold ${fTiny}px sans-serif`;
+  ctx.font = `bold ${fTiny}px "Inter", sans-serif`;
   ctx.fillText('SCALE / UNITS', x3 + padX, tbY + Math.round(tbInnerH * 0.2));
   ctx.fillStyle = '#0F172A';
-  ctx.font = `bold ${fMed}px monospace`;
+  ctx.font = `bold ${fMed}px "JetBrains Mono", monospace`;
   ctx.fillText(truncateText(ctx, `${meta.scaleLabel} | ${meta.units}`, col3W - padX * 2), x3 + padX, tbY + Math.round(tbInnerH * 0.44));
   ctx.fillStyle = '#475569';
-  ctx.font = `bold ${fTiny}px sans-serif`;
+  ctx.font = `bold ${fTiny}px "Inter", sans-serif`;
   ctx.fillText('ISSUE DATE', x3 + padX, tbY + Math.round(tbInnerH * 0.64));
   ctx.fillStyle = '#0F172A';
-  ctx.font = `${fSmall}px monospace`;
+  ctx.font = `${fSmall}px "JetBrains Mono", monospace`;
   ctx.fillText(truncateText(ctx, meta.dateStr, col3W - padX * 2), x3 + padX, tbY + Math.round(tbInnerH * 0.86));
 
   // Col 4: Sheet No & Page
   ctx.fillStyle = '#475569';
-  ctx.font = `bold ${fTiny}px sans-serif`;
+  ctx.font = `bold ${fTiny}px "Inter", sans-serif`;
   ctx.fillText('SHEET NO.', x4 + padX, tbY + Math.round(tbInnerH * 0.2));
   ctx.fillStyle = '#0F172A';
-  ctx.font = `bold ${fSheet}px monospace`;
+  ctx.font = `bold ${fSheet}px "JetBrains Mono", monospace`;
   ctx.fillText(truncateText(ctx, meta.sheetNo, col4W - padX * 1.6), x4 + padX, tbY + Math.round(tbInnerH * 0.56));
   ctx.fillStyle = '#475569';
-  ctx.font = `bold ${fSmall}px monospace`;
+  ctx.font = `bold ${fSmall}px "JetBrains Mono", monospace`;
   ctx.fillText(
     truncateText(ctx, `PAGE ${meta.pageIndex} / ${meta.pageTotal}`, col4W - padX * 1.6),
     x4 + padX,
@@ -507,7 +507,7 @@ function drawNorthArrow(ctx: CanvasRenderingContext2D, cx: number, cy: number, r
   ctx.stroke();
 
   ctx.fillStyle = '#0F172A';
-  ctx.font = 'bold 11px sans-serif';
+  ctx.font = 'bold 11px "Inter", sans-serif';
   ctx.textAlign = 'center';
   ctx.fillText('N', 0, -radius - 5);
   ctx.restore();
@@ -539,7 +539,7 @@ function drawGraphicScaleBar(
   ctx.strokeRect(x, y, barPx, 6);
 
   ctx.fillStyle = '#334155';
-  ctx.font = 'bold 10px monospace';
+  ctx.font = 'bold 10px "JetBrains Mono", monospace';
   ctx.textAlign = 'left';
   ctx.fillText('0', x, y - 4);
   ctx.textAlign = 'center';
@@ -733,7 +733,7 @@ export function drawPlanOnContext(
       ctx.lineWidth = 1.4;
       ctx.strokeRect(rect.x + 12, rect.y + 8, bannerW, bannerH);
       ctx.fillStyle = '#B91C1C';
-      ctx.font = `bold ${Math.round(11 * pScale)}px sans-serif`;
+      ctx.font = `bold ${Math.round(11 * pScale)}px "Inter", sans-serif`;
       ctx.fillText(
         truncateText(
           ctx,
@@ -812,17 +812,17 @@ export function drawPlanOnContext(
 
         ctx.textAlign = 'center';
         ctx.fillStyle = isOutOfBounds ? '#991B1B' : mode === 'wiring' ? '#64748B' : '#0F172A';
-        ctx.font = `700 ${nameSize}px sans-serif`;
+        ctx.font = `700 ${nameSize}px "Inter", sans-serif`;
         const titleTxt = truncateText(ctx, rm.name.toUpperCase(), maxLabelW);
 
         if (rh >= 56 * pScale) {
           ctx.fillText(titleTxt, cx, cy - subSize * 0.78);
           ctx.fillStyle = mode === 'wiring' ? '#94A3B8' : '#475569';
-          ctx.font = `500 ${subSize}px monospace`;
+          ctx.font = `500 ${subSize}px "JetBrains Mono", monospace`;
           const dimStr = `${formatLength(rm.width, units, 1)} × ${formatLength(rm.height, units, 1)}`;
           ctx.fillText(truncateText(ctx, dimStr, maxLabelW), cx, cy + subSize * 0.55);
           ctx.fillStyle = mode === 'wiring' ? '#94A3B8' : '#64748B';
-          ctx.font = `500 ${Math.max(8, subSize - 1)}px monospace`;
+          ctx.font = `500 ${Math.max(8, subSize - 1)}px "JetBrains Mono", monospace`;
           ctx.fillText(
             truncateText(ctx, formatArea(rm.width * rm.height, units), maxLabelW),
             cx,
@@ -831,7 +831,7 @@ export function drawPlanOnContext(
         } else if (rh >= 40) {
           ctx.fillText(titleTxt, cx, cy - 2);
           ctx.fillStyle = mode === 'wiring' ? '#94A3B8' : '#475569';
-          ctx.font = `500 ${subSize}px monospace`;
+          ctx.font = `500 ${subSize}px "JetBrains Mono", monospace`;
           const dimStr = `${formatLength(rm.width, units, 1)} × ${formatLength(rm.height, units, 1)}`;
           ctx.fillText(truncateText(ctx, dimStr, maxLabelW), cx, cy + subSize + 1);
         } else {
@@ -884,7 +884,7 @@ export function drawPlanOnContext(
         ctx.stroke();
       }
       ctx.fillStyle = '#0F172A';
-      ctx.font = `bold ${Math.round(9.5 * pScale)}px monospace`;
+      ctx.font = `bold ${Math.round(9.5 * pScale)}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.fillText(`UP F${st.fromFloor}→F${st.toFloor}`, 0, 3);
       ctx.restore();
@@ -971,7 +971,7 @@ export function drawPlanOnContext(
       const dimOffset = Math.round(24 * pScale);
       const topY = Math.max(topBannerBottom + Math.round(18 * pScale), ty(0) - dimOffset);
       const leftX = Math.max(rect.x + Math.round(36 * pScale), tx(0) - dimOffset);
-      const dimFont = `bold ${Math.round(11 * pScale)}px monospace`;
+      const dimFont = `bold ${Math.round(11 * pScale)}px "JetBrains Mono", monospace`;
 
       ctx.strokeStyle = '#0369A1';
       ctx.fillStyle = '#0369A1';
@@ -1081,7 +1081,7 @@ export function drawPlanOnContext(
         const my = (ty(pts[midIdx].y) + ty(pts[midIdx + 1].y)) / 2;
         const tag = `${w.code}${w.cableSizeSqMm ? ` ${w.cableSizeSqMm}mm²` : ''} ${lenM.toFixed(1)}m`;
         const wFontSize = Math.round(9.5 * pScale);
-        ctx.font = `bold ${wFontSize}px monospace`;
+        ctx.font = `bold ${wFontSize}px "JetBrains Mono", monospace`;
         const tw = ctx.measureText(tag).width + 8;
         const th = Math.round(14 * pScale);
         const box: Rect = { x: mx - tw / 2, y: my - th / 2, w: tw, h: th };
@@ -1120,7 +1120,7 @@ export function drawPlanOnContext(
           ctx.lineWidth = 1.4;
           ctx.strokeRect(stripX, stripY, stripW, stripH);
           ctx.fillStyle = '#92400E';
-          ctx.font = `bold ${Math.round(10.5 * pScale)}px monospace`;
+          ctx.font = `bold ${Math.round(10.5 * pScale)}px "JetBrains Mono", monospace`;
           ctx.fillText(
             truncateText(
               ctx,
@@ -1137,7 +1137,7 @@ export function drawPlanOnContext(
           ctx.lineWidth = 1.2;
           ctx.strokeRect(stripX, stripY, stripW, stripH);
           ctx.fillStyle = '#0F172A';
-          ctx.font = `bold ${Math.round(10.5 * pScale)}px monospace`;
+          ctx.font = `bold ${Math.round(10.5 * pScale)}px "JetBrains Mono", monospace`;
           ctx.fillText(
             truncateText(
               ctx,
@@ -1210,7 +1210,7 @@ export function drawPlanOnContext(
 
         // Collision-reduced point code label
         const lblFontSize = Math.round(9.5 * pScale);
-        ctx.font = `bold ${lblFontSize}px monospace`;
+        ctx.font = `bold ${lblFontSize}px "JetBrains Mono", monospace`;
         const tw = ctx.measureText(pt.code).width + 6;
         const th = Math.round(13 * pScale);
         const offsets = [
@@ -1414,7 +1414,7 @@ export function drawIsometricProjection(
     ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
 
     ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 14px sans-serif';
+    ctx.font = 'bold 14px "Inter", sans-serif';
     ctx.fillText(
       truncateText(ctx, '3D ISOMETRIC BUILDING PROJECTION (MULTI-STOREY & ROUTING)', rect.w - 28),
       rect.x + 14,
@@ -1571,10 +1571,10 @@ export function drawIsometricProjection(
       ctx.setLineDash([]);
 
       ctx.fillStyle = '#0369A1';
-      ctx.font = 'bold 11px sans-serif';
+      ctx.font = 'bold 11px "Inter", sans-serif';
       ctx.fillText(truncateText(ctx, c.name, fit.labelBox.w - 6), fit.labelBox.x + 2, clampedY - 2);
       ctx.fillStyle = '#475569';
-      ctx.font = '10px monospace';
+      ctx.font = '10px "JetBrains Mono", monospace';
       ctx.fillText(
         truncateText(ctx, `EL ${c.elev}`, fit.labelBox.w - 6),
         fit.labelBox.x + 2,
@@ -1678,7 +1678,7 @@ export function drawElevationPanel(
       right: 'RIGHT ELEVATION (EAST)',
     };
     ctx.fillStyle = '#0F172A';
-    ctx.font = `bold ${Math.round(13 * pScale)}px sans-serif`;
+    ctx.font = `bold ${Math.round(13 * pScale)}px "Inter", sans-serif`;
     ctx.fillText(truncateText(ctx, sideTitles[side], rect.w - 24), rect.x + 14, rect.y + Math.round(24 * pScale));
 
     // Ground grade line
@@ -1781,7 +1781,7 @@ export function drawElevationPanel(
       ctx.setLineDash([]);
 
       ctx.fillStyle = '#334155';
-      ctx.font = `bold ${Math.round(10 * pScale)}px monospace`;
+      ctx.font = `bold ${Math.round(10 * pScale)}px "JetBrains Mono", monospace`;
       const datumTxt = `${fc.name} (${fc.elevationM >= 0 ? '+' : ''}${formatLength(fc.elevationM, units, 1)})`;
       ctx.fillText(truncateText(ctx, datumTxt, datumMaxW), rightDatumX + 5, yBottom + 3);
     });
@@ -1798,14 +1798,14 @@ export function drawElevationPanel(
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#DC2626';
-      ctx.font = `bold ${Math.round(9.5 * pScale)}px monospace`;
+      ctx.font = `bold ${Math.round(9.5 * pScale)}px "JetBrains Mono", monospace`;
       ctx.fillText(`SITE (${formatLength(siteSpanM, units, 1)})`, siteLimitX + 4, zy(maxElevM) + 6);
     }
 
     // Roof top elevation datum
     const roofY = zy(maxElevM);
     ctx.fillStyle = '#0F172A';
-    ctx.font = `bold ${Math.round(10 * pScale)}px monospace`;
+    ctx.font = `bold ${Math.round(10 * pScale)}px "JetBrains Mono", monospace`;
     ctx.fillText(
       truncateText(ctx, `ROOF (+${formatLength(maxElevM, units, 1)})`, datumMaxW),
       rightDatumX + 5,
@@ -1828,7 +1828,7 @@ export function drawElevationPanel(
     ctx.save();
     ctx.translate(dimX - 8, (zy(minElevM) + roofY) / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = `bold ${Math.round(10.5 * pScale)}px monospace`;
+    ctx.font = `bold ${Math.round(10.5 * pScale)}px "JetBrains Mono", monospace`;
     ctx.textAlign = 'center';
     ctx.fillText(`H: ${formatLength(maxElevM - minElevM, units, 1)}`, 0, 0);
     ctx.restore();
@@ -1843,7 +1843,7 @@ export function drawElevationPanel(
     ctx.moveTo(baseX + drawW, dimY - 4);
     ctx.lineTo(baseX + drawW, dimY + 4);
     ctx.stroke();
-    ctx.font = `bold ${Math.round(11 * pScale)}px monospace`;
+    ctx.font = `bold ${Math.round(11 * pScale)}px "JetBrains Mono", monospace`;
     ctx.textAlign = 'center';
     const widthLbl =
       wallWidthM > siteSpanM + 0.05
@@ -1873,13 +1873,13 @@ function drawCoverSheet(
     ctx.fillStyle = '#0F172A';
     ctx.fillRect(rect.x, rect.y, rect.w, bannerH);
     ctx.fillStyle = '#38BDF8';
-    ctx.font = `bold ${Math.round(13 * ui)}px monospace`;
+    ctx.font = `bold ${Math.round(13 * ui)}px "JetBrains Mono", monospace`;
     ctx.fillText('ARCHITECTURAL & ELECTRICAL ENGINEERING DRAWING PACKAGE', rect.x + Math.round(22 * ui), rect.y + Math.round(30 * ui));
     ctx.fillStyle = '#FFFFFF';
-    ctx.font = `bold ${Math.round(29 * ui)}px sans-serif`;
+    ctx.font = `700 ${Math.round(29 * ui)}px "Space Grotesk", "Inter", sans-serif`;
     ctx.fillText(truncateText(ctx, project.name, rect.w - Math.round(44 * ui)), rect.x + Math.round(22 * ui), rect.y + Math.round(70 * ui));
     ctx.fillStyle = '#CBD5E1';
-    ctx.font = `${Math.round(13 * ui)}px monospace`;
+    ctx.font = `${Math.round(13 * ui)}px "JetBrains Mono", monospace`;
     const subBanner = `REF: ${project.refCode}  |  ${project.projectType ?? 'Residential'}  |  ${buildingTypeLabel} (${reconciled.floorRows.length} Floor${reconciled.floorRows.length === 1 ? '' : 's'})  |  Units: ${units.toUpperCase()}`;
     ctx.fillText(truncateText(ctx, subBanner, rect.w - Math.round(44 * ui)), rect.x + Math.round(22 * ui), rect.y + Math.round(96 * ui));
 
@@ -1924,13 +1924,13 @@ function drawCoverSheet(
       ctx.lineWidth = 1.2;
       ctx.strokeRect(kx, kpiY, kpiW, kpiH);
       ctx.fillStyle = '#64748B';
-      ctx.font = `bold ${Math.round(10.5 * ui)}px sans-serif`;
+      ctx.font = `bold ${Math.round(10.5 * ui)}px "Inter", sans-serif`;
       ctx.fillText(truncateText(ctx, k.label, kpiW - 20), kx + 12, kpiY + Math.round(22 * ui));
       ctx.fillStyle = '#0F172A';
-      ctx.font = `bold ${Math.round(17.5 * ui)}px monospace`;
+      ctx.font = `bold ${Math.round(17.5 * ui)}px "JetBrains Mono", monospace`;
       ctx.fillText(truncateText(ctx, k.val, kpiW - 20), kx + 12, kpiY + Math.round(52 * ui));
       ctx.fillStyle = '#475569';
-      ctx.font = `${Math.round(10.5 * ui)}px sans-serif`;
+      ctx.font = `${Math.round(10.5 * ui)}px "Inter", sans-serif`;
       ctx.fillText(truncateText(ctx, k.sub, kpiW - 20), kx + 12, kpiY + Math.round(74 * ui));
     });
 
@@ -1943,7 +1943,7 @@ function drawCoverSheet(
     ctx.lineWidth = 1.1;
     ctx.strokeRect(rect.x, ribbonY, rect.w, ribbonH);
     ctx.fillStyle = '#0C4A6E';
-    ctx.font = `bold ${Math.round(11 * ui)}px monospace`;
+    ctx.font = `bold ${Math.round(11 * ui)}px "JetBrains Mono", monospace`;
     const areaSummaryLine = `AREA RECONCILIATION  |  Site Area: ${formatArea(reconciled.siteFootprintAreaSqM, units)}  |  Building Footprint: ${formatArea(reconciled.buildingFootprintAreaSqM, units)}  |  Gross Floor Footprints: ${formatArea(reconciled.totalFloorFootprintAreaSqM, units)}  |  Total Room Built-Up: ${formatArea(reconciled.totalBuiltUpAreaSqM, units)}  |  Open/Void: ${formatArea(reconciled.totalExcludedOpenAreaSqM, units)}  |  Geom Span: ${formatLength(reconciled.actualGeometrySpanXM, units, 1)} × ${formatLength(reconciled.actualGeometrySpanYM, units, 1)}`;
     ctx.fillText(truncateText(ctx, areaSummaryLine, rect.w - 24), rect.x + 12, ribbonY + Math.round(ribbonH * 0.65));
 
@@ -1965,7 +1965,7 @@ function drawCoverSheet(
           h: availH,
         };
 
-    const hdrFont = `bold ${Math.round(13.5 * ui)}px sans-serif`;
+    const hdrFont = `bold ${Math.round(13.5 * ui)}px "Inter", sans-serif`;
     const tblFont = Math.round(11.5 * ui);
     const tblRowH = Math.round(26 * ui);
     const tblHdrH = Math.round(30 * ui);
@@ -2072,12 +2072,12 @@ function drawDbAndScheduleSheet(
     ctx.lineWidth = 1.6;
     ctx.strokeRect(rect.x, cursorY, halfW, cardH);
     ctx.fillStyle = '#92400E';
-    ctx.font = `bold ${Math.round(13.5 * ui)}px sans-serif`;
+    ctx.font = `bold ${Math.round(13.5 * ui)}px "Inter", sans-serif`;
     ctx.fillText('DISTRIBUTION BOARD SCHEDULE (DB)', rect.x + 14, cursorY + Math.round(24 * ui));
 
     if (reconciled.dbPoints.length === 0) {
       ctx.fillStyle = '#B91C1C';
-      ctx.font = `bold ${Math.round(12.5 * ui)}px sans-serif`;
+      ctx.font = `bold ${Math.round(12.5 * ui)}px "Inter", sans-serif`;
       ctx.fillText(
         truncateText(
           ctx,
@@ -2092,7 +2092,7 @@ function drawDbAndScheduleSheet(
       reconciled.dbPoints.slice(0, 2).forEach((db) => {
         const cfg = db.dbConfig;
         ctx.fillStyle = '#0F172A';
-        ctx.font = `bold ${Math.round(12.5 * ui)}px monospace`;
+        ctx.font = `bold ${Math.round(12.5 * ui)}px "JetBrains Mono", monospace`;
         ctx.fillText(
           truncateText(
             ctx,
@@ -2103,7 +2103,7 @@ function drawDbAndScheduleSheet(
           y
         );
         ctx.fillStyle = '#334155';
-        ctx.font = `${Math.round(11.5 * ui)}px monospace`;
+        ctx.font = `${Math.round(11.5 * ui)}px "JetBrains Mono", monospace`;
         ctx.fillText(
           truncateText(
             ctx,
@@ -2134,12 +2134,12 @@ function drawDbAndScheduleSheet(
     ctx.lineWidth = 1.6;
     ctx.strokeRect(rightX, cursorY, halfW, cardH);
     ctx.fillStyle = '#166534';
-    ctx.font = `bold ${Math.round(13.5 * ui)}px sans-serif`;
+    ctx.font = `bold ${Math.round(13.5 * ui)}px "Inter", sans-serif`;
     ctx.fillText('EARTHING / GROUNDING SCHEDULE (PE)', rightX + 14, cursorY + Math.round(24 * ui));
 
     if (reconciled.earthingPoints.length === 0) {
       ctx.fillStyle = '#B91C1C';
-      ctx.font = `bold ${Math.round(12.5 * ui)}px sans-serif`;
+      ctx.font = `bold ${Math.round(12.5 * ui)}px "Inter", sans-serif`;
       ctx.fillText(
         truncateText(
           ctx,
@@ -2154,7 +2154,7 @@ function drawDbAndScheduleSheet(
       reconciled.earthingPoints.slice(0, 2).forEach((ep) => {
         const cfg = ep.earthingConfig;
         ctx.fillStyle = '#0F172A';
-        ctx.font = `bold ${Math.round(12.5 * ui)}px monospace`;
+        ctx.font = `bold ${Math.round(12.5 * ui)}px "JetBrains Mono", monospace`;
         ctx.fillText(
           truncateText(
             ctx,
@@ -2165,7 +2165,7 @@ function drawDbAndScheduleSheet(
           y
         );
         ctx.fillStyle = '#334155';
-        ctx.font = `${Math.round(11.5 * ui)}px monospace`;
+        ctx.font = `${Math.round(11.5 * ui)}px "JetBrains Mono", monospace`;
         ctx.fillText(
           truncateText(
             ctx,
@@ -2192,7 +2192,7 @@ function drawDbAndScheduleSheet(
 
     // Reconciled Circuit Schedule Table
     ctx.fillStyle = '#0F172A';
-    ctx.font = `bold ${Math.round(13.5 * ui)}px sans-serif`;
+    ctx.font = `bold ${Math.round(13.5 * ui)}px "Inter", sans-serif`;
     ctx.fillText(
       'RECONCILED CIRCUIT SCHEDULE, CONFIGURED CABLE SIZES & ROUTED LENGTHS',
       rect.x,
@@ -2259,7 +2259,7 @@ function drawDbAndScheduleSheet(
     const legendY = tableBottom + Math.round(22 * ui);
     if (legendY + Math.round(80 * ui) < rect.y + rect.h) {
       ctx.fillStyle = '#0F172A';
-      ctx.font = `bold ${Math.round(13 * ui)}px sans-serif`;
+      ctx.font = `bold ${Math.round(13 * ui)}px "Inter", sans-serif`;
       ctx.fillText(
         `CONDUCTOR COLOR LEGEND (${wiringCfg.standard}) & ROUTED CABLE SUMMARY`,
         rect.x,
@@ -2286,10 +2286,10 @@ function drawDbAndScheduleSheet(
         ctx.stroke();
 
         ctx.fillStyle = '#0F172A';
-        ctx.font = `bold ${Math.round(11 * ui)}px sans-serif`;
+        ctx.font = `bold ${Math.round(11 * ui)}px "Inter", sans-serif`;
         ctx.fillText(truncateText(ctx, WIRE_CATEGORY_LABELS[cat], cellW - 58), lx + 46, legY + Math.round(23 * ui));
         ctx.fillStyle = '#0369A1';
-        ctx.font = `bold ${Math.round(12 * ui)}px monospace`;
+        ctx.font = `bold ${Math.round(12 * ui)}px "JetBrains Mono", monospace`;
         ctx.fillText(
           `${reconciled.wireLengthByCategory[cat].toFixed(2)} m`,
           lx + 12,
@@ -2300,7 +2300,7 @@ function drawDbAndScheduleSheet(
       const noteY = legY + legH + Math.round(20 * ui);
       if (noteY < rect.y + rect.h - 10) {
         ctx.fillStyle = '#475569';
-        ctx.font = `${Math.round(11 * ui)}px sans-serif`;
+        ctx.font = `${Math.round(11 * ui)}px "Inter", sans-serif`;
         ctx.fillText(
           truncateText(
             ctx,
@@ -2388,7 +2388,7 @@ function drawSummaryAndDiagnosticsSheets(
               h: rect.h,
             };
 
-        const hdrFont = `bold ${Math.round(13.5 * ui)}px sans-serif`;
+        const hdrFont = `bold ${Math.round(13.5 * ui)}px "Inter", sans-serif`;
         const tblFont = Math.round(10.8 * ui);
         const tblRowH = Math.round(25 * ui);
         const tblHdrH = Math.round(29 * ui);
@@ -2484,7 +2484,7 @@ function drawSummaryAndDiagnosticsSheets(
         const flSubY = afterBoqY + Math.round(16 * ui);
         if (flSubY + Math.round(70 * ui) < leftRect.y + leftRect.h) {
           ctx.fillStyle = '#0F172A';
-          ctx.font = `bold ${Math.round(12 * ui)}px sans-serif`;
+          ctx.font = `bold ${Math.round(12 * ui)}px "Inter", sans-serif`;
           ctx.fillText('FLOOR-WISE BOQ SUBTOTALS (RECONCILED WITH EXCEL SHEET 3)', leftRect.x, flSubY + Math.round(12 * ui));
 
           const flBoqList = boq.orphanedFloorBoq
@@ -2632,7 +2632,7 @@ function drawSummaryAndDiagnosticsSheets(
           ctx.lineWidth = 1.3;
           ctx.strokeRect(bx, badgeY, badgeW, badgeH);
           ctx.fillStyle = b.text;
-          ctx.font = `bold ${Math.round(11.5 * ui)}px monospace`;
+          ctx.font = `bold ${Math.round(11.5 * ui)}px "JetBrains Mono", monospace`;
           ctx.textAlign = 'center';
           ctx.fillText(b.label, bx + badgeW / 2, badgeY + Math.round(badgeH * 0.68));
         });
@@ -2659,7 +2659,7 @@ function drawSummaryAndDiagnosticsSheets(
                 ? '#FFFBEB'
                 : '#F8FAFC';
 
-          ctx.font = `${diagFontPx}px sans-serif`;
+          ctx.font = `${diagFontPx}px "Inter", sans-serif`;
           const lines = wrapTextLines(ctx, `[${badge}] ${iss.message}`, rightRect.w - 20).slice(0, 2);
           const boxH = lines.length * lineH + Math.round(10 * ui);
           if (diagY + boxH > maxDiagY) return;
@@ -2679,7 +2679,7 @@ function drawSummaryAndDiagnosticsSheets(
 
         if (remainingIssues.length > 0 && diagY + Math.round(18 * ui) <= maxDiagY) {
           ctx.fillStyle = '#475569';
-          ctx.font = `bold ${Math.round(11 * ui)}px monospace`;
+          ctx.font = `bold ${Math.round(11 * ui)}px "JetBrains Mono", monospace`;
           ctx.fillText(
             `+ ${remainingIssues.length} additional diagnostic item(s) continued on Sheet S-02.`,
             rightRect.x,
@@ -2707,7 +2707,7 @@ function drawSummaryAndDiagnosticsSheets(
 
         withClip(ctx, rect, () => {
           ctx.fillStyle = '#0F172A';
-          ctx.font = `bold ${Math.round(14 * ui)}px sans-serif`;
+          ctx.font = `bold ${Math.round(14 * ui)}px "Inter", sans-serif`;
           ctx.fillText(
             `COMPLETE DIAGNOSTICS LOG — ${reconciled.errorCount} ERROR(S), ${reconciled.warningCount} WARNING(S), ${reconciled.infoCount} INFO`,
             rect.x,
