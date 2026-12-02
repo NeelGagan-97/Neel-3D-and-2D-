@@ -385,7 +385,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         }
       />
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-lg lg:px-gutter-xl py-gutter-2xl flex flex-col gap-gutter-xl">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-gutter-md sm:px-gutter-lg lg:px-gutter-xl py-gutter-2xl flex flex-col gap-gutter-xl">
         {/* Top Header */}
         <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-gutter-lg pb-gutter-lg border-b border-outline-variant">
           <div className="flex flex-col gap-gutter-xs">
@@ -587,19 +587,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {/* Employee Management Table */}
         <section className="bg-surface-container border border-outline-variant rounded-lg overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[1080px]">
+            <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-outline-variant bg-surface-container-low font-label text-label-sm text-on-surface-variant">
-                  <th className="py-gutter-sm px-gutter-md">Full Name</th>
-                  <th className="py-gutter-sm px-gutter-sm">Employee ID</th>
-                  <th className="py-gutter-sm px-gutter-sm">Username</th>
-                  <th className="py-gutter-sm px-gutter-sm">Email</th>
-                  <th className="py-gutter-sm px-gutter-sm">Mobile</th>
-                  <th className="py-gutter-sm px-gutter-sm">Registered</th>
-                  <th className="py-gutter-sm px-gutter-sm">Email Status</th>
-                  <th className="py-gutter-sm px-gutter-sm">Account Status</th>
-                  <th className="py-gutter-sm px-gutter-sm">Role</th>
-                  <th className="py-gutter-sm px-gutter-md text-right">Actions</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Full Name</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Employee ID</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Username</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Email</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Mobile</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Registered</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Email Status</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Account Status</th>
+                  <th className="py-2.5 px-2.5 whitespace-nowrap">Role</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap sticky right-0 z-10 bg-surface-container-low border-l border-outline-variant/60">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-outline-variant text-body-sm">
@@ -628,29 +630,35 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     const isProtectedAdmin = isSelf || emp.role === 'ADMIN';
 
                     return (
-                      <tr key={emp.id} className="hover:bg-surface-container-high/40">
-                        <td className="py-gutter-sm px-gutter-md font-medium text-on-surface whitespace-nowrap">
+                      <tr key={emp.id} className="group hover:bg-surface-container-high/40">
+                        <td className="py-2.5 px-3 font-medium text-on-surface whitespace-nowrap">
                           {emp.full_name}
                           {isSelf && (
-                            <span className="ml-2 font-mono text-mono-sm text-primary">(You)</span>
+                            <span className="ml-1.5 font-mono text-mono-sm text-primary">(You)</span>
                           )}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono tabular-nums text-on-surface whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono text-xs tabular-nums text-on-surface whitespace-nowrap">
                           {emp.employee_id}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono text-on-surface-variant whitespace-nowrap">
+                        <td
+                          title={emp.username}
+                          className="py-2.5 px-2.5 font-mono text-xs text-on-surface-variant whitespace-nowrap max-w-[150px] truncate"
+                        >
                           {emp.username}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono text-on-surface-variant whitespace-nowrap">
+                        <td
+                          title={emp.email}
+                          className="py-2.5 px-2.5 font-mono text-xs text-on-surface-variant whitespace-nowrap max-w-[210px] truncate"
+                        >
                           {emp.email}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono tabular-nums text-on-surface-variant whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono text-xs tabular-nums text-on-surface-variant whitespace-nowrap">
                           {emp.mobile || '—'}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono tabular-nums text-on-surface-variant whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono text-xs tabular-nums text-on-surface-variant whitespace-nowrap">
                           {formatDateTime(emp.created_at)}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono text-mono-sm whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono text-mono-sm whitespace-nowrap">
                           {emp.email_confirmed_at === undefined ? (
                             <span className="text-on-surface-variant">—</span>
                           ) : emp.email_confirmed_at ? (
@@ -660,27 +668,27 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                           )}
                         </td>
                         <td
-                          className={`py-gutter-sm px-gutter-sm font-mono text-mono-sm font-semibold whitespace-nowrap ${statusTextClass(
+                          className={`py-2.5 px-2.5 font-mono text-mono-sm font-semibold whitespace-nowrap ${statusTextClass(
                             emp.account_status
                           )}`}
                         >
                           {emp.account_status}
                         </td>
-                        <td className="py-gutter-sm px-gutter-sm font-mono text-mono-sm text-on-surface whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono text-mono-sm text-on-surface whitespace-nowrap">
                           {emp.role}
                         </td>
-                        <td className="py-gutter-sm px-gutter-md text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap sticky right-0 z-10 bg-surface-container group-hover:bg-surface-container-high border-l border-outline-variant/60">
+                          <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
                             <button
                               type="button"
                               onClick={() => void handleOpenDetails(emp)}
-                              className="px-2.5 py-1 rounded-sm border border-outline text-on-surface-variant hover:text-on-surface hover:border-primary font-label text-label-sm cursor-pointer"
+                              className="inline-flex items-center justify-center h-7 px-2.5 rounded-sm border border-outline text-on-surface-variant hover:text-on-surface hover:border-primary font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                             >
                               Details
                             </button>
 
                             {isProtectedAdmin ? (
-                              <span className="px-2 py-1 font-mono text-mono-sm text-on-surface-variant">
+                              <span className="inline-flex items-center h-7 px-2 font-mono text-mono-sm text-on-surface-variant whitespace-nowrap">
                                 Protected Admin
                               </span>
                             ) : (
@@ -688,9 +696,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(emp)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-primary/50 bg-primary-container/40 text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                  className="inline-flex items-center justify-center gap-1 h-7 px-2.5 rounded-sm border border-primary/60 bg-primary-container/40 text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                                 >
-                                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                                  <span
+                                    className="material-symbols-outlined text-[14px] leading-none"
+                                    aria-hidden="true"
+                                  >
                                     edit
                                   </span>
                                   <span>Edit</span>
@@ -701,14 +712,14 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => openConfirmation(emp, 'APPROVE')}
-                                      className="px-2.5 py-1 rounded-sm bg-success/20 border border-success text-success hover:bg-success hover:text-on-success font-label text-label-sm cursor-pointer"
+                                      className="inline-flex items-center justify-center h-7 px-2.5 rounded-sm bg-success/20 border border-success text-success hover:bg-success hover:text-on-success font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                                     >
                                       Approve
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => openConfirmation(emp, 'REJECT')}
-                                      className="px-2.5 py-1 rounded-sm bg-error/15 border border-error text-error hover:bg-error hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                      className="inline-flex items-center justify-center h-7 px-2.5 rounded-sm bg-error/15 border border-error text-error hover:bg-error hover:text-on-primary font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                                     >
                                       Reject
                                     </button>
@@ -719,7 +730,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => openConfirmation(emp, 'SUSPEND')}
-                                    className="px-2.5 py-1 rounded-sm bg-error/15 border border-error text-error hover:bg-error hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                    className="inline-flex items-center justify-center h-7 px-2.5 rounded-sm bg-error/15 border border-error text-error hover:bg-error hover:text-on-primary font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                                   >
                                     Suspend
                                   </button>
@@ -730,7 +741,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => openConfirmation(emp, 'REACTIVATE')}
-                                    className="px-2.5 py-1 rounded-sm bg-primary-container border border-primary text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                    className="inline-flex items-center justify-center h-7 px-2.5 rounded-sm bg-primary-container border border-primary text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                                   >
                                     Reactivate
                                   </button>
@@ -739,9 +750,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => openDeleteConfirmation(emp)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-error/60 bg-error/10 text-error hover:bg-error hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                  className="inline-flex items-center justify-center gap-1 h-7 px-2.5 rounded-sm border border-error/60 bg-error/10 text-error hover:bg-error hover:text-on-primary font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
                                 >
-                                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                                  <span
+                                    className="material-symbols-outlined text-[14px] leading-none"
+                                    aria-hidden="true"
+                                  >
                                     delete
                                   </span>
                                   <span>Delete</span>
