@@ -11,6 +11,7 @@ import {
   createElectricalWire,
   evaluateCableSizingEngineering,
   finalizePolylineWaypoints,
+  INDIAN_STANDARD_WIRE_PRESETS,
   resolvePolylineStartPoint,
   SELECTABLE_WIRE_SIZES_SQ_MM,
   simplifyFreehandWaypoints,
@@ -86,8 +87,13 @@ function buildWireTestProject(): ProjectData {
   };
 }
 
-test('Selectable wire sizes include exactly 1, 1.5, 2, 2.5, 3, and 4 sq.mm', () => {
-  assert.deepEqual([...SELECTABLE_WIRE_SIZES_SQ_MM], [1, 1.5, 2, 2.5, 3, 4]);
+test('Indian Standard (IS 694) selectable wire sizes include exactly 1.5, 2.5, 3, 4, and 6 sq.mm', () => {
+  assert.deepEqual([...SELECTABLE_WIRE_SIZES_SQ_MM], [1.5, 2.5, 3, 4, 6]);
+  assert.deepEqual(
+    INDIAN_STANDARD_WIRE_PRESETS.map((p) => p.sizeSqMm),
+    [1.5, 2.5, 3, 4, 6]
+  );
+  assert.ok(INDIAN_STANDARD_WIRE_PRESETS.every((p) => p.standardCode.includes('IS 694')));
 });
 
 test('Free-style diagonal, curved, and irregular cable routes calculate exact dynamic lengths in metres', () => {

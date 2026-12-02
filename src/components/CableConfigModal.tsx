@@ -9,7 +9,7 @@ import {
 import {
   CableInstallationCondition,
   evaluateCableSizingEngineering,
-  SELECTABLE_WIRE_SIZES_SQ_MM,
+  INDIAN_STANDARD_WIRE_PRESETS,
 } from '../utils/buildingWiring';
 
 export interface ActiveCableConfigState {
@@ -256,40 +256,72 @@ export const CableConfigModal: React.FC<CableConfigModalProps> = ({
             </div>
           </div>
 
-          {/* 2. Wire Size (sq.mm): 1, 1.5, 2, 2.5, 3, 4 */}
+          {/* 2. Indian Standard Wire Size (IS 694 / IS 732): 1.5, 2.5, 3, 4, 6 sq.mm */}
           <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">
-                2. Wire Size (sq.mm)
+                2. Indian Standard Wire Size (IS 694 / IS 732)
               </span>
               <span className="font-mono text-[10px] text-primary">
-                Selected: {draftSpec.cableSizeSqMm ? `${draftSpec.cableSizeSqMm} sq.mm` : 'Not set'}
+                Selected:{' '}
+                {draftSpec.cableSizeSqMm ? `${draftSpec.cableSizeSqMm} sq.mm` : 'Not set'}
               </span>
             </div>
-            <div className="grid grid-cols-6 gap-1.5">
-              {SELECTABLE_WIRE_SIZES_SQ_MM.map((sz) => {
-                const active = draftSpec.cableSizeSqMm === sz;
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+              {INDIAN_STANDARD_WIRE_PRESETS.map((preset) => {
+                const active = draftSpec.cableSizeSqMm === preset.sizeSqMm;
                 return (
                   <button
-                    key={sz}
+                    key={preset.sizeSqMm}
                     type="button"
                     onClick={() =>
                       setDraftSpec((prev) => ({
                         ...prev,
-                        cableSizeSqMm: sz,
+                        cableSizeSqMm: preset.sizeSqMm,
+                        wireType: prev.productId ? prev.wireType : preset.wireType,
+                        specification: prev.productId ? prev.specification : preset.specification,
+                        cableMaterial: prev.cableMaterial === 'Unspecified' ? 'Copper' : prev.cableMaterial,
                       }))
                     }
-                    className={`px-2 py-2 rounded-sm border font-mono text-xs tabular-nums transition-colors cursor-pointer ${
+                    className={`flex flex-col items-start gap-0.5 px-2 py-2 rounded-sm border text-left transition-colors cursor-pointer ${
                       active
-                        ? 'bg-primary text-on-primary border-primary font-bold'
+                        ? 'bg-primary text-on-primary border-primary'
                         : 'bg-surface-container-low border-outline-variant text-on-surface hover:border-primary'
                     }`}
                   >
-                    {sz} mm²
+                    <span className="font-mono text-xs font-bold tabular-nums">
+                      {preset.sizeSqMm} sq.mm
+                    </span>
+                    <span
+                      className={`font-label text-[10px] leading-tight ${
+                        active ? 'text-on-primary/90' : 'text-on-surface-variant'
+                      }`}
+                    >
+                      {preset.shortUse}
+                    </span>
+                    <span
+                      className={`font-mono text-[9px] tabular-nums ${
+                        active ? 'text-on-primary/80' : 'text-primary'
+                      }`}
+                    >
+                      ~{preset.maxCurrentCuA}A · {preset.recommendedMcbA}A MCB
+                    </span>
                   </button>
                 );
               })}
             </div>
+            {(() => {
+              const activePreset = INDIAN_STANDARD_WIRE_PRESETS.find(
+                (p) => p.sizeSqMm === draftSpec.cableSizeSqMm
+              );
+              if (!activePreset) return null;
+              return (
+                <span className="font-body text-[11px] text-on-surface-variant">
+                  <strong className="text-on-surface">{activePreset.standardCode}:</strong>{' '}
+                  {activePreset.typicalUse} ({activePreset.specification})
+                </span>
+              );
+            })()}
           </div>
 
           {/* 3. Brand & Catalogue Product Specification */}
@@ -464,7 +496,7 @@ export const CableConfigModal: React.FC<CableConfigModalProps> = ({
               </label>
             </div>
             <p className="font-body text-[11px] text-on-surface-variant">
-              Tip: Click a source component, then click to add intermediate bends or hold &amp; drag for smooth freehand paths; click or double-click a destination component to finish.
+              Tip: Click an electrical point to start routing, move cursor to draw a live line (click canvas corners to bend, click destination point to connect, or drag directly from start point to end point). Press Enter or double-click to finish, Esc to cancel.
             </p>
           </div>
 

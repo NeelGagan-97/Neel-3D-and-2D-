@@ -59,6 +59,22 @@ import {
   snapCoordinateFree,
   validateRoomPlacement,
 } from '../utils/geometry';
+import {
+  Area2DBoundary,
+  Area2DContextMenuRequest,
+  clampPointToArea,
+  computeAreaFitTransform,
+  detectEnclosedAreaAtPoint,
+  isDimensionInArea,
+  isElectricalPointInArea,
+  isFurnitureInArea,
+  isOpeningInArea,
+  isPointInsideArea,
+  isSegmentRelatedToArea,
+  isWireInArea,
+  refreshAreaFromProject,
+  roomToAreaBoundary,
+} from '../utils/areaNavigation2D';
 import { FURNITURE_MAP } from '../utils/studioEditor';
 import { ElectricalSymbolGlyph } from './ElectricalSymbolIcon';
 import { FURNITURE_DRAG_MIME } from './FurnitureApplianceLibraryMenu';
@@ -146,6 +162,12 @@ interface FloorPlan2DProps {
     recordHistory?: boolean
   ) => void;
   onMaterializeAndSelectWall?: (wallSeg: MergedWallSegment) => string | null;
+  /** 2D-only Enter Area / Exit Area navigation props */
+  selectedArea2D?: Area2DBoundary | null;
+  activeArea2D?: Area2DBoundary | null;
+  areaCameraCommand?: { kind: 'fit-area'; area: Area2DBoundary; nonce: number } | null;
+  onSelectArea2D?: (area: Area2DBoundary | null) => void;
+  onRequestAreaContextMenu?: (request: Area2DContextMenuRequest) => void;
 }
 
 const CIRCUIT_COLORS: Record<CircuitId, string> = {
@@ -257,6 +279,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   onToggleHideWall,
   onUpdateWallEndpoints,
   onMaterializeAndSelectWall,
+  selectedArea2D = null,
+  activeArea2D = null,
+  areaCameraCommand = null,
+  onSelectArea2D,
+  onRequestAreaContextMenu,
 }) => {
   const project = useMemo(
     () => sliceProjectForFloor(fullProject, activeFloor),
@@ -403,6 +430,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     fromPointId: string;
     waypoints: WireWaypoint[];
     preview: { x: number; y: number } | null;
+    dragStarted?: boolean;
   } | null>(null);
   const [selectedVertexRef, setSelectedVertexRef] = useState<{
     wireId: string;
@@ -671,6 +699,22 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     () => (isolatedRoomId ? project.rooms.find((r) => r.id === isolatedRoomId) ?? null : null),
     [project.rooms, isolatedRoomId]
   );
+  // Live-synced 2D entered area (works for both RoomZone polygons and custom wall-enclosed areas)
+  const effectiveArea2D = useMemo<Area2DBoundary | null>(() => {
+    if (previewOnly) return null;
+    if (activeArea2D) {
+      return refreshAreaFromProject(activeArea2D, project, mergedWalls, activeFloor);
+    }
+    return null;
+  }, [previewOnly, activeArea2D, project, mergedWalls, activeFloor]);
+  // Live-synced highlighted area boundary when selected before entering
+  const effectiveSelectedArea2D = useMemo<Area2DBoundary | null>(() => {
+    if (previewOnly || effectiveArea2D) return null;
+    if (selectedArea2D) {
+      return refreshAreaFromProject(selectedArea2D, project, mergedWalls, activeFloor);
+    }
+    return null;
+  }, [previewOnly, effectiveArea2D, selectedArea2D, project, mergedWalls, activeFloor]);
   const prevIsolatedRoomIdRef = useRef<string | null>(null);
   const units = project.site.units;
 
@@ -758,6 +802,19 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isolatedRoom?.id]);
 
+  // Execute explicit 2D Enter Area / Zoom to Area / Fit Area to Screen framing commands
+  useEffect(() => {
+    if (previewOnly || !areaCameraCommand || !onZoomChange || !onPanChange) return;
+    const fit = computeAreaFitTransform(areaCameraCommand.area, canvasMetrics, {
+      fillRatio: 0.76,
+      minZoom: 65,
+      maxZoom: 420,
+    });
+    onZoomChange(fit.zoom);
+    onPanChange(fit.panOffset);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [areaCameraCommand?.nonce]);
+
   // Architectural grid step in SVG units (1 ft or 0.5 m minor; 5 ft or 2 m major)
   const minorGridM = units === 'ft' ? FT_TO_M : 0.5;
   const majorGridM = units === 'ft' ? 5 * FT_TO_M : 2;
@@ -818,7 +875,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     if (previewOnly || !onZoomChange) return;
     e.preventDefault();
     const delta = e.deltaY > 0 ? -10 : 10;
-    onZoomChange(Math.max(15, Math.min(300, zoom + delta)));
+    onZoomChange(Math.max(15, Math.min(450, zoom + delta)));
   };
 
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -874,9 +931,19 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       onClearAllSelection?.();
     }
 
+    // Ignore right-click in pointerDown (handled cleanly by onContextMenu for Enter Area / Exit Area)
+    if (e.button === 2) {
+      return;
+    }
+
     // Placing an electrical component
     if (pendingPlaceItem && onPlacePointAt) {
       if (!raw.inside) return;
+      if (effectiveArea2D) {
+        const clamped = clampPointToArea(snapped.x, snapped.y, effectiveArea2D);
+        onPlacePointAt(pendingPlaceItem, clamped.x, clamped.y, effectiveArea2D.roomId ?? '');
+        return;
+      }
       if (isolatedRoom) {
         const pad = 0.12;
         const cx = Math.max(
@@ -903,6 +970,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     // Placing a furniture or appliance item via click-to-place
     if (pendingPlaceFurniture && onPlaceFurnitureAt) {
       if (!raw.inside) return;
+      if (effectiveArea2D) {
+        const clamped = clampPointToArea(snapped.x, snapped.y, effectiveArea2D);
+        onPlaceFurnitureAt(pendingPlaceFurniture, clamped.x, clamped.y, effectiveArea2D.roomId ?? '');
+        return;
+      }
       if (isolatedRoom) {
         const pad = 0.12;
         const cx = Math.max(
@@ -937,7 +1009,12 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     // Add Door or Add Window snapped to nearest wall
     if ((activeTool === 'add-door' || activeTool === 'add-window') && onAddOpening) {
       const kind = activeTool === 'add-door' ? 'door' : 'window';
-      const attach = findNearestWallAttachment(raw.x, raw.y, mergedWalls, 1.1);
+      const candidateWalls = effectiveArea2D
+        ? mergedWalls.filter((seg) =>
+            isSegmentRelatedToArea(seg.x1, seg.y1, seg.x2, seg.y2, effectiveArea2D, 0.24)
+          )
+        : mergedWalls;
+      const attach = findNearestWallAttachment(raw.x, raw.y, candidateWalls, 1.1);
       if (attach) {
         onAddOpening(kind, attach.x, attach.y, attach.rotation);
       } else {
@@ -955,10 +1032,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       return;
     }
 
-    // Add Wire tool (AutoCAD LINE/POLYLINE workflow):
-    // 1. If cable config not confirmed yet, open Cable Selection Popup & remember clicked start point
-    // 2. If no active draft, start polyline from clicked canvas coordinate (snapping to nearby component if within 0.55m)
-    // 3. While drafting, each left-click places a connected intermediate vertex freely in any direction/angle
+    // Add Wire tool (AutoCAD LINE/POLYLINE + Drag-to-Connect workflow):
+    // 1. If cable config not confirmed yet, open Indian Standard Cable Selection Popup & remember clicked start point
+    // 2. If no active draft, start live wire from clicked electrical component (snapping within 0.75m) or canvas point
+    // 3. While drafting: clicking a destination electrical point (within 0.65m) completes the wire immediately;
+    //    clicking open floor/corners adds intermediate bend vertices freely; Enter or double-click finishes to nearest point.
     if (activeTool === 'add-wire') {
       const useGridSnap = wireGridSnap && snapEnabled;
       const baseCoord = useGridSnap
@@ -967,11 +1045,14 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             x: Number(raw.x.toFixed(2)),
             y: Number(raw.y.toFixed(2)),
           };
-      const candidates = allowInterFloorWiring ? fullProject.points : project.points;
+      const baseCandidates = allowInterFloorWiring ? fullProject.points : project.points;
+      const candidates = effectiveArea2D
+        ? baseCandidates.filter((pt) => isElectricalPointInArea(pt, effectiveArea2D))
+        : baseCandidates;
 
       if (!wireConfigReady) {
         const resolved = resolvePolylineStartPoint(baseCoord, candidates, {
-          snapRadiusM: 0.55,
+          snapRadiusM: 0.75,
           defaultZ: activeWireDefaultZ,
         });
         onRequestCableConfig?.(
@@ -983,7 +1064,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
       if (!wireDraft) {
         const resolved = resolvePolylineStartPoint(baseCoord, candidates, {
-          snapRadiusM: 0.55,
+          snapRadiusM: 0.75,
           defaultZ: activeWireDefaultZ,
         });
         if (!resolved) {
@@ -1000,11 +1081,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               x: resolved.fromPoint.x,
               y: resolved.fromPoint.y,
             },
+          dragStarted: true,
         });
         return;
       }
 
-      // Second click ends the cable route immediately (one click to start, one click to end)
       const fromPt = pointLookup.get(wireDraft.fromPointId);
       if (!fromPt) {
         setWireDraft(null);
@@ -1028,9 +1109,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       }
       const endCoord = { x: Number(ex.toFixed(2)), y: Number(ey.toFixed(2)) };
 
-      // Find nearest compatible destination electrical component to the clicked end point
-      let targetPt: ElectricalPoint | null = null;
-      let bestDist = Infinity;
+      // Check if click landed directly on/near a compatible destination electrical component (<= 0.65m)
+      let snapDestPt: ElectricalPoint | null = null;
+      let bestDist = 0.65;
       candidates.forEach((pt) => {
         if (pt.id === fromPt.id) return;
         const compat = checkTerminalCompatibility(
@@ -1041,50 +1122,66 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         );
         if (!compat.compatible) return;
         const d = Math.hypot(pt.x - endCoord.x, pt.y - endCoord.y);
-        if (d < bestDist) {
+        if (d <= bestDist) {
           bestDist = d;
-          targetPt = pt;
+          snapDestPt = pt;
         }
       });
 
-      if (!targetPt) {
-        onValidationWarning?.(
-          'Place at least two compatible electrical components to complete this cable route (press Esc to cancel).'
+      if (snapDestPt) {
+        const chosen = snapDestPt as ElectricalPoint;
+        const compat = checkTerminalCompatibility(
+          fromPt,
+          chosen,
+          activeWireCategory,
+          allowInterFloorWiring
         );
+        if (!compat.compatible) {
+          onValidationWarning?.(compat.reason || 'Selected electrical terminals are incompatible.');
+          return;
+        }
+        const finalWps = finalizePolylineWaypoints(wireDraft.waypoints, chosen, false);
+        if (compat.warning) onValidationWarning?.(compat.warning);
+        onCreateWire?.(fromPt.id, chosen.id, finalWps);
         setWireDraft(null);
         return;
       }
 
-      const chosen = targetPt as ElectricalPoint;
-      const compat = checkTerminalCompatibility(
-        fromPt,
-        chosen,
-        activeWireCategory,
-        allowInterFloorWiring
-      );
-      if (!compat.compatible) {
-        onValidationWarning?.(compat.reason || 'Selected electrical terminals are incompatible.');
-        setWireDraft(null);
-        return;
-      }
-
-      // If user clicked directly on/near the destination component (<= 0.55m), connect straight to it;
-      // otherwise include the exact clicked end coordinate in the route before anchoring to the component.
-      const nextWps =
-        bestDist <= 0.55
-          ? wireDraft.waypoints
-          : appendPolylineVertex(wireDraft.waypoints, fromPt, endCoord, {
-              defaultZ: activeWireDefaultZ,
-            });
-      const finalWps = finalizePolylineWaypoints(nextWps, chosen, false);
-      if (compat.warning) onValidationWarning?.(compat.warning);
-      onCreateWire?.(fromPt.id, chosen.id, finalWps);
-      setWireDraft(null);
+      // Clicking open canvas appends an intermediate bend/waypoint so user can route multi-segment lines freely
+      const updatedWps = appendPolylineVertex(wireDraft.waypoints, fromPt, endCoord, {
+        defaultZ: activeWireDefaultZ,
+      });
+      setWireDraft({
+        ...wireDraft,
+        waypoints: updatedWps,
+        preview: endCoord,
+        dragStarted: false,
+      });
       return;
     }
 
-    // Default Select tool: clicking empty space on the canvas simply clears selection
+    // Default Select tool: left-click inside an enclosed room or custom wall-enclosed area selects & highlights its boundary
     if (activeTool === 'select') {
+      if (!effectiveArea2D && onSelectArea2D) {
+        const detected = detectEnclosedAreaAtPoint(
+          raw.x,
+          raw.y,
+          project.rooms,
+          mergedWalls,
+          activeFloor
+        );
+        if (detected) {
+          onClearAllSelection?.();
+          onSelectArea2D(detected);
+          if (detected.roomId) {
+            onSelectEntity?.({ kind: 'room', id: detected.roomId }, false);
+          } else {
+            onSelectEntity?.(null);
+          }
+          return;
+        }
+        onSelectArea2D(null);
+      }
       onSelectEntity?.(null);
       onClearAllSelection?.();
       return;
@@ -1092,7 +1189,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
     // Add Room tool: click on empty area inside site boundary -> Create Room Modal
     if (activeTool === 'add-room' && raw.inside) {
-      if (isolatedRoom) {
+      if (isolatedRoom || effectiveArea2D) {
         onSelectEntity?.(null);
         return;
       }
@@ -1152,7 +1249,12 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     // Live opening snap preview when Add Door or Add Window is active
     if (activeTool === 'add-door' || activeTool === 'add-window') {
       const kind = activeTool === 'add-door' ? 'door' : 'window';
-      const attach = findNearestWallAttachment(raw.x, raw.y, mergedWalls, 1.1);
+      const candidateWalls = effectiveArea2D
+        ? mergedWalls.filter((seg) =>
+            isSegmentRelatedToArea(seg.x1, seg.y1, seg.x2, seg.y2, effectiveArea2D, 0.24)
+          )
+        : mergedWalls;
+      const attach = findNearestWallAttachment(raw.x, raw.y, candidateWalls, 1.1);
       if (attach) {
         setHoverOpening({ x: attach.x, y: attach.y, rotation: attach.rotation, kind });
       } else {
@@ -1163,7 +1265,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       setHoverOpening(null);
     }
 
-    // Dragging an electrical point freely (clamped inside isolatedRoom if room view is active)
+    // Dragging an electrical point freely (clamped inside effectiveArea2D or isolatedRoom when active)
     if (draggingPoint && onMovePoint) {
       const dist = Math.hypot(raw.x - draggingPoint.startX, raw.y - draggingPoint.startY);
       if (!draggingPoint.moved && dist < 0.06) return;
@@ -1174,6 +1276,13 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         setDraggingPoint((prev) => (prev ? { ...prev, moved: true, snapshotRecorded: true } : null));
       }
       const snapped = snapCoordinateFree(raw.x, raw.y, project, snapEnabled);
+      if (effectiveArea2D) {
+        const clamped = clampPointToArea(snapped.x, snapped.y, effectiveArea2D, 0.06);
+        const roomId =
+          effectiveArea2D.roomId ?? findRoomAtPoint(project.rooms, clamped.x, clamped.y)?.id ?? '';
+        onMovePoint(draggingPoint.id, clamped.x, clamped.y, roomId);
+        return;
+      }
       if (isolatedRoom) {
         const pad = 0.1;
         const cx = Math.max(
@@ -1233,6 +1342,13 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         setDraggingFurniture((prev) => (prev ? { ...prev, moved: true, snapshotRecorded: true } : null));
       }
       const snapped = snapCoordinateFree(raw.x, raw.y, project, snapEnabled);
+      if (effectiveArea2D) {
+        const clamped = clampPointToArea(snapped.x, snapped.y, effectiveArea2D, 0.06);
+        const roomId =
+          effectiveArea2D.roomId ?? findRoomAtPoint(project.rooms, clamped.x, clamped.y)?.id ?? '';
+        onMoveFurniture(draggingFurniture.id, clamped.x, clamped.y, roomId);
+        return;
+      }
       const room = findRoomAtPoint(project.rooms, snapped.x, snapped.y) ?? project.rooms[0];
       onMoveFurniture(draggingFurniture.id, snapped.x, snapped.y, room?.id ?? '');
       return;
@@ -1536,6 +1652,50 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       return;
     }
 
+    if (activeTool === 'add-wire' && wireDraft?.dragStarted && e) {
+      const fromPt = pointLookup.get(wireDraft.fromPointId);
+      const raw = clientToRawMeters(e.clientX, e.clientY);
+      if (fromPt && Math.hypot(raw.x - fromPt.x, raw.y - fromPt.y) >= 0.35) {
+        const baseCandidates = allowInterFloorWiring ? fullProject.points : project.points;
+        const candidates = effectiveArea2D
+          ? baseCandidates.filter((pt) => isElectricalPointInArea(pt, effectiveArea2D))
+          : baseCandidates;
+        let destPt: ElectricalPoint | null = null;
+        let bestDist = 0.65;
+        candidates.forEach((pt) => {
+          if (pt.id === fromPt.id) return;
+          const compat = checkTerminalCompatibility(
+            fromPt,
+            pt,
+            activeWireCategory,
+            allowInterFloorWiring
+          );
+          if (!compat.compatible) return;
+          const d = Math.hypot(pt.x - raw.x, pt.y - raw.y);
+          if (d <= bestDist) {
+            bestDist = d;
+            destPt = pt;
+          }
+        });
+        if (destPt) {
+          const chosen = destPt as ElectricalPoint;
+          const compat = checkTerminalCompatibility(
+            fromPt,
+            chosen,
+            activeWireCategory,
+            allowInterFloorWiring
+          );
+          if (compat.warning) onValidationWarning?.(compat.warning);
+          const cleaned = finalizePolylineWaypoints(wireDraft.waypoints, chosen, false);
+          onCreateWire?.(fromPt.id, chosen.id, cleaned);
+          setWireDraft(null);
+          return;
+        }
+      }
+      setWireDraft((prev) => (prev ? { ...prev, dragStarted: false } : null));
+      return;
+    }
+
     if (lineStart && linePreview) {
       const dist = Math.hypot(linePreview.x - lineStart.x, linePreview.y - lineStart.y);
       if (dist >= 0.25) {
@@ -1566,11 +1726,17 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   ) => {
     if (previewOnly) return;
 
+    // Ignore right-click so right-clicking a room opens the Enter Area / Zoom to Area / Cancel menu cleanly
+    if (e.button === 2) {
+      return;
+    }
+
     // Let Pan, middle-button drag, drawing tools, or Ctrl+A group drag bubble directly to <svg>
     if (
       e.button === 1 ||
       activeTool === 'pan' ||
       pendingPlaceItem ||
+      pendingPlaceFurniture ||
       activeTool === 'draw-wall' ||
       activeTool === 'hide-wall' ||
       activeTool === 'dimension' ||
@@ -1580,6 +1746,14 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       activeTool === 'add-wire' ||
       (allSelected && mode === 'move' && (activeTool === 'select' || activeTool === 'move'))
     ) {
+      return;
+    }
+
+    // Inside an active isolated area, clicking the room floor keeps the room anchored so users can edit electrical/wiring freely
+    if (effectiveArea2D && mode === 'move' && activeTool === 'select') {
+      e.stopPropagation();
+      onClearAllSelection?.();
+      onSelectEntity?.(null);
       return;
     }
 
@@ -1636,6 +1810,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
     onClearAllSelection?.();
     onSelectEntity?.({ kind: 'room', id: room.id }, false);
+    if (!effectiveArea2D) {
+      onSelectArea2D?.(roomToAreaBoundary(room));
+    }
 
     if (activeTool === 'select' || activeTool === 'move') {
       try {
@@ -1710,6 +1887,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       e.preventDefault();
       const raw = clientToRawMeters(e.clientX, e.clientY);
       const snapped = snapCoordinate(raw.x, raw.y, project, snapEnabled);
+      if (effectiveArea2D) {
+        const clamped = clampPointToArea(snapped.x, snapped.y, effectiveArea2D);
+        onPlaceFurnitureAt(furnitureKind, clamped.x, clamped.y, effectiveArea2D.roomId ?? '');
+        return;
+      }
       if (isolatedRoom) {
         const pad = 0.12;
         const cx = Math.max(
@@ -1745,6 +1927,17 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     e.preventDefault();
     const raw = clientToRawMeters(e.clientX, e.clientY);
     const snapped = snapCoordinate(raw.x, raw.y, project, snapEnabled);
+    if (effectiveArea2D) {
+      const clamped = clampPointToArea(snapped.x, snapped.y, effectiveArea2D);
+      onPlacePointAt(
+        itemType,
+        clamped.x,
+        clamped.y,
+        effectiveArea2D.roomId ?? '',
+        libraryItemId
+      );
+      return;
+    }
     if (isolatedRoom) {
       const pad = 0.12;
       const cx = Math.max(
@@ -1768,11 +1961,78 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     onPlacePointAt(itemType, snapped.x, snapped.y, targetRoom?.id ?? '', libraryItemId);
   };
 
+  const handle2DContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (previewOnly || !onRequestAreaContextMenu) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const raw = clientToRawMeters(e.clientX, e.clientY);
+
+    // Check if the user right-clicked directly on an electrical component so Route Cable can start right from it
+    const pointHitRadiusM = Math.max(0.32, 18 / Math.max(1, SCALE));
+    const visiblePointsForHit = effectiveArea2D
+      ? project.points.filter((pt) => isElectricalPointInArea(pt, effectiveArea2D))
+      : project.points;
+    let hitPoint: ElectricalPoint | null = null;
+    let bestPtDist = pointHitRadiusM;
+    for (const pt of visiblePointsForHit) {
+      const d = Math.hypot(pt.x - raw.x, pt.y - raw.y);
+      if (d <= bestPtDist) {
+        bestPtDist = d;
+        hitPoint = pt;
+      }
+    }
+    if (hitPoint) {
+      onClearAllSelection?.();
+      onSelectEntity?.({ kind: 'point', id: hitPoint.id }, false);
+    }
+
+    if (effectiveArea2D) {
+      onRequestAreaContextMenu({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        planX: raw.x,
+        planY: raw.y,
+        targetArea: effectiveArea2D,
+        targetPointId: hitPoint?.id ?? null,
+      });
+      return;
+    }
+
+    const detected = detectEnclosedAreaAtPoint(
+      raw.x,
+      raw.y,
+      project.rooms,
+      mergedWalls,
+      activeFloor
+    );
+    const targetArea =
+      detected ??
+      (effectiveSelectedArea2D && isPointInsideArea(raw.x, raw.y, effectiveSelectedArea2D, 0.25)
+        ? effectiveSelectedArea2D
+        : null);
+    if (targetArea && !hitPoint) {
+      onSelectArea2D?.(targetArea);
+      if (targetArea.roomId) {
+        onClearAllSelection?.();
+        onSelectEntity?.({ kind: 'room', id: targetArea.roomId }, false);
+      }
+    }
+    onRequestAreaContextMenu({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      planX: raw.x,
+      planY: raw.y,
+      targetArea,
+      targetPointId: hitPoint?.id ?? null,
+    });
+  };
+
   return (
     <div
       ref={containerRef}
       onDragOver={handle2DDragOver}
       onDrop={handle2DDrop}
+      onContextMenu={handle2DContextMenu}
       data-canvas-aspect={previewOnly ? 'compact' : CANVAS_ASPECT_LABEL}
       className={`relative w-full h-full flex-1 min-h-0 flex items-center justify-center bg-surface select-none overflow-hidden ${
         previewOnly ? 'p-1.5' : 'p-gutter-sm'
@@ -1922,7 +2182,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           >
 
           {/* Faint ghost underlay of the floor directly below so upper floors align cleanly */}
-          {!previewOnly && activeFloor > 1 && underlayRooms.length > 0 && (
+          {!previewOnly && !effectiveArea2D && activeFloor > 1 && underlayRooms.length > 0 && (
             <g pointerEvents="none" opacity="0.32">
               {underlayRooms.map((ur) => {
                 const ux = PAD + ur.x * SCALE;
@@ -1987,8 +2247,8 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             </g>
           )}
 
-          {/* 4-Side Site Measurement Annotations (Top, Bottom, Left, Right) */}
-          {!previewOnly && (
+          {/* 4-Side Site Measurement Annotations (hidden when isolated inside a 2D area) */}
+          {!previewOnly && !effectiveArea2D && (
             <g fontFamily="Red Hat Mono, monospace" fontSize="10.5">
               {/* TOP Dimension */}
               <line x1={PAD} y1={PAD - 24} x2={PAD + planW} y2={PAD - 24} stroke="#00A8FF" strokeWidth="1" strokeDasharray="3,3" />
@@ -2033,7 +2293,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           )}
 
           {/* Independent Per-Floor Boundary Outline (when custom lengthM/widthM is set) */}
-          {floorBounds.isCustom && (
+          {floorBounds.isCustom && !effectiveArea2D && (
             <g pointerEvents="none">
               <rect
                 x={PAD}
@@ -2086,8 +2346,13 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             const areaText = formatArea(dispW * dispH, units);
             const showExtraLines = !previewOnly && rw > 62 && rh > 42;
 
-            const isIsolatedFocus = !!isolatedRoom && room.id === isolatedRoom.id;
+            const isIsolatedFocus =
+              (!!isolatedRoom && room.id === isolatedRoom.id) ||
+              (!!effectiveArea2D && effectiveArea2D.roomId === room.id);
             const isDimmedByIsolation = !!isolatedRoom && room.id !== isolatedRoom.id;
+            if (effectiveArea2D && effectiveArea2D.roomId !== room.id) {
+              return null;
+            }
 
             return (
               <g
@@ -2275,6 +2540,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
           {/* Interactive Furniture Items (selectable, draggable, rotatable, searchable) */}
           {project.furniture.map((f) => {
+            if (effectiveArea2D && !isFurnitureInArea(f, effectiveArea2D)) {
+              return null;
+            }
             const gdx = groupDrag ? groupDrag.dx : 0;
             const gdy = groupDrag ? groupDrag.dy : 0;
             const cx = PAD + (f.x + gdx) * SCALE;
@@ -2301,9 +2569,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   if (
                     previewOnly ||
                     e.button === 1 ||
+                    e.button === 2 ||
                     activeTool === 'pan' ||
                     activeTool === 'draw-wall' ||
                     activeTool === 'dimension' ||
+                    activeTool === 'add-wire' ||
                     pendingPlaceItem ||
                     pendingPlaceFurniture ||
                     allSelected
@@ -2421,6 +2691,12 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               previewOnly ? 2 : 3,
               Math.min(previewOnly ? 5.5 : 8.5, seg.thickness * SCALE)
             );
+            if (
+              effectiveArea2D &&
+              !isSegmentRelatedToArea(seg.x1, seg.y1, seg.x2, seg.y2, effectiveArea2D, 0.24)
+            ) {
+              return null;
+            }
             const wallDimmed =
               !!isolatedRoom &&
               (Math.max(seg.x1, seg.x2) < isolatedRoom.x - 0.25 ||
@@ -2475,9 +2751,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     onPointerDown={(e) => {
                       if (
                         e.button === 1 ||
+                        e.button === 2 ||
                         activeTool === 'draw-wall' ||
                         activeTool === 'add-door' ||
                         activeTool === 'add-window' ||
+                        activeTool === 'add-wire' ||
                         activeTool === 'dimension' ||
                         activeTool === 'pan' ||
                         allSelected
@@ -2616,6 +2894,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
           {/* Doors & Windows */}
           {cadLayers.openings && project.openings.map((op) => {
+            if (effectiveArea2D && !isOpeningInArea(op, effectiveArea2D)) {
+              return null;
+            }
             const ox = PAD + (op.x + (groupDrag ? groupDrag.dx : 0)) * SCALE;
             const oy = PAD + (op.y + (groupDrag ? groupDrag.dy : 0)) * SCALE;
             const ow = op.width * SCALE;
@@ -2638,8 +2919,10 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   if (
                     previewOnly ||
                     e.button === 1 ||
+                    e.button === 2 ||
                     activeTool === 'pan' ||
                     activeTool === 'draw-wall' ||
+                    activeTool === 'add-wire' ||
                     activeTool === 'dimension' ||
                     allSelected
                   ) {
@@ -2741,6 +3024,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           {/* Custom User-Placed Dimension Annotations */}
           {!previewOnly && cadLayers.dimensions &&
             customDims.map((dim) => {
+              if (effectiveArea2D && !isDimensionInArea(dim, effectiveArea2D)) {
+                return null;
+              }
               const x1 = PAD + dim.x1 * SCALE;
               const y1 = PAD + dim.y1 * SCALE;
               const x2 = PAD + dim.x2 * SCALE;
@@ -2786,6 +3072,17 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           {/* Parametric Staircases on Active Floor */}
           {floorStaircases.map((st) => {
             const { footprintW, footprintD } = computeStaircaseFootprint(st);
+            if (
+              effectiveArea2D &&
+              !isPointInsideArea(
+                st.x + footprintW * 0.5,
+                st.y + footprintD * 0.5,
+                effectiveArea2D,
+                0.4
+              )
+            ) {
+              return null;
+            }
             const sx = PAD + st.x * SCALE;
             const sy = PAD + st.y * SCALE;
             const sw = footprintW * SCALE;
@@ -2928,6 +3225,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
           {/* Electrical Auto Circuit Bus Overlay (toggleable via Wiring Config) */}
           {wiringConfig.showAutoCircuitBus &&
+            !effectiveArea2D &&
             circuitPaths.map((c) => (
               <path
                 key={c.circuit}
@@ -2946,6 +3244,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             const fromPt = pointLookup.get(wire.fromPointId);
             const toPt = pointLookup.get(wire.toPointId);
             if (!fromPt || !toPt) return null;
+            if (effectiveArea2D && !isWireInArea(wire, fromPt, toPt, effectiveArea2D)) {
+              return null;
+            }
 
             const isSelWire = isEntitySelected('wire', wire.id);
             const isActiveFindWire = !previewOnly && activeHighlightId === wire.id;
@@ -3455,7 +3756,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     fontFamily="Red Hat Mono, monospace"
                     fontSize="8.2"
                   >
-                    {metrics.lastSegmentLengthM.toFixed(2)}m ∠{metrics.lastSegmentAngleDeg.toFixed(0)}° · Click to end · Esc cancel
+                    {metrics.lastSegmentLengthM.toFixed(2)}m ∠{metrics.lastSegmentAngleDeg.toFixed(0)}° · Click point to connect or canvas to bend · Esc cancel
                   </text>
                 </g>
               </g>
@@ -3480,6 +3781,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             const stroke = isActiveFind || isSelected ? '#F5F7FA' : isFindMatch ? '#FBBF24' : isHighPower ? '#FFE2B3' : '#00A8FF';
             const radius = previewOnly ? 4 : isActiveFind ? 10 : isSelected ? 9 : isFindMatch ? 8 : 6.5;
 
+            if (effectiveArea2D && !isElectricalPointInArea(pt, effectiveArea2D)) {
+              return null;
+            }
             const isPointDimmed =
               !!isolatedRoom &&
               pt.roomId !== isolatedRoom.id &&
@@ -3502,6 +3806,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   if (
                     previewOnly ||
                     e.button === 1 ||
+                    e.button === 2 ||
                     activeTool === 'pan' ||
                     activeTool === 'draw-wall' ||
                     activeTool === 'dimension' ||
@@ -3520,8 +3825,12 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                         fromPointId: pt.id,
                         waypoints: [],
                         preview: { x: pt.x, y: pt.y },
+                        dragStarted: true,
                       });
                     } else {
+                      if (wireDraft.fromPointId === pt.id) {
+                        return;
+                      }
                       const fromPt = pointLookup.get(wireDraft.fromPointId);
                       if (!fromPt) {
                         setWireDraft(null);
@@ -3610,6 +3919,8 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     strokeDasharray="3,2"
                   />
                 )}
+                {/* Generous transparent hit target so hollow CAD electrical symbols are always clickable for routing & selection */}
+                <circle r={previewOnly ? 8 : 15} fill="transparent" stroke="none" />
                 {(() => {
                   const libMeta = findLibraryItemForPoint(pt);
                   if (libMeta) {
@@ -3676,7 +3987,11 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             <g pointerEvents="none">
               {cadLayers.columns &&
                 (fullProject.aiDrawingImport.columns ?? [])
-                  .filter((col) => (col.floor ?? 1) === activeFloor)
+                  .filter(
+                    (col) =>
+                      (col.floor ?? 1) === activeFloor &&
+                      (!effectiveArea2D || isPointInsideArea(col.x, col.y, effectiveArea2D, 0.25))
+                  )
                   .map((col) => {
                     const cx = PAD + (col.x + (groupDrag ? groupDrag.dx : 0)) * SCALE;
                     const cy = PAD + (col.y + (groupDrag ? groupDrag.dy : 0)) * SCALE;
@@ -3714,6 +4029,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
                   // Reserve existing room label centers so imported annotations never overlap room names
                   project.rooms.forEach((rm) => {
+                    if (effectiveArea2D && effectiveArea2D.roomId !== rm.id) return;
                     const rcx = PAD + (rm.x + rm.width / 2) * SCALE;
                     const rcy = PAD + (rm.y + rm.height / 2) * SCALE;
                     placedBoxes.push({ x1: rcx - 38, y1: rcy - 14, x2: rcx + 38, y2: rcy + 14 });
@@ -3724,7 +4040,8 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                         (lbl.floor ?? 1) === activeFloor &&
                         lbl.kind !== 'title-block' &&
                         lbl.kind !== 'legend-text' &&
-                        lbl.text.trim().length > 0
+                        lbl.text.trim().length > 0 &&
+                        (!effectiveArea2D || isPointInsideArea(lbl.x, lbl.y, effectiveArea2D, 0.3))
                     )
                     .slice(0, 120);
 
@@ -3765,6 +4082,165 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     );
                   });
                 })()}
+            </g>
+          )}
+
+          {/* 2D Selected Area Boundary Highlight (Left-click before Enter Area — supports rooms & custom wall-enclosed areas) */}
+          {!previewOnly && effectiveSelectedArea2D && effectiveSelectedArea2D.polygon.length >= 3 && (
+            <g pointerEvents="none" data-selected-area-2d="true">
+              <polygon
+                points={effectiveSelectedArea2D.polygon
+                  .map((v) => `${PAD + v.x * SCALE},${PAD + v.y * SCALE}`)
+                  .join(' ')}
+                fill="rgba(0, 168, 255, 0.14)"
+                stroke="#00A8FF"
+                strokeWidth="2.8"
+                strokeLinejoin="round"
+              />
+              {effectiveSelectedArea2D.polygon.map((v, idx) => (
+                <circle
+                  key={`sel-area-v-${idx}`}
+                  cx={PAD + v.x * SCALE}
+                  cy={PAD + v.y * SCALE}
+                  r="3.2"
+                  fill="#00A8FF"
+                  stroke="#080F20"
+                  strokeWidth="1"
+                />
+              ))}
+              {effectiveSelectedArea2D.source === 'enclosed-walls' && (
+                <g
+                  transform={`translate(${PAD + effectiveSelectedArea2D.centroid.x * SCALE} ${PAD + effectiveSelectedArea2D.centroid.y * SCALE})`}
+                >
+                  <rect
+                    x="-62"
+                    y="-16"
+                    width="124"
+                    height="30"
+                    rx="3"
+                    fill="#080F20"
+                    fillOpacity="0.88"
+                    stroke="#00A8FF"
+                    strokeWidth="1"
+                  />
+                  <text
+                    x="0"
+                    y="-3"
+                    textAnchor="middle"
+                    fill="#E0F4FF"
+                    fontFamily="Instrument Sans, sans-serif"
+                    fontSize="9.5"
+                    fontWeight="600"
+                  >
+                    {effectiveSelectedArea2D.name}
+                  </text>
+                  <text
+                    x="0"
+                    y="9"
+                    textAnchor="middle"
+                    fill="#7DD3FC"
+                    fontFamily="Red Hat Mono, monospace"
+                    fontSize="8"
+                  >
+                    {formatLength(effectiveSelectedArea2D.bounds.width, units, 1)} ×{' '}
+                    {formatLength(effectiveSelectedArea2D.bounds.height, units, 1)} ·{' '}
+                    {formatArea(effectiveSelectedArea2D.areaSqM, units)}
+                  </text>
+                </g>
+              )}
+            </g>
+          )}
+
+          {/* 2D Active Entered Area Isolation Frame, Edge Dimensions & Custom Area Label */}
+          {!previewOnly && effectiveArea2D && effectiveArea2D.polygon.length >= 3 && (
+            <g pointerEvents="none" data-active-area-2d="true">
+              <polygon
+                points={effectiveArea2D.polygon
+                  .map((v) => `${PAD + v.x * SCALE},${PAD + v.y * SCALE}`)
+                  .join(' ')}
+                fill={
+                  effectiveArea2D.source === 'enclosed-walls'
+                    ? 'rgba(0, 168, 255, 0.08)'
+                    : 'none'
+                }
+                stroke="#00A8FF"
+                strokeWidth="2.4"
+                strokeDasharray="8,4"
+                strokeLinejoin="round"
+              />
+              {/* Boundary Edge Dimension Labels around the isolated area */}
+              {effectiveArea2D.polygon.map((a, idx) => {
+                const b = effectiveArea2D.polygon[(idx + 1) % effectiveArea2D.polygon.length];
+                const edgeLenM = Math.hypot(b.x - a.x, b.y - a.y);
+                if (edgeLenM < 0.45) return null;
+                const mx = PAD + ((a.x + b.x) / 2) * SCALE;
+                const my = PAD + ((a.y + b.y) / 2) * SCALE;
+                // Offset label slightly outward from centroid so it stays clear of wall & symbols
+                const dx = b.x - a.x;
+                const dy = b.y - a.y;
+                const nx = -dy / edgeLenM;
+                const ny = dx / edgeLenM;
+                const toMidX = (a.x + b.x) / 2 - effectiveArea2D.centroid.x;
+                const toMidY = (a.y + b.y) / 2 - effectiveArea2D.centroid.y;
+                const sign = nx * toMidX + ny * toMidY >= 0 ? 1 : -1;
+                const ox = mx + nx * sign * 15;
+                const oy = my + ny * sign * 15;
+                return (
+                  <g key={`area-edge-dim-${idx}`} transform={`translate(${ox} ${oy})`}>
+                    <rect
+                      x="-24"
+                      y="-7.5"
+                      width="48"
+                      height="14"
+                      rx="2"
+                      fill="#080F20"
+                      fillOpacity="0.92"
+                      stroke="#2C4A78"
+                      strokeWidth="0.8"
+                    />
+                    <text
+                      x="0"
+                      y="2.5"
+                      textAnchor="middle"
+                      fill="#E0F4FF"
+                      fontFamily="Red Hat Mono, monospace"
+                      fontSize="7.8"
+                    >
+                      {formatLength(edgeLenM, units, 1)}
+                    </text>
+                  </g>
+                );
+              })}
+              {/* Label for custom wall-enclosed areas (rooms already display their native room label) */}
+              {effectiveArea2D.source === 'enclosed-walls' && (
+                <g
+                  transform={`translate(${PAD + effectiveArea2D.centroid.x * SCALE} ${PAD + effectiveArea2D.centroid.y * SCALE})`}
+                >
+                  <text
+                    x="0"
+                    y="-4"
+                    textAnchor="middle"
+                    fill="#F5F7FA"
+                    fontFamily="Instrument Sans, sans-serif"
+                    fontSize="10.5"
+                    fontWeight="600"
+                  >
+                    {effectiveArea2D.name}
+                  </text>
+                  <text
+                    x="0"
+                    y="10"
+                    textAnchor="middle"
+                    fill="#7DD3FC"
+                    fontFamily="Red Hat Mono, monospace"
+                    fontSize="8.5"
+                  >
+                    {formatLength(effectiveArea2D.bounds.width, units, 1)} ×{' '}
+                    {formatLength(effectiveArea2D.bounds.height, units, 1)} ·{' '}
+                    {formatArea(effectiveArea2D.areaSqM, units)}
+                  </text>
+                </g>
+              )}
             </g>
           )}
 

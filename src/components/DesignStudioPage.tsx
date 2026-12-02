@@ -101,6 +101,7 @@ import {
   getWiringConfig,
   inferBuildingType,
   isDuplicateWireConnection,
+  INDIAN_STANDARD_WIRE_PRESETS,
   removeFloorFromProject,
   SELECTABLE_WIRE_SIZES_SQ_MM,
   setProjectFloorCountSafely,
@@ -175,6 +176,13 @@ import {
   WallCutawayPreset,
 } from '../utils/studioEditor';
 import { ActiveCableConfigState, CableConfigModal } from './CableConfigModal';
+import {
+  Area2DBoundary,
+  Area2DContextMenuRequest,
+  clampPointToArea,
+  roomToAreaBoundary,
+  Saved2DCameraState,
+} from '../utils/areaNavigation2D';
 import { CanvasContextMenu, CanvasContextMenuItem } from './CanvasContextMenu';
 import { CreateRoomModal } from './CreateRoomModal';
 import { DrawingInstructionsModal } from './DrawingInstructionsModal';
@@ -260,7 +268,21 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   const [lightingMode, setLightingMode] = useState<LightingMode>('daylight');
   const [zoom, setZoom] = useState<number>(100);
   const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [canvasContextMenu, setCanvasContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [canvasContextMenu, setCanvasContextMenu] = useState<{
+    x: number;
+    y: number;
+    area2D?: Area2DBoundary | null;
+    inEnteredArea2D?: boolean;
+    targetPointId?: string | null;
+  } | null>(null);
+  const [selectedArea2D, setSelectedArea2D] = useState<Area2DBoundary | null>(null);
+  const [activeArea2D, setActiveArea2D] = useState<Area2DBoundary | null>(null);
+  const savedCamera2DRef = useRef<Saved2DCameraState | null>(null);
+  const [areaCameraCommand, setAreaCameraCommand] = useState<{
+    kind: 'fit-area';
+    area: Area2DBoundary;
+    nonce: number;
+  } | null>(null);
   const showGrid = true;
   const snapEnabled = true;
   const [activeTool, setActiveTool] = useState<CanvasTool>('select');
@@ -588,6 +610,33 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     if (!isolatedRoomId) return null;
     return project.rooms.find((r) => r.id === isolatedRoomId) ?? null;
   }, [project.rooms, isolatedRoomId]);
+
+  // Keep activeArea2D synchronized if the underlying room is renamed/edited or deleted
+  useEffect(() => {
+    if (!activeArea2D) return;
+    if (activeArea2D.source === 'room' && activeArea2D.roomId) {
+      const liveRoom = project.rooms.find((r) => r.id === activeArea2D.roomId);
+      if (!liveRoom) {
+        const saved = savedCamera2DRef.current;
+        savedCamera2DRef.current = null;
+        setActiveArea2D(null);
+        if (saved) {
+          setZoom(saved.zoom);
+          setPanOffset(saved.panOffset);
+        }
+        return;
+      }
+      if (
+        liveRoom.name !== activeArea2D.name ||
+        liveRoom.x !== activeArea2D.bounds.minX ||
+        liveRoom.y !== activeArea2D.bounds.minY ||
+        liveRoom.width !== activeArea2D.bounds.width ||
+        liveRoom.height !== activeArea2D.bounds.height
+      ) {
+        setActiveArea2D(roomToAreaBoundary(liveRoom));
+      }
+    }
+  }, [project.rooms, activeArea2D]);
 
   useEffect(() => {
     if (isolatedRoomId && !project.rooms.some((r) => r.id === isolatedRoomId)) {
@@ -1078,12 +1127,25 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
           } else if (activeTool !== 'select') {
             setActiveTool('select');
             notify('Switched back to Select tool');
+          } else if (viewMode === '2d' && activeArea2D) {
+            const saved = savedCamera2DRef.current;
+            savedCamera2DRef.current = null;
+            setActiveArea2D(null);
+            if (saved) {
+              setZoom(saved.zoom);
+              setPanOffset(saved.panOffset);
+            } else {
+              setZoom(100);
+              setPanOffset({ x: 0, y: 0 });
+            }
+            notify('Exited Area — restored complete 2D floor plan');
           } else if (isolatedRoomId) {
             setIsolatedRoomId(null);
             notify('Exited Room Top View — restored complete building view');
           } else {
             setAllSelected(false);
             setSelectedEntities([]);
+            setSelectedArea2D(null);
             setInspectorWarning(null);
           }
           break;
@@ -1112,6 +1174,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     openDrawer,
     pendingPlaceItem,
     pendingPlaceFurniture,
+    activeArea2D,
     isolatedRoomId,
     canUndo,
     canRedo,
@@ -1166,9 +1229,22 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     setActiveTool(tool);
     setPendingPlaceItem(null);
     if (tool === 'add-wire') {
-      setWireConfigConfirmed(true);
-      setPendingStartWirePointId(null);
+      setViewMode('2d');
+      const preselectedPoint =
+        selectedPoint &&
+        (allowInterFloorWiring || getItemFloor(selectedPoint) === activeFloor)
+          ? selectedPoint
+          : null;
+      setPendingStartWirePointId(preselectedPoint ? preselectedPoint.id : null);
       setPendingStartWireCoord(null);
+      setWireConfigConfirmed(false);
+      setWireConfigModalOpen(true);
+      notify(
+        preselectedPoint
+          ? `Select Indian Standard cable size (1.5–6 sq.mm) to route from ${preselectedPoint.code}.`
+          : 'Select Indian Standard cable size (1.5–6 sq.mm) to start routing.'
+      );
+      return;
     }
     if (tool !== 'select' && tool !== 'hide-wall') {
       setViewMode('2d');
@@ -1203,9 +1279,105 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     );
   };
 
+  // --- 2D-Only Enter Area / Exit Area Navigation Handlers (never touches 3D viewport) ---
+  const handleEnterArea2D = (area: Area2DBoundary) => {
+    if (viewMode !== '2d') return;
+    if (!activeArea2D) {
+      // Save exact full-plan 2D zoom & pan before entering area
+      savedCamera2DRef.current = {
+        zoom,
+        panOffset: { x: panOffset.x, y: panOffset.y },
+      };
+    }
+    if (area.floor !== activeFloor) {
+      setActiveFloor(area.floor);
+    }
+    setActiveArea2D(area);
+    setSelectedArea2D(area);
+    setAllSelected(false);
+    setSelectedEntities([]);
+    setOpenDrawer(null);
+    setCanvasContextMenu(null);
+    setAreaCameraCommand({
+      kind: 'fit-area',
+      area,
+      nonce: Date.now() + Math.random(),
+    });
+    notify(
+      `Entered Area: "${area.name}" — edit symbols & wiring in original floor-plan coordinates (Right-click or press ESC to exit)`
+    );
+  };
+
+  const handleZoomToArea2D = (area: Area2DBoundary) => {
+    if (viewMode !== '2d') return;
+    setSelectedArea2D(area);
+    setCanvasContextMenu(null);
+    setAreaCameraCommand({
+      kind: 'fit-area',
+      area,
+      nonce: Date.now() + Math.random(),
+    });
+    notify(`Zoomed to "${area.name}"`);
+  };
+
+  const handleFitActiveArea2D = () => {
+    if (viewMode !== '2d' || !activeArea2D) return;
+    setCanvasContextMenu(null);
+    setAreaCameraCommand({
+      kind: 'fit-area',
+      area: activeArea2D,
+      nonce: Date.now() + Math.random(),
+    });
+  };
+
+  const handleExitArea2D = () => {
+    if (!activeArea2D) return;
+    const prevName = activeArea2D.name;
+    const saved = savedCamera2DRef.current;
+    savedCamera2DRef.current = null;
+    setActiveArea2D(null);
+    setCanvasContextMenu(null);
+    if (saved) {
+      setZoom(saved.zoom);
+      setPanOffset(saved.panOffset);
+    } else {
+      setZoom(100);
+      setPanOffset({ x: 0, y: 0 });
+    }
+    notify(`Exited Area "${prevName}" — restored complete 2D floor plan`);
+  };
+
+  const handleRequestAreaContextMenu = (req: Area2DContextMenuRequest) => {
+    setOpenDrawer(null);
+    if (activeArea2D) {
+      setCanvasContextMenu({
+        x: req.clientX,
+        y: req.clientY,
+        area2D: activeArea2D,
+        inEnteredArea2D: true,
+        targetPointId: req.targetPointId ?? null,
+      });
+      return;
+    }
+    setCanvasContextMenu({
+      x: req.clientX,
+      y: req.clientY,
+      area2D: req.targetArea,
+      inEnteredArea2D: false,
+      targetPointId: req.targetPointId ?? null,
+    });
+  };
+
   const handleSwitchFloor = (floorNum: number) => {
     const targetCfg = projectFloors.find((f) => f.floor === floorNum) ?? projectFloors[0];
     if (!targetCfg) return;
+    if (activeArea2D) {
+      savedCamera2DRef.current = null;
+      setActiveArea2D(null);
+      setZoom(100);
+      setPanOffset({ x: 0, y: 0 });
+    }
+    setSelectedArea2D(null);
     setActiveFloor(targetCfg.floor);
     setFloorView3D('active-only');
     setSelectedEntity(null);
@@ -1923,6 +2095,10 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     onUpdateProject(
       (prev) => ({
         ...prev,
+        wiringConfig:
+          prev.wiringConfig && !prev.wiringConfig.showWires
+            ? { ...prev.wiringConfig, showWires: true }
+            : prev.wiringConfig,
         wires: [...(prev.wires ?? []), enrichedWire],
       }),
       true
@@ -2235,7 +2411,40 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   const handlePlaceElectrical = (itemType: ElectricalItemType, libraryItemId?: string) => {
     const libItem = libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[libraryItemId] : undefined;
     const effectiveType: ElectricalItemType = libItem?.itemType ?? itemType;
+
+    // Support placing electrical components directly inside a custom wall-enclosed 2D area
+    if (
+      viewMode === '2d' &&
+      activeArea2D &&
+      activeArea2D.floor === activeFloor &&
+      activeArea2D.source === 'enclosed-walls'
+    ) {
+      const existingCount =
+        project.points.filter((p) =>
+          libraryItemId ? p.libraryItemId === libraryItemId : p.itemType === effectiveType
+        ).length + 1;
+      const offsetAngle = (existingCount * 1.35) % (Math.PI * 2);
+      const rx = Math.min(activeArea2D.bounds.width * 0.24, 0.65);
+      const ry = Math.min(activeArea2D.bounds.height * 0.24, 0.65);
+      const clamped = clampPointToArea(
+        activeArea2D.centroid.x + Math.cos(offsetAngle) * rx,
+        activeArea2D.centroid.y + Math.sin(offsetAngle) * ry,
+        activeArea2D
+      );
+      handlePlacePointAt(effectiveType, clamped.x, clamped.y, '', libraryItemId);
+      return;
+    }
+
+    const activeArea2DRoom =
+      viewMode === '2d' &&
+      activeArea2D &&
+      activeArea2D.floor === activeFloor &&
+      activeArea2D.roomId
+        ? floorProject.rooms.find((r) => r.id === activeArea2D.roomId) ?? null
+        : null;
+
     const targetRoom =
+      activeArea2DRoom ??
       (isolatedRoom && getItemFloor(isolatedRoom) === activeFloor ? isolatedRoom : null) ??
       (selectedRoom && getItemFloor(selectedRoom) === activeFloor ? selectedRoom : null) ??
       floorProject.rooms[0];
@@ -2302,9 +2511,21 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
     const resolvedLibId = libraryItemId ?? pendingPlaceLibraryId ?? undefined;
     const libItem = resolvedLibId ? ELECTRICAL_LIBRARY_BY_ID[resolvedLibId] : undefined;
     const effectiveType: ElectricalItemType = libItem?.itemType ?? itemType;
-    const effectiveRoomId = isolatedRoom ? isolatedRoom.id : roomId;
-    const targetRoom =
-      floorProject.rooms.find((r) => r.id === effectiveRoomId) ?? floorProject.rooms[0];
+    const inCustomEnclosedArea =
+      viewMode === '2d' &&
+      !!activeArea2D &&
+      activeArea2D.floor === activeFloor &&
+      activeArea2D.source === 'enclosed-walls';
+    const effectiveRoomId =
+      viewMode === '2d' && activeArea2D && activeArea2D.floor === activeFloor
+        ? (activeArea2D.roomId ?? '')
+        : isolatedRoom
+          ? isolatedRoom.id
+          : roomId;
+    const targetRoom = inCustomEnclosedArea
+      ? undefined
+      : floorProject.rooms.find((r) => r.id === effectiveRoomId) ??
+        (effectiveRoomId ? undefined : floorProject.rooms[0]);
 
     if (targetRoom) {
       const placed = placeElectricalPointInRoom(project, effectiveType, targetRoom.id, x, y, {
@@ -4017,7 +4238,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                               className="w-28 bg-surface border border-outline rounded-sm px-1.5 py-1 font-mono text-[11px] text-on-surface"
                             >
                               <option value="">Not set</option>
-                              {[...SELECTABLE_WIRE_SIZES_SQ_MM, 6.0, 10.0].map((sz) => (
+                              {[1.0, ...SELECTABLE_WIRE_SIZES_SQ_MM, 10.0].map((sz) => (
                                 <option key={sz} value={sz}>
                                   {sz} sq.mm
                                 </option>
@@ -4707,62 +4928,136 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
               />
             )}
 
-            {/* Extensible Right-Click Canvas Context Menu (2D & 3D) */}
-            {canvasContextMenu && (
+            {/* Extensible Right-Click Canvas Context Menu (2D Area Navigation + Indian Standard Route Cable + General 2D & 3D) */}
+            {canvasContextMenu && (() => {
+              const ctxPoint = canvasContextMenu.targetPointId
+                ? project.points.find((p) => p.id === canvasContextMenu.targetPointId) ?? null
+                : null;
+              const hasSelection = selectedEntities.length > 0 || allSelected || Boolean(ctxPoint);
+              const build2DItems = (): CanvasContextMenuItem[] => {
+                const items: CanvasContextMenuItem[] = [];
+
+                // Area navigation options (only when inside an area or right-clicking an enclosed room/area)
+                if (canvasContextMenu.inEnteredArea2D && activeArea2D) {
+                  items.push(
+                    {
+                      id: 'exit-area',
+                      label: 'Exit Area',
+                      icon: 'close_fullscreen',
+                      shortcut: 'Esc',
+                      onSelect: handleExitArea2D,
+                    },
+                    {
+                      id: 'fit-area-screen',
+                      label: 'Fit Area to Screen',
+                      icon: 'fit_screen',
+                      onSelect: handleFitActiveArea2D,
+                    }
+                  );
+                } else if (canvasContextMenu.area2D && !ctxPoint) {
+                  items.push(
+                    {
+                      id: 'enter-area',
+                      label: 'Enter Area',
+                      icon: 'crop_free',
+                      onSelect: () => handleEnterArea2D(canvasContextMenu.area2D!),
+                    },
+                    {
+                      id: 'zoom-to-area',
+                      label: 'Zoom to Area',
+                      icon: 'zoom_in',
+                      onSelect: () => handleZoomToArea2D(canvasContextMenu.area2D!),
+                    }
+                  );
+                }
+
+                // Core 2D CAD tools (Route Cable uses the exact same Drawing Tools handler)
+                items.push(
+                  {
+                    id: 'select',
+                    label: 'Select',
+                    icon: 'arrow_selector_tool',
+                    dividerBefore: items.length > 0,
+                    onSelect: () => handleSelectTool('select'),
+                  },
+                  {
+                    id: 'route-cable',
+                    label: 'Route Cable',
+                    icon: 'cable',
+                    onSelect: () => {
+                      handleSelectTool('add-wire');
+                      setOpenDrawer(null);
+                    },
+                  },
+                  {
+                    id: 'find',
+                    label: 'Find Component',
+                    icon: 'search',
+                    shortcut: 'Ctrl+F',
+                    onSelect: () => {
+                      setOpenDrawer(null);
+                      setFindOpen(true);
+                    },
+                  },
+                  {
+                    id: 'fit-screen',
+                    label: 'Fit to Screen',
+                    icon: 'fit_screen',
+                    onSelect: canvasContextMenu.inEnteredArea2D && activeArea2D
+                      ? handleFitActiveArea2D
+                      : handleFitToScreen,
+                  },
+                  {
+                    id: 'switch-3d',
+                    label: 'Switch to 3D Preview',
+                    icon: 'view_in_ar',
+                    onSelect: () => requestSwitchTo3D(),
+                  }
+                );
+
+                // Selection actions (Rotate 90° and Delete Selected)
+                if (hasSelection) {
+                  items.push(
+                    {
+                      id: 'rotate',
+                      label: 'Rotate 90°',
+                      icon: 'rotate_right',
+                      dividerBefore: true,
+                      onSelect: handleRotateSelection,
+                    },
+                    {
+                      id: 'delete',
+                      label: 'Delete Selected',
+                      icon: 'delete',
+                      shortcut: 'Del',
+                      danger: true,
+                      onSelect: handleDeleteSelection,
+                    }
+                  );
+                }
+
+                return items;
+              };
+
+              return (
               <CanvasContextMenu
                 x={canvasContextMenu.x}
                 y={canvasContextMenu.y}
                 headerLabel={
                   viewMode === '3d'
                     ? `3D Preview · ${formatFloorLabel(activeFloor)}`
-                    : `2D Canvas · ${formatFloorLabel(activeFloor)}`
+                    : ctxPoint
+                      ? `Component · ${ctxPoint.code}`
+                      : canvasContextMenu.inEnteredArea2D && activeArea2D
+                        ? `Area View · ${activeArea2D.name}`
+                        : canvasContextMenu.area2D
+                          ? `Area · ${canvasContextMenu.area2D.name}`
+                          : `2D Canvas · ${formatFloorLabel(activeFloor)}`
                 }
                 onClose={() => setCanvasContextMenu(null)}
-                items={(
+                items={
                   viewMode === '2d'
-                    ? ([
-                        {
-                          id: 'select',
-                          label: 'Select',
-                          icon: 'arrow_selector_tool',
-                          onSelect: () => handleSelectTool('select'),
-                        },
-                        {
-                          id: 'route-cable',
-                          label: 'Route Cable',
-                          icon: 'cable',
-                          onSelect: () => handleSelectTool('add-wire'),
-                        },
-                        {
-                          id: 'find',
-                          label: 'Find Component',
-                          icon: 'search',
-                          shortcut: 'Ctrl+F',
-                          onSelect: () => {
-                            setOpenDrawer(null);
-                            setFindOpen(true);
-                          },
-                        },
-                        {
-                          id: 'fit-screen',
-                          label: 'Fit to Screen',
-                          icon: 'fit_screen',
-                          onSelect: handleFitToScreen,
-                        },
-                        {
-                          id: 'switch-3d',
-                          label: 'Switch to 3D Preview',
-                          icon: 'view_in_ar',
-                          onSelect: () => requestSwitchTo3D(),
-                        },
-                        {
-                          id: 'rotate',
-                          label: 'Rotate 90°',
-                          icon: 'rotate_right',
-                          disabled: selectedEntities.length === 0 && !allSelected,
-                          onSelect: handleRotateSelection,
-                        },
-                      ] satisfies CanvasContextMenuItem[])
+                    ? build2DItems()
                     : ([
                         {
                           id: 'find',
@@ -4888,12 +5183,81 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                           onSelect: handleDeleteSelection,
                         },
                       ] satisfies CanvasContextMenuItem[])
-                )}
+                }
               />
+              );
+            })()}
+
+            {/* 2D ENTER AREA NAVIGATION BAR (Strictly 2D CAD Editor Only) */}
+            {viewMode === '2d' && activeArea2D && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.stopPropagation()}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-surface-container border-b border-primary/60 z-30"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-primary uppercase">
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      crop_free
+                    </span>
+                    <span>Area View: {activeArea2D.name}</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-on-surface-variant">
+                    {formatLength(activeArea2D.bounds.width, units)} ×{' '}
+                    {formatLength(activeArea2D.bounds.height, units)} ·{' '}
+                    {formatArea(activeArea2D.areaSqM, units)}
+                  </span>
+                  {floorProject.rooms.length > 0 && (
+                    <select
+                      aria-label="Switch active 2D area"
+                      value={activeArea2D.roomId ?? ''}
+                      onChange={(e) => {
+                        const target = floorProject.rooms.find((r) => r.id === e.target.value);
+                        if (target) handleEnterArea2D(roomToAreaBoundary(target));
+                      }}
+                      className="bg-surface border border-outline rounded-sm px-2 py-0.5 font-body text-xs text-on-surface focus:border-primary focus:outline-none"
+                    >
+                      {!activeArea2D.roomId && (
+                        <option value="" className="bg-surface-container">
+                          {activeArea2D.name} (Custom)
+                        </option>
+                      )}
+                      {floorProject.rooms.map((rm) => (
+                        <option key={rm.id} value={rm.id} className="bg-surface-container">
+                          {rm.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleFitActiveArea2D}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm bg-surface-container-low border border-outline hover:border-primary text-on-surface font-label text-[11px] cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[13px] text-primary" aria-hidden="true">
+                      fit_screen
+                    </span>
+                    <span>Fit Area to Screen</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExitArea2D}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-sm bg-primary text-on-primary font-label text-[11px] uppercase cursor-pointer hover:opacity-90"
+                  >
+                    <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                      close_fullscreen
+                    </span>
+                    <span>Exit Area (Esc)</span>
+                  </button>
+                </div>
+              </div>
             )}
 
             {/* ISOLATED ROOM-LEVEL ELECTRICAL DESIGN BANNER & QUICK DRAG-AND-DROP TRAY */}
-            {isolatedRoom && (
+            {isolatedRoom && !(viewMode === '2d' && activeArea2D) && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
                 className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-surface-container border-b border-primary/60 z-30"
@@ -5036,33 +5400,37 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   })}
                 </div>
 
-                {/* Wire Size Quick Selector (1, 1.5, 2, 2.5, 3, 4 sq.mm) */}
-                <select
-                  aria-label="Cable size sq.mm"
-                  value={activeCableSpec.cableSizeSqMm ?? ''}
-                  onChange={(e) =>
-                    setActiveCableSpec((prev) => ({
-                      ...prev,
-                      cableSizeSqMm: e.target.value === '' ? null : Number(e.target.value),
-                    }))
-                  }
-                  className="bg-surface border border-outline rounded-sm px-1.5 py-0.5 font-mono text-[11px] text-on-surface"
-                >
-                  <option value="">Size...</option>
-                  {(activeCableSpec.cableSizeSqMm != null &&
-                  !(SELECTABLE_WIRE_SIZES_SQ_MM as readonly number[]).includes(
-                    activeCableSpec.cableSizeSqMm
-                  )
-                    ? [...SELECTABLE_WIRE_SIZES_SQ_MM, activeCableSpec.cableSizeSqMm].sort(
-                        (a, b) => a - b
-                      )
-                    : [...SELECTABLE_WIRE_SIZES_SQ_MM]
-                  ).map((sz) => (
-                    <option key={sz} value={sz}>
-                      {sz} sq.mm
-                    </option>
-                  ))}
-                </select>
+                {/* Indian Standard Wire Size Quick Selector (IS 694: 1.5, 2.5, 3, 4, 6 sq.mm) */}
+                <div className="flex items-center gap-1" role="group" aria-label="Indian Standard wire size sq.mm">
+                  <span className="font-mono text-[10px] uppercase text-secondary mr-0.5">
+                    IS 694:
+                  </span>
+                  {INDIAN_STANDARD_WIRE_PRESETS.map((preset) => {
+                    const active = activeCableSpec.cableSizeSqMm === preset.sizeSqMm;
+                    return (
+                      <button
+                        key={preset.sizeSqMm}
+                        type="button"
+                        title={`${preset.label} (${preset.standardCode}) — ${preset.typicalUse} (~${preset.maxCurrentCuA}A Cu)`}
+                        onClick={() =>
+                          setActiveCableSpec((prev) => ({
+                            ...prev,
+                            cableSizeSqMm: preset.sizeSqMm,
+                            wireType: prev.productId ? prev.wireType : preset.wireType,
+                            specification: prev.productId ? prev.specification : preset.specification,
+                          }))
+                        }
+                        className={`px-1.5 py-0.5 rounded-sm border font-mono text-[11px] tabular-nums cursor-pointer ${
+                          active
+                            ? 'bg-primary text-on-primary border-primary font-bold'
+                            : 'bg-surface border-outline-variant text-on-surface hover:border-primary'
+                        }`}
+                      >
+                        {preset.sizeSqMm}mm²
+                      </button>
+                    );
+                  })}
+                </div>
 
                 {/* Active Spec Summary Pill */}
                 {(activeCableSpec.brand || activeCableSpec.wireType) && (
@@ -5208,6 +5576,11 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 onToggleHideWall={handleToggleHideWall}
                 onUpdateWallEndpoints={handleUpdateWallEndpoints}
                 onMaterializeAndSelectWall={handleMaterializeAndSelectWall}
+                selectedArea2D={selectedArea2D}
+                activeArea2D={activeArea2D}
+                areaCameraCommand={areaCameraCommand}
+                onSelectArea2D={setSelectedArea2D}
+                onRequestAreaContextMenu={handleRequestAreaContextMenu}
                 onAddStaircase={handleAddStaircase}
                 onMoveStaircase={handleMoveStaircase}
                 onCreateWire={handleCreateWire}
@@ -7837,6 +8210,9 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
               setWireConfigModalOpen(false);
               setPendingStartWirePointId(null);
               setPendingStartWireCoord(null);
+              if (!wireConfigConfirmed) {
+                setActiveTool('select');
+              }
             }}
           />
         );

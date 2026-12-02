@@ -43,6 +43,21 @@ export interface EmployeeRegistrationInput {
   confirmPassword: string;
 }
 
+export interface AdminUpdateEmployeeInput {
+  fullName: string;
+  employeeId: string;
+  username?: string;
+  email: string;
+  mobile: string;
+  password?: string;
+  confirmPassword?: string;
+}
+
+export interface AdminUpdateEmployeeResult {
+  profile: EmployeeProfile;
+  passwordUpdated: boolean;
+}
+
 export interface RegistrationAvailability {
   emailTaken: boolean;
   usernameTaken: boolean;

@@ -34,6 +34,11 @@ import {
   ensureCloudProjectStorageProvisioned,
   getCloudProjectStorageStatus,
 } from './src/server/supabaseProjectProvisioner';
+import {
+  handleAdminDeleteEmployee,
+  handleAdminUpdateEmployee,
+  verifyStrictSupabaseAdminRequest,
+} from './src/server/adminEmployeeManagement';
 
 const execFileAsync = promisify(execFile);
 
@@ -2040,6 +2045,90 @@ export function createApp() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Automatic cloud project provisioning failed.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // ADMIN EMPLOYEE MANAGEMENT API (EDIT PROFILE/CREDENTIALS & DELETE ACCOUNT)
+  // --------------------------------------------------------------------------
+  app.patch('/api/admin/employees/:profileId', async (req: Request, res: Response) => {
+    const auth = await verifyStrictSupabaseAdminRequest(req);
+    if (!auth.ok || !auth.sb || !auth.adminAuthUserId) {
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code ?? 'UNAUTHORIZED',
+        error: auth.error ?? 'Unauthorized.',
+      });
+      return;
+    }
+
+    try {
+      const result = await handleAdminUpdateEmployee(
+        auth.sb,
+        auth.adminAuthUserId,
+        String(req.params.profileId || ''),
+        req.body
+      );
+      if (!result.ok || !result.data) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code ?? 'UPDATE_FAILED',
+          error: result.error ?? 'Failed to update employee account.',
+          ...(result.fieldErrors ? { fieldErrors: result.fieldErrors } : {}),
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        profile: result.data.profile,
+        passwordUpdated: result.data.passwordUpdated,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        error: err instanceof Error ? err.message : 'Failed to update employee account.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/employees/:profileId', async (req: Request, res: Response) => {
+    const auth = await verifyStrictSupabaseAdminRequest(req);
+    if (!auth.ok || !auth.sb || !auth.adminAuthUserId) {
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code ?? 'UNAUTHORIZED',
+        error: auth.error ?? 'Unauthorized.',
+      });
+      return;
+    }
+
+    try {
+      const result = await handleAdminDeleteEmployee(
+        auth.sb,
+        auth.adminAuthUserId,
+        String(req.params.profileId || '')
+      );
+      if (!result.ok || !result.data) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code ?? 'DELETE_FAILED',
+          error: result.error ?? 'Failed to delete employee account.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        ...result.data,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        error: err instanceof Error ? err.message : 'Failed to delete employee account.',
       });
     }
   });

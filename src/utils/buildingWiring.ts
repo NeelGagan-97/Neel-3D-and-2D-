@@ -48,10 +48,10 @@ export const CIRCUIT_CABLE_RANGES: Record<CircuitCategoryKind, CircuitCableRange
     kind: 'power',
     label: 'Heating / Power Circuits',
     minSqMm: 2.5,
-    maxSqMm: 4.0,
-    recommendedOptionsSqMm: [2.5, 4.0],
+    maxSqMm: 6.0,
+    recommendedOptionsSqMm: [2.5, 3.0, 4.0, 6.0],
     disclaimer:
-      'Configurable design range (2.5–4.0 sq.mm). Final conductor sizing must be verified against appliance load, ambient derating, breaker rating, and applicable local wiring standards.',
+      'Configurable design range (2.5–6.0 sq.mm per IS 694 / IS 732). Final conductor sizing must be verified against appliance load, ambient derating, breaker rating, and applicable local wiring standards.',
   },
 };
 
@@ -92,8 +92,78 @@ export function validateCableSizeForCircuit(
   return { status: 'ok', range };
 }
 
-/** Standard selectable single-core / building wire cross-sections (sq.mm). */
-export const SELECTABLE_WIRE_SIZES_SQ_MM = [1, 1.5, 2, 2.5, 3, 4] as const;
+/** Standard selectable Indian Standard (IS 694 / IS 732) building wire cross-sections (sq.mm). */
+export const SELECTABLE_WIRE_SIZES_SQ_MM = [1.5, 2.5, 3, 4, 6] as const;
+
+export interface IndianStandardWirePreset {
+  sizeSqMm: (typeof SELECTABLE_WIRE_SIZES_SQ_MM)[number];
+  label: string;
+  shortUse: string;
+  typicalUse: string;
+  standardCode: string;
+  maxCurrentCuA: number;
+  recommendedMcbA: number;
+  wireType: string;
+  specification: string;
+}
+
+export const INDIAN_STANDARD_WIRE_PRESETS: readonly IndianStandardWirePreset[] = [
+  {
+    sizeSqMm: 1.5,
+    label: '1.5 sq.mm',
+    shortUse: 'Lights / Fans',
+    typicalUse: 'Lighting, Ceiling Fans & 6A Switchboards',
+    standardCode: 'IS 694:2010',
+    maxCurrentCuA: 14.5,
+    recommendedMcbA: 10,
+    wireType: 'FR-LSH PVC Insulated Copper',
+    specification: 'IS 694 1100V Multi-Strand Cu',
+  },
+  {
+    sizeSqMm: 2.5,
+    label: '2.5 sq.mm',
+    shortUse: 'Sockets / 6A-16A',
+    typicalUse: '6A / 16A Power Sockets & General Outlets',
+    standardCode: 'IS 694:2010',
+    maxCurrentCuA: 20,
+    recommendedMcbA: 16,
+    wireType: 'FR-LSH PVC Insulated Copper',
+    specification: 'IS 694 1100V Multi-Strand Cu',
+  },
+  {
+    sizeSqMm: 3,
+    label: '3 sq.mm',
+    shortUse: 'Sub-Circuit',
+    typicalUse: 'Kitchen Appliances & Heavy Sub-Circuits',
+    standardCode: 'IS 694:2010',
+    maxCurrentCuA: 23,
+    recommendedMcbA: 20,
+    wireType: 'FR-LSH PVC Insulated Copper',
+    specification: 'IS 694 1100V Multi-Strand Cu',
+  },
+  {
+    sizeSqMm: 4,
+    label: '4 sq.mm',
+    shortUse: 'AC / Geyser',
+    typicalUse: 'Split AC, Geyser & 16A Heavy Power Line',
+    standardCode: 'IS 694:2010',
+    maxCurrentCuA: 27,
+    recommendedMcbA: 25,
+    wireType: 'FR-LSH PVC Insulated Copper',
+    specification: 'IS 694 1100V Multi-Strand Cu',
+  },
+  {
+    sizeSqMm: 6,
+    label: '6 sq.mm',
+    shortUse: 'Main / DB Feeder',
+    typicalUse: 'Main / Sub-Main DB Feeder & High Load',
+    standardCode: 'IS 694:2010',
+    maxCurrentCuA: 34,
+    recommendedMcbA: 32,
+    wireType: 'FR-LSH PVC Insulated Copper',
+    specification: 'IS 694 1100V Multi-Strand Cu',
+  },
+] as const;
 
 export type CableInstallationCondition =
   | 'concealed-conduit'

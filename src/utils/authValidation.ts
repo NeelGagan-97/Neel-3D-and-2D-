@@ -1,5 +1,6 @@
 import {
   AdminDashboardStats,
+  AdminUpdateEmployeeInput,
   AppRoute,
   AuthValidationResult,
   EmployeeProfile,
@@ -10,6 +11,11 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,32}$/;
 const EMPLOYEE_ID_REGEX = /^[A-Za-z0-9_-]{3,24}$/;
 const MOBILE_REGEX = /^\+?[0-9\s\-()]{7,20}$/;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_REGEX.test(value.trim());
+}
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -107,6 +113,79 @@ export function validateRegistrationInput(
     fieldErrors.confirmPassword = 'Please confirm your password.';
   } else if (input.password !== input.confirmPassword) {
     fieldErrors.confirmPassword = 'Passwords do not match.';
+  }
+
+  return {
+    valid: Object.keys(fieldErrors).length === 0,
+    fieldErrors,
+  };
+}
+
+export function validateAdminEmployeeEditInput(
+  input: AdminUpdateEmployeeInput
+): AuthValidationResult {
+  const fieldErrors: Record<string, string> = {};
+
+  const fullName = input.fullName.trim();
+  const employeeId = input.employeeId.trim();
+  const username = typeof input.username === 'string' ? input.username.trim() : '';
+  const email = normalizeEmail(input.email);
+  const mobile = input.mobile.trim();
+  const password = typeof input.password === 'string' ? input.password : '';
+  const confirmPassword = typeof input.confirmPassword === 'string' ? input.confirmPassword : '';
+
+  if (!fullName) {
+    fieldErrors.fullName = 'Employee name is required.';
+  } else if (fullName.length < 2) {
+    fieldErrors.fullName = 'Employee name must be at least 2 characters.';
+  } else if (fullName.length > 100) {
+    fieldErrors.fullName = 'Employee name must be 100 characters or fewer.';
+  }
+
+  if (!employeeId) {
+    fieldErrors.employeeId = 'Employee ID is required.';
+  } else if (!EMPLOYEE_ID_REGEX.test(employeeId)) {
+    fieldErrors.employeeId =
+      'Employee ID must be 3–24 characters using letters, numbers, hyphens, or underscores.';
+  }
+
+  if (input.username !== undefined) {
+    if (!username) {
+      fieldErrors.username = 'Username is required.';
+    } else if (!USERNAME_REGEX.test(username)) {
+      fieldErrors.username =
+        'Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.';
+    }
+  }
+
+  if (!email) {
+    fieldErrors.email = 'Email address is required.';
+  } else if (!EMAIL_REGEX.test(email)) {
+    fieldErrors.email = 'Enter a valid email address.';
+  }
+
+  const digitsOnly = mobile.replace(/\D/g, '');
+  if (!mobile) {
+    fieldErrors.mobile = 'Mobile number is required.';
+  } else if (!MOBILE_REGEX.test(mobile) || digitsOnly.length < 7 || digitsOnly.length > 15) {
+    fieldErrors.mobile = 'Enter a valid mobile number (7–15 digits).';
+  }
+
+  if (password || confirmPassword) {
+    if (!password) {
+      fieldErrors.password = 'Enter a new password or clear the confirmation field.';
+    } else {
+      const passwordErr = validatePasswordStrength(password);
+      if (passwordErr) {
+        fieldErrors.password = passwordErr;
+      }
+    }
+
+    if (!confirmPassword) {
+      fieldErrors.confirmPassword = 'Please confirm the new password.';
+    } else if (password && password !== confirmPassword) {
+      fieldErrors.confirmPassword = 'Passwords do not match.';
+    }
   }
 
   return {

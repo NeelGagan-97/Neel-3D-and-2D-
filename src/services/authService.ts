@@ -2,6 +2,8 @@ import type { Session, SupabaseClient, User } from '@supabase/supabase-js';
 import { supabase as defaultSupabaseClient } from '../lib/supabase';
 import {
   AccountStatus,
+  AdminUpdateEmployeeInput,
+  AdminUpdateEmployeeResult,
   EmployeeProfile,
   EmployeeRegistrationInput,
   EmployeeRole,
@@ -13,6 +15,7 @@ import {
   normalizeEmail,
   normalizeEmployeeId,
   normalizeUsername,
+  validateAdminEmployeeEditInput,
   validateForgotPasswordEmail,
   validateLoginInput,
   validateRegistrationInput,
@@ -1662,4 +1665,446 @@ export async function adminUpdateEmployeeStatus(
     ok: true,
     data: normalized,
   };
+}
+
+function resolveAdminEmployeeApiBaseUrl(): string {
+  const configured =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_API_BASE_URL === 'string'
+      ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/+$/, '')
+      : '';
+  return configured;
+}
+
+/**
+ * Admin-only employee profile & credential update (name, employee ID, optional username,
+ * email, mobile, and optional new stored password).
+ * Primary path: authenticated server endpoint PATCH /api/admin/employees/:profileId
+ * (uses Supabase GoTrue Admin API via server-side service role key).
+ * Fallback path: hardened SECURITY DEFINER RPC `admin_update_employee_profile` when
+ * the server API is unavailable or unconfigured.
+ */
+export async function adminUpdateEmployeeProfile(
+  targetProfile: EmployeeProfile,
+  input: AdminUpdateEmployeeInput,
+  actingAdmin: EmployeeProfile | null,
+  client?: SupabaseClient | null,
+  fetchImpl?: typeof fetch
+): Promise<AuthActionResult<AdminUpdateEmployeeResult>> {
+  if (!isApprovedAdmin(actingAdmin) || !actingAdmin) {
+    return {
+      ok: false,
+      error: 'Forbidden: Only an approved administrator can edit employee accounts.',
+      errorKind: 'rls',
+    };
+  }
+
+  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) {
+    return {
+      ok: false,
+      error: 'Administrators cannot modify their own account through employee management.',
+    };
+  }
+
+  if (targetProfile.role === 'ADMIN') {
+    return {
+      ok: false,
+      error: 'Administrator accounts cannot be modified through employee management actions.',
+    };
+  }
+
+  const validation = validateAdminEmployeeEditInput(input);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      error: 'Please correct the highlighted fields before saving.',
+      fieldErrors: validation.fieldErrors,
+    };
+  }
+
+  const sb = getClient(client);
+  if (!sb) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY).',
+    };
+  }
+
+  const sessionCheck = await ensureActiveSession(sb);
+  if (!sessionCheck.session) {
+    return {
+      ok: false,
+      error:
+        sessionCheck.error ??
+        'Your authentication session is missing or expired. Please sign in again.',
+      errorKind: sessionCheck.errorKind ?? 'auth',
+    };
+  }
+
+  const sessionUserId = sessionCheck.session.user.id;
+  if (!isApprovedAdmin(actingAdmin, sessionUserId)) {
+    return {
+      ok: false,
+      error: 'Forbidden: Active session does not match an approved administrator profile.',
+      errorKind: 'rls',
+    };
+  }
+
+  if (targetProfile.auth_user_id === sessionUserId) {
+    return {
+      ok: false,
+      error: 'Administrators cannot modify their own account through employee management.',
+    };
+  }
+
+  const normalizedPayload: AdminUpdateEmployeeInput = {
+    fullName: input.fullName.trim(),
+    employeeId: normalizeEmployeeId(input.employeeId),
+    ...(input.username !== undefined ? { username: normalizeUsername(input.username) } : {}),
+    email: normalizeEmail(input.email),
+    mobile: input.mobile.trim(),
+    ...(input.password && input.password.length > 0
+      ? { password: input.password, confirmPassword: input.confirmPassword ?? input.password }
+      : {}),
+  };
+
+  let shouldFallbackToRpc = false;
+  const activeFetch = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+
+  if (activeFetch && (fetchImpl || typeof window !== 'undefined')) {
+    try {
+      const apiBase = resolveAdminEmployeeApiBaseUrl();
+      const resp = await withTimeout(
+        activeFetch(`${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${sessionCheck.session.access_token}`,
+          },
+          body: JSON.stringify(normalizedPayload),
+        }),
+        AUTH_TIMEOUT_MS,
+        'Employee profile update'
+      );
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          code?: string;
+          error?: string;
+          fieldErrors?: Record<string, string>;
+          profile?: unknown;
+          passwordUpdated?: boolean;
+        };
+
+        if (resp.ok && json.ok && json.profile) {
+          const normalized = normalizeEmployeeProfileRow(json.profile);
+          if (!normalized) {
+            return {
+              ok: false,
+              error: 'Employee update did not return a valid profile record.',
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              profile: normalized,
+              passwordUpdated: Boolean(json.passwordUpdated ?? normalizedPayload.password),
+            },
+          };
+        }
+
+        if (resp.status === 503 && json.code === 'SERVER_ADMIN_NOT_CONFIGURED') {
+          shouldFallbackToRpc = true;
+        } else {
+          return {
+            ok: false,
+            error: json.error || 'Failed to update employee account.',
+            errorCode: json.code,
+            httpStatus: resp.status,
+            fieldErrors: json.fieldErrors,
+          };
+        }
+      } else {
+        // Static deployment returned HTML or non-JSON response -> fall back to Supabase RPC
+        shouldFallbackToRpc = true;
+      }
+    } catch {
+      shouldFallbackToRpc = true;
+    }
+  } else {
+    shouldFallbackToRpc = true;
+  }
+
+  if (!shouldFallbackToRpc) {
+    return {
+      ok: false,
+      error: 'Unable to update employee account.',
+    };
+  }
+
+  // Fallback path: hardened SECURITY DEFINER RPC `admin_update_employee_profile`
+  if (typeof sb.rpc !== 'function') {
+    return {
+      ok: false,
+      error:
+        'Employee profile editing requires server-side SUPABASE_SERVICE_ROLE_KEY or the admin_update_employee_profile Supabase migration (006).',
+    };
+  }
+
+  try {
+    const rpcRes = await withTimeout(
+      sb.rpc('admin_update_employee_profile', {
+        p_profile_id: targetProfile.id,
+        p_full_name: normalizedPayload.fullName,
+        p_employee_id: normalizedPayload.employeeId,
+        p_email: normalizedPayload.email,
+        p_mobile: normalizedPayload.mobile,
+        p_username: normalizedPayload.username ?? null,
+        p_new_password: normalizedPayload.password ?? null,
+      }),
+      AUTH_TIMEOUT_MS,
+      'Admin employee update'
+    );
+
+    if (rpcRes.error) {
+      if (isMissingRpcError(rpcRes.error)) {
+        return {
+          ok: false,
+          error:
+            'Editing employee accounts requires either SUPABASE_SERVICE_ROLE_KEY on the server or applying supabase/migrations/006_admin_employee_edit_delete.sql in Supabase.',
+        };
+      }
+
+      if (rpcRes.error.code === '23505') {
+        const mapped = mapSignUpError(
+          rpcRes.error.message ?? '',
+          rpcRes.error.code,
+          rpcRes.error.details
+        );
+        return {
+          ok: false,
+          error: mapped.error,
+          fieldErrors: mapped.fieldErrors,
+          errorCode: rpcRes.error.code,
+          httpStatus: rpcRes.status,
+        };
+      }
+
+      return {
+        ok: false,
+        error: rpcRes.error.message || 'Administrative employee update failed.',
+        errorCode: rpcRes.error.code,
+        httpStatus: rpcRes.status,
+      };
+    }
+
+    const updatedRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+    const normalized = normalizeEmployeeProfileRow(updatedRow);
+    if (!normalized) {
+      return {
+        ok: false,
+        error: 'Administrative employee update did not return an updated employee record.',
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        profile: normalized,
+        passwordUpdated: Boolean(normalizedPayload.password),
+      },
+    };
+  } catch (err) {
+    const classified = classifyProfileFetchError(err);
+    return {
+      ok: false,
+      error: classified.error,
+      errorKind: classified.errorKind,
+      errorCode: classified.errorCode,
+    };
+  }
+}
+
+/**
+ * Admin-only permanent employee deletion (removes public.employee_profiles record
+ * AND stored Supabase Auth user/password credentials).
+ * Strictly blocks deleting self or any ADMIN account.
+ */
+export async function adminDeleteEmployee(
+  targetProfile: EmployeeProfile,
+  actingAdmin: EmployeeProfile | null,
+  client?: SupabaseClient | null,
+  fetchImpl?: typeof fetch
+): Promise<AuthActionResult<{ deletedProfileId: string }>> {
+  if (!isApprovedAdmin(actingAdmin) || !actingAdmin) {
+    return {
+      ok: false,
+      error: 'Forbidden: Only an approved administrator can delete employee accounts.',
+      errorKind: 'rls',
+    };
+  }
+
+  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) {
+    return {
+      ok: false,
+      error: 'Administrators cannot delete their own account.',
+    };
+  }
+
+  if (targetProfile.role === 'ADMIN') {
+    return {
+      ok: false,
+      error: 'Administrator accounts cannot be deleted through employee management.',
+    };
+  }
+
+  const sb = getClient(client);
+  if (!sb) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY).',
+    };
+  }
+
+  const sessionCheck = await ensureActiveSession(sb);
+  if (!sessionCheck.session) {
+    return {
+      ok: false,
+      error:
+        sessionCheck.error ??
+        'Your authentication session is missing or expired. Please sign in again.',
+      errorKind: sessionCheck.errorKind ?? 'auth',
+    };
+  }
+
+  const sessionUserId = sessionCheck.session.user.id;
+  if (!isApprovedAdmin(actingAdmin, sessionUserId)) {
+    return {
+      ok: false,
+      error: 'Forbidden: Active session does not match an approved administrator profile.',
+      errorKind: 'rls',
+    };
+  }
+
+  if (targetProfile.auth_user_id === sessionUserId) {
+    return {
+      ok: false,
+      error: 'Administrators cannot delete their own account.',
+    };
+  }
+
+  let shouldFallbackToRpc = false;
+  const activeFetch = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+
+  if (activeFetch && (fetchImpl || typeof window !== 'undefined')) {
+    try {
+      const apiBase = resolveAdminEmployeeApiBaseUrl();
+      const resp = await withTimeout(
+        activeFetch(`${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}`, {
+          method: 'DELETE',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${sessionCheck.session.access_token}`,
+          },
+        }),
+        AUTH_TIMEOUT_MS,
+        'Employee deletion'
+      );
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          code?: string;
+          error?: string;
+          deletedProfileId?: string;
+        };
+
+        if (resp.ok && json.ok) {
+          return {
+            ok: true,
+            data: { deletedProfileId: json.deletedProfileId ?? targetProfile.id },
+          };
+        }
+
+        if (resp.status === 503 && json.code === 'SERVER_ADMIN_NOT_CONFIGURED') {
+          shouldFallbackToRpc = true;
+        } else {
+          return {
+            ok: false,
+            error: json.error || 'Failed to delete employee account.',
+            errorCode: json.code,
+            httpStatus: resp.status,
+          };
+        }
+      } else {
+        shouldFallbackToRpc = true;
+      }
+    } catch {
+      shouldFallbackToRpc = true;
+    }
+  } else {
+    shouldFallbackToRpc = true;
+  }
+
+  if (!shouldFallbackToRpc) {
+    return {
+      ok: false,
+      error: 'Unable to delete employee account.',
+    };
+  }
+
+  if (typeof sb.rpc !== 'function') {
+    return {
+      ok: false,
+      error:
+        'Deleting employee accounts requires server-side SUPABASE_SERVICE_ROLE_KEY or the admin_delete_employee_profile Supabase migration (006).',
+    };
+  }
+
+  try {
+    const rpcRes = await withTimeout(
+      sb.rpc('admin_delete_employee_profile', {
+        p_profile_id: targetProfile.id,
+      }),
+      AUTH_TIMEOUT_MS,
+      'Admin employee deletion'
+    );
+
+    if (rpcRes.error) {
+      if (isMissingRpcError(rpcRes.error)) {
+        return {
+          ok: false,
+          error:
+            'Deleting employee accounts requires either SUPABASE_SERVICE_ROLE_KEY on the server or applying supabase/migrations/006_admin_employee_edit_delete.sql in Supabase.',
+        };
+      }
+
+      return {
+        ok: false,
+        error: rpcRes.error.message || 'Administrative employee deletion failed.',
+        errorCode: rpcRes.error.code,
+        httpStatus: rpcRes.status,
+      };
+    }
+
+    return {
+      ok: true,
+      data: { deletedProfileId: targetProfile.id },
+    };
+  } catch (err) {
+    const classified = classifyProfileFetchError(err);
+    return {
+      ok: false,
+      error: classified.error,
+      errorKind: classified.errorKind,
+      errorCode: classified.errorCode,
+    };
+  }
 }

@@ -550,5 +550,19 @@ export function findNearestWallAttachment(
 }
 
 export function isPointInsideRoom(room: RoomZone, x: number, y: number): boolean {
+  if (Array.isArray(room.polygon) && room.polygon.length >= 3) {
+    let inside = false;
+    const poly = room.polygon;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i].x;
+      const yi = poly[i].y;
+      const xj = poly[j].x;
+      const yj = poly[j].y;
+      const intersects =
+        yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi;
+      if (intersects) inside = !inside;
+    }
+    return inside;
+  }
   return x >= room.x && x <= room.x + room.width && y >= room.y && y <= room.y + room.height;
 }

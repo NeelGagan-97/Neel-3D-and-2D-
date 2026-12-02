@@ -1,13 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import {
+  adminDeleteEmployee,
   adminGetEmployeeProfile,
+  adminUpdateEmployeeProfile,
   adminUpdateEmployeeStatus,
   fetchAllEmployeeProfiles,
 } from '../../services/authService';
-import { AccountStatus, AppRoute, EmployeeProfile } from '../../types/auth';
+import {
+  AccountStatus,
+  AdminUpdateEmployeeInput,
+  AppRoute,
+  EmployeeProfile,
+} from '../../types/auth';
 import { ScreenId, ViewMode } from '../../types/design';
-import { computeAdminStats, isApprovedAdmin } from '../../utils/authValidation';
+import {
+  computeAdminStats,
+  isApprovedAdmin,
+  validateAdminEmployeeEditInput,
+} from '../../utils/authValidation';
 import { Navbar } from '../Navbar';
 
 interface AdminDashboardPageProps {
@@ -23,6 +34,16 @@ interface PendingConfirmation {
   action: AdminActionType;
   targetStatus: Extract<AccountStatus, 'APPROVED' | 'REJECTED' | 'SUSPENDED'>;
 }
+
+const EMPTY_EDIT_FORM: AdminUpdateEmployeeInput = {
+  fullName: '',
+  employeeId: '',
+  username: '',
+  email: '',
+  mobile: '',
+  password: '',
+  confirmPassword: '',
+};
 
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -82,6 +103,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [selectedEmployee, setSelectedEmployee] = useState<EmployeeProfile | null>(null);
   const [confirmAction, setConfirmAction] = useState<PendingConfirmation | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
+
+  const [editingEmployee, setEditingEmployee] = useState<EmployeeProfile | null>(null);
+  const [editForm, setEditForm] = useState<AdminUpdateEmployeeInput>(EMPTY_EDIT_FORM);
+  const [editFieldErrors, setEditFieldErrors] = useState<Record<string, string>>({});
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [showEditPassword, setShowEditPassword] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<EmployeeProfile | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteLoading, setDeleteLoading] = useState(false);
 
   const loadEmployees = useCallback(async () => {
     if (!isVerifiedAdmin || !currentAdmin) {
@@ -195,6 +227,128 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       });
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const openEditModal = (emp: EmployeeProfile) => {
+    setEditingEmployee(emp);
+    setEditForm({
+      fullName: emp.full_name,
+      employeeId: emp.employee_id,
+      username: emp.username,
+      email: emp.email,
+      mobile: emp.mobile ?? '',
+      password: '',
+      confirmPassword: '',
+    });
+    setEditFieldErrors({});
+    setEditError(null);
+    setShowEditPassword(false);
+  };
+
+  const closeEditModal = () => {
+    if (editSaving) return;
+    setEditingEmployee(null);
+    setEditForm(EMPTY_EDIT_FORM);
+    setEditFieldErrors({});
+    setEditError(null);
+    setShowEditPassword(false);
+  };
+
+  const updateEditField = (key: keyof AdminUpdateEmployeeInput, value: string) => {
+    setEditForm((prev) => ({ ...prev, [key]: value }));
+    if (editFieldErrors[key]) {
+      setEditFieldErrors((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+    if (editError) setEditError(null);
+  };
+
+  const handleSaveEmployeeEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingEmployee || editSaving) return;
+
+    const validation = validateAdminEmployeeEditInput(editForm);
+    if (!validation.valid) {
+      setEditFieldErrors(validation.fieldErrors);
+      setEditError('Please correct the highlighted fields before saving.');
+      return;
+    }
+
+    setEditSaving(true);
+    setEditError(null);
+    setEditFieldErrors({});
+    setToast(null);
+
+    try {
+      const res = await adminUpdateEmployeeProfile(editingEmployee, editForm, currentAdmin);
+      if (!res.ok || !res.data) {
+        if (res.fieldErrors) {
+          setEditFieldErrors(res.fieldErrors);
+        }
+        setEditError(res.error ?? 'Failed to update employee account.');
+        return;
+      }
+
+      const { profile: updated, passwordUpdated } = res.data;
+      if (selectedEmployee?.id === updated.id) {
+        setSelectedEmployee(updated);
+      }
+
+      setEditingEmployee(null);
+      setEditForm(EMPTY_EDIT_FORM);
+      setShowEditPassword(false);
+      await loadEmployees();
+
+      setToast({
+        kind: 'success',
+        text: passwordUpdated
+          ? `Updated ${updated.full_name} (${updated.employee_id}) including stored password.`
+          : `Updated employee details for ${updated.full_name} (${updated.employee_id}).`,
+      });
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const openDeleteConfirmation = (emp: EmployeeProfile) => {
+    setDeleteTarget(emp);
+    setDeleteError(null);
+  };
+
+  const executeDeleteEmployee = async () => {
+    if (!deleteTarget || deleteLoading) return;
+    setDeleteLoading(true);
+    setDeleteError(null);
+    setToast(null);
+
+    try {
+      const target = deleteTarget;
+      const res = await adminDeleteEmployee(target, currentAdmin);
+      if (!res.ok) {
+        setDeleteError(res.error ?? 'Failed to delete employee account.');
+        return;
+      }
+
+      if (selectedEmployee?.id === target.id) {
+        setSelectedEmployee(null);
+      }
+      if (editingEmployee?.id === target.id) {
+        setEditingEmployee(null);
+      }
+
+      setDeleteTarget(null);
+      await loadEmployees();
+
+      setToast({
+        kind: 'success',
+        text: `Deleted ${target.full_name} (${target.employee_id}) and removed stored login credentials.`,
+      });
+    } finally {
+      setDeleteLoading(false);
     }
   };
 
@@ -531,6 +685,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                               </span>
                             ) : (
                               <>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(emp)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-primary/50 bg-primary-container/40 text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                >
+                                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                                    edit
+                                  </span>
+                                  <span>Edit</span>
+                                </button>
+
                                 {emp.account_status === 'PENDING' && (
                                   <>
                                     <button
@@ -570,6 +735,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                     Reactivate
                                   </button>
                                 )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => openDeleteConfirmation(emp)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-error/60 bg-error/10 text-error hover:bg-error hover:text-on-primary font-label text-label-sm cursor-pointer"
+                                >
+                                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                                    delete
+                                  </span>
+                                  <span>Delete</span>
+                                </button>
                               </>
                             )}
                           </div>
@@ -681,6 +857,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               {selectedEmployee.auth_user_id !== currentAdmin?.auth_user_id &&
                 selectedEmployee.role !== 'ADMIN' && (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(selectedEmployee)}
+                      className="inline-flex items-center gap-1 px-gutter-md py-gutter-xs rounded-md bg-primary-container border border-primary text-primary hover:bg-primary hover:text-on-primary font-label text-label-md cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                        edit
+                      </span>
+                      <span>Edit Employee</span>
+                    </button>
                     {selectedEmployee.account_status === 'PENDING' && (
                       <>
                         <button
@@ -718,6 +904,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         Reactivate
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => openDeleteConfirmation(selectedEmployee)}
+                      className="inline-flex items-center gap-1 px-gutter-md py-gutter-xs rounded-md bg-error/15 border border-error text-error hover:bg-error hover:text-on-primary font-label text-label-md cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                        delete
+                      </span>
+                      <span>Delete</span>
+                    </button>
                   </>
                 )}
               <button
@@ -726,6 +922,322 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 className="px-gutter-md py-gutter-xs rounded-md border border-outline text-on-surface-variant hover:text-on-surface font-label text-label-md cursor-pointer"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Employee Modal */}
+      {editingEmployee && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-employee-title"
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-gutter-lg overflow-y-auto"
+          onClick={closeEditModal}
+        >
+          <div
+            className="w-full max-w-xl bg-surface-container border border-outline rounded-xl p-gutter-xl flex flex-col gap-gutter-lg my-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-gutter-md pb-gutter-md border-b border-outline-variant">
+              <div>
+                <h2
+                  id="edit-employee-title"
+                  className="font-headline text-headline-sm text-on-surface"
+                >
+                  Edit Employee Details
+                </h2>
+                <p className="font-mono text-mono-sm text-on-surface-variant">
+                  {editingEmployee.employee_id} · {editingEmployee.role} ·{' '}
+                  <span className={statusTextClass(editingEmployee.account_status)}>
+                    {editingEmployee.account_status}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={closeEditModal}
+                aria-label="Close edit employee dialog"
+                className="p-1 text-on-surface-variant hover:text-on-surface disabled:opacity-50 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </div>
+
+            {editError && (
+              <div
+                role="alert"
+                className="p-gutter-md rounded-md bg-error/15 border border-error text-on-surface text-body-sm"
+              >
+                {editError}
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleSaveEmployeeEdit(e)} className="flex flex-col gap-gutter-md" noValidate>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+                <div className="flex flex-col gap-gutter-xs sm:col-span-2">
+                  <label htmlFor="edit-emp-fullname" className="font-label text-label-md text-on-surface">
+                    Employee Name
+                  </label>
+                  <input
+                    id="edit-emp-fullname"
+                    type="text"
+                    value={editForm.fullName}
+                    onChange={(e) => updateEditField('fullName', e.target.value)}
+                    placeholder="Full name"
+                    disabled={editSaving}
+                    aria-invalid={Boolean(editFieldErrors.fullName)}
+                    className={`w-full px-gutter-md py-gutter-sm rounded-md bg-surface-container-low border text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                      editFieldErrors.fullName ? 'border-error' : 'border-outline'
+                    }`}
+                  />
+                  {editFieldErrors.fullName && (
+                    <p className="text-body-sm text-error">{editFieldErrors.fullName}</p>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-emp-id" className="font-label text-label-md text-on-surface">
+                    Employee ID
+                  </label>
+                  <input
+                    id="edit-emp-id"
+                    type="text"
+                    value={editForm.employeeId}
+                    onChange={(e) => updateEditField('employeeId', e.target.value)}
+                    placeholder="e.g. EMP-1042"
+                    disabled={editSaving}
+                    aria-invalid={Boolean(editFieldErrors.employeeId)}
+                    className={`w-full px-gutter-md py-gutter-sm rounded-md bg-surface-container-low border font-mono text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                      editFieldErrors.employeeId ? 'border-error' : 'border-outline'
+                    }`}
+                  />
+                  {editFieldErrors.employeeId && (
+                    <p className="text-body-sm text-error">{editFieldErrors.employeeId}</p>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-emp-username" className="font-label text-label-md text-on-surface">
+                    Username
+                  </label>
+                  <input
+                    id="edit-emp-username"
+                    type="text"
+                    value={editForm.username ?? ''}
+                    onChange={(e) => updateEditField('username', e.target.value)}
+                    placeholder="e.g. aarav.sharma"
+                    disabled={editSaving}
+                    aria-invalid={Boolean(editFieldErrors.username)}
+                    className={`w-full px-gutter-md py-gutter-sm rounded-md bg-surface-container-low border font-mono text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                      editFieldErrors.username ? 'border-error' : 'border-outline'
+                    }`}
+                  />
+                  {editFieldErrors.username && (
+                    <p className="text-body-sm text-error">{editFieldErrors.username}</p>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-emp-email" className="font-label text-label-md text-on-surface">
+                    Email Address
+                  </label>
+                  <input
+                    id="edit-emp-email"
+                    type="email"
+                    value={editForm.email}
+                    onChange={(e) => updateEditField('email', e.target.value)}
+                    placeholder="employee@company.com"
+                    disabled={editSaving}
+                    aria-invalid={Boolean(editFieldErrors.email)}
+                    className={`w-full px-gutter-md py-gutter-sm rounded-md bg-surface-container-low border text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                      editFieldErrors.email ? 'border-error' : 'border-outline'
+                    }`}
+                  />
+                  {editFieldErrors.email && (
+                    <p className="text-body-sm text-error">{editFieldErrors.email}</p>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-gutter-xs">
+                  <label htmlFor="edit-emp-mobile" className="font-label text-label-md text-on-surface">
+                    Mobile No
+                  </label>
+                  <input
+                    id="edit-emp-mobile"
+                    type="tel"
+                    value={editForm.mobile}
+                    onChange={(e) => updateEditField('mobile', e.target.value)}
+                    placeholder="+91 98765 43210"
+                    disabled={editSaving}
+                    aria-invalid={Boolean(editFieldErrors.mobile)}
+                    className={`w-full px-gutter-md py-gutter-sm rounded-md bg-surface-container-low border font-mono text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                      editFieldErrors.mobile ? 'border-error' : 'border-outline'
+                    }`}
+                  />
+                  {editFieldErrors.mobile && (
+                    <p className="text-body-sm text-error">{editFieldErrors.mobile}</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-gutter-md border-t border-outline-variant flex flex-col gap-gutter-sm">
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-label text-label-md text-on-surface">
+                    Update Stored Password (Optional)
+                  </span>
+                  <p className="text-body-sm text-on-surface-variant">
+                    Leave blank to keep the existing password. Entering a new password securely
+                    replaces the stored password hash immediately.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label htmlFor="edit-emp-password" className="font-label text-label-md text-on-surface">
+                      New Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="edit-emp-password"
+                        type={showEditPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={editForm.password ?? ''}
+                        onChange={(e) => updateEditField('password', e.target.value)}
+                        placeholder="Min 8 chars, A-Z, a-z, 0-9"
+                        disabled={editSaving}
+                        aria-invalid={Boolean(editFieldErrors.password)}
+                        className={`w-full pl-gutter-md pr-11 py-gutter-sm rounded-md bg-surface-container-low border text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                          editFieldErrors.password ? 'border-error' : 'border-outline'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowEditPassword((v) => !v)}
+                        aria-label={showEditPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-on-surface-variant hover:text-on-surface cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[19px]" aria-hidden="true">
+                          {showEditPassword ? 'visibility_off' : 'visibility'}
+                        </span>
+                      </button>
+                    </div>
+                    {editFieldErrors.password && (
+                      <p className="text-body-sm text-error">{editFieldErrors.password}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-gutter-xs">
+                    <label
+                      htmlFor="edit-emp-confirm-password"
+                      className="font-label text-label-md text-on-surface"
+                    >
+                      Confirm New Password
+                    </label>
+                    <input
+                      id="edit-emp-confirm-password"
+                      type={showEditPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={editForm.confirmPassword ?? ''}
+                      onChange={(e) => updateEditField('confirmPassword', e.target.value)}
+                      placeholder="Re-enter new password"
+                      disabled={editSaving}
+                      aria-invalid={Boolean(editFieldErrors.confirmPassword)}
+                      className={`w-full px-gutter-md py-gutter-sm rounded-md bg-surface-container-low border text-body-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary ${
+                        editFieldErrors.confirmPassword ? 'border-error' : 'border-outline'
+                      }`}
+                    />
+                    {editFieldErrors.confirmPassword && (
+                      <p className="text-body-sm text-error">{editFieldErrors.confirmPassword}</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-gutter-sm pt-gutter-md border-t border-outline-variant">
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  onClick={closeEditModal}
+                  className="px-gutter-md py-gutter-xs rounded-md border border-outline text-on-surface-variant hover:text-on-surface font-label text-label-md disabled:opacity-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving}
+                  className="px-gutter-lg py-gutter-xs rounded-md bg-primary text-on-primary hover:bg-on-primary-container font-label text-label-md disabled:opacity-50 cursor-pointer"
+                >
+                  {editSaving ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Employee Confirmation Dialog */}
+      {deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-delete-employee-title"
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-gutter-lg"
+          onClick={() => !deleteLoading && setDeleteTarget(null)}
+        >
+          <div
+            className="w-full max-w-md bg-surface-container border border-outline rounded-xl p-gutter-xl flex flex-col gap-gutter-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-col gap-gutter-xs">
+              <h2
+                id="confirm-delete-employee-title"
+                className="font-headline text-headline-sm text-on-surface"
+              >
+                Delete Employee Account
+              </h2>
+              <p className="font-body text-body-md text-on-surface-variant">
+                You are about to permanently delete{' '}
+                <strong className="text-on-surface">{deleteTarget.full_name}</strong> (
+                <span className="font-mono">{deleteTarget.employee_id}</span> ·{' '}
+                <span className="font-mono">{deleteTarget.email}</span>).
+              </p>
+              <p className="font-body text-body-sm text-on-surface-variant">
+                This will permanently remove both their employee profile and stored login
+                credentials (email and password). This action cannot be undone.
+              </p>
+            </div>
+
+            {deleteError && (
+              <div
+                role="alert"
+                className="p-gutter-md rounded-md bg-error/15 border border-error text-on-surface text-body-sm"
+              >
+                {deleteError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-gutter-sm pt-gutter-sm border-t border-outline-variant">
+              <button
+                type="button"
+                disabled={deleteLoading}
+                onClick={() => setDeleteTarget(null)}
+                className="px-gutter-md py-gutter-xs rounded-md border border-outline text-on-surface-variant hover:text-on-surface font-label text-label-md disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteLoading}
+                onClick={() => void executeDeleteEmployee()}
+                className="px-gutter-lg py-gutter-xs rounded-md bg-error text-on-primary hover:opacity-90 font-label text-label-md disabled:opacity-50 cursor-pointer"
+              >
+                {deleteLoading ? 'Deleting...' : 'Delete Employee'}
               </button>
             </div>
           </div>
