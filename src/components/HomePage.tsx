@@ -106,7 +106,7 @@ export const HomePage: React.FC<HomePageProps> = ({
 
       <main className="flex-1">
         {/* Hero Section */}
-        <section className="border-b border-outline-variant bg-surface-container-low/55 backdrop-blur-[2px] overflow-x-clip">
+        <section className="border-b border-outline-variant overflow-x-clip">
           <div className="max-w-7xl mx-auto px-gutter-lg lg:px-gutter-xl py-section">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-2xl items-center">
               <div className="lg:col-span-5 flex flex-col gap-gutter-lg">
