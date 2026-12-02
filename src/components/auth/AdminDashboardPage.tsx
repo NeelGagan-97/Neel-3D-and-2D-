@@ -365,7 +365,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-surface text-on-surface">
+    <div className="min-h-screen flex flex-col bluespace-page-bg text-on-surface">
       <Navbar
         activeScreen="home"
         activeRoute="admin"

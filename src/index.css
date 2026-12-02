@@ -223,9 +223,22 @@
   background: #00A8FF;
 }
 
+.bluespace-page-bg {
+  background-color: var(--color-surface);
+  background-image:
+    linear-gradient(rgba(11, 17, 32, 0.58), rgba(11, 17, 32, 0.78)),
+    url('/assets/aistudio/Designing_modern_luxury_living_room_9e913f04_2K_124e05fd.png');
+  background-size: cover;
+  background-position: center;
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+}
+
 @media print {
-  body {
+  body,
+  .bluespace-page-bg {
     background: #ffffff !important;
+    background-image: none !important;
     color: #080f20 !important;
   }
   .no-print {

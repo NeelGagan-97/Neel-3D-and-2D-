@@ -896,7 +896,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   const unitShort = project.site.units === 'ft' ? "'" : 'm';
 
   return (
-    <div className="min-h-screen flex flex-col bg-surface text-on-surface">
+    <div className="min-h-screen flex flex-col bluespace-page-bg text-on-surface">
       <Navbar
         activeScreen="summary"
         onNavigate={onNavigate}
