@@ -11,7 +11,10 @@ import {
   ProfileRecoveryInput,
 } from '../types/auth';
 import {
+  canChangeEmployeeRole,
+  canManageEmployeeTarget,
   isApprovedAdmin,
+  isApprovedSuperAdmin,
   normalizeEmail,
   normalizeEmployeeId,
   normalizeUsername,
@@ -214,7 +217,9 @@ function normalizeEmployeeProfileRow(raw: unknown): EmployeeProfile | null {
     typeof row.account_status === 'string' ? row.account_status.trim().toUpperCase() : '';
 
   const role: EmployeeRole =
-    rawRole === 'ADMIN' || rawRole === 'EMPLOYEE' ? rawRole : 'EMPLOYEE';
+    rawRole === 'SUPER_ADMIN' || rawRole === 'ADMIN' || rawRole === 'EMPLOYEE'
+      ? rawRole
+      : 'EMPLOYEE';
   const accountStatus: AccountStatus =
     rawStatus === 'APPROVED' ||
     rawStatus === 'PENDING' ||
@@ -1552,25 +1557,14 @@ export async function adminUpdateEmployeeStatus(
   actingAdmin: EmployeeProfile | null,
   client?: SupabaseClient | null
 ): Promise<AuthActionResult<EmployeeProfile>> {
-  if (!isApprovedAdmin(actingAdmin) || !actingAdmin) {
+  const targetGuard = canManageEmployeeTarget(actingAdmin, targetProfile);
+  if (!targetGuard.allowed) {
     return {
       ok: false,
-      error: 'Forbidden: Only an approved administrator can perform this action.',
-      errorKind: 'rls',
-    };
-  }
-
-  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) {
-    return {
-      ok: false,
-      error: 'Administrators cannot modify their own account status or role.',
-    };
-  }
-
-  if (targetProfile.role === 'ADMIN') {
-    return {
-      ok: false,
-      error: 'Administrator accounts cannot be modified through employee management actions.',
+      error:
+        targetGuard.reason ??
+        'Forbidden: You do not have permission to modify this account.',
+      errorKind: !isApprovedAdmin(actingAdmin) ? 'rls' : undefined,
     };
   }
 
@@ -1692,25 +1686,14 @@ export async function adminUpdateEmployeeProfile(
   client?: SupabaseClient | null,
   fetchImpl?: typeof fetch
 ): Promise<AuthActionResult<AdminUpdateEmployeeResult>> {
-  if (!isApprovedAdmin(actingAdmin) || !actingAdmin) {
+  const targetGuard = canManageEmployeeTarget(actingAdmin, targetProfile);
+  if (!targetGuard.allowed) {
     return {
       ok: false,
-      error: 'Forbidden: Only an approved administrator can edit employee accounts.',
-      errorKind: 'rls',
-    };
-  }
-
-  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) {
-    return {
-      ok: false,
-      error: 'Administrators cannot modify their own account through employee management.',
-    };
-  }
-
-  if (targetProfile.role === 'ADMIN') {
-    return {
-      ok: false,
-      error: 'Administrator accounts cannot be modified through employee management actions.',
+      error:
+        targetGuard.reason ??
+        'Forbidden: You do not have permission to edit this account.',
+      errorKind: !isApprovedAdmin(actingAdmin) ? 'rls' : undefined,
     };
   }
 
@@ -1932,8 +1915,14 @@ export async function adminUpdateEmployeeProfile(
 
 /**
  * Admin-only permanent employee deletion (removes public.employee_profiles record
- * AND stored Supabase Auth user/password credentials).
- * Strictly blocks deleting self or any ADMIN account.
+ * AND permanently deletes the Supabase Auth account via the secure server-side
+ * Supabase Auth Admin API endpoint DELETE /api/admin/employees/:profileId).
+ *
+ * Security & consistency rule:
+ * - Strictly blocks deleting self, any SUPER_ADMIN account, or ADMIN accounts by ordinary ADMINs.
+ * - NEVER falls back to calling the profile-only SQL RPC directly from the browser, because
+ *   permanent auth.users deletion MUST happen on the server via Supabase Auth Admin API so
+ *   employee_profiles and auth.users can never become inconsistent.
  */
 export async function adminDeleteEmployee(
   targetProfile: EmployeeProfile,
@@ -1941,25 +1930,14 @@ export async function adminDeleteEmployee(
   client?: SupabaseClient | null,
   fetchImpl?: typeof fetch
 ): Promise<AuthActionResult<{ deletedProfileId: string }>> {
-  if (!isApprovedAdmin(actingAdmin) || !actingAdmin) {
+  const targetGuard = canManageEmployeeTarget(actingAdmin, targetProfile);
+  if (!targetGuard.allowed) {
     return {
       ok: false,
-      error: 'Forbidden: Only an approved administrator can delete employee accounts.',
-      errorKind: 'rls',
-    };
-  }
-
-  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) {
-    return {
-      ok: false,
-      error: 'Administrators cannot delete their own account.',
-    };
-  }
-
-  if (targetProfile.role === 'ADMIN') {
-    return {
-      ok: false,
-      error: 'Administrator accounts cannot be deleted through employee management.',
+      error:
+        targetGuard.reason ??
+        'Forbidden: You do not have permission to delete this account.',
+      errorKind: !isApprovedAdmin(actingAdmin) ? 'rls' : undefined,
     };
   }
 
@@ -1999,22 +1977,226 @@ export async function adminDeleteEmployee(
     };
   }
 
+  const activeFetch =
+    fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+
+  if (!activeFetch || (!fetchImpl && typeof window === 'undefined')) {
+    return {
+      ok: false,
+      error:
+        'Permanent employee deletion requires the secure server-side admin endpoint (DELETE /api/admin/employees/:profileId).',
+      errorCode: 'SERVER_ADMIN_UNAVAILABLE',
+    };
+  }
+
+  try {
+    const apiBase = resolveAdminEmployeeApiBaseUrl();
+    const resp = await withTimeout(
+      activeFetch(`${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}`, {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${sessionCheck.session.access_token}`,
+        },
+      }),
+      AUTH_TIMEOUT_MS,
+      'Employee deletion'
+    );
+
+    const contentType = resp.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        error:
+          'Permanent employee deletion requires the Blue Space backend server endpoint (DELETE /api/admin/employees/:profileId) configured with SUPABASE_SERVICE_ROLE_KEY. No profile or Auth record was modified.',
+        errorCode: 'SERVER_ADMIN_UNAVAILABLE',
+        httpStatus: resp.status,
+      };
+    }
+
+    const json = (await resp.json()) as {
+      ok?: boolean;
+      code?: string;
+      error?: string;
+      deletedProfileId?: string;
+    };
+
+    if (resp.ok && json.ok) {
+      return {
+        ok: true,
+        data: { deletedProfileId: json.deletedProfileId ?? targetProfile.id },
+      };
+    }
+
+    if (resp.status === 503 && json.code === 'SERVER_ADMIN_NOT_CONFIGURED') {
+      return {
+        ok: false,
+        error:
+          'Permanent employee deletion requires SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY on the backend server so both the employee profile and Supabase Auth account are deleted safely together. No account was modified.',
+        errorCode: 'SERVER_ADMIN_NOT_CONFIGURED',
+        httpStatus: 503,
+      };
+    }
+
+    if (resp.status === 503 && json.code === 'SERVER_CALLER_CLIENT_NOT_CONFIGURED') {
+      return {
+        ok: false,
+        error:
+          json.error ||
+          'Permanent employee deletion requires SUPABASE_ANON_KEY (or publishable key) on the backend server to execute the caller-scoped profile deletion RPC. No database or Auth records were modified.',
+        errorCode: 'SERVER_CALLER_CLIENT_NOT_CONFIGURED',
+        httpStatus: 503,
+      };
+    }
+
+    if (
+      resp.status === 503 &&
+      (json.code === 'RECONCILIATION_WRITE_FAILED' ||
+        json.code === 'RECONCILIATION_UNAVAILABLE' ||
+        json.code === 'RECONCILIATION_LEASE_RENEWAL_FAILED' ||
+        json.code === 'AUTH_DELETE_ROLLBACK_STATE_FAILED')
+    ) {
+      return {
+        ok: false,
+        error:
+          json.error ||
+          'Unable to persist durable deletion state safely. Retry after refreshing to reconcile.',
+        errorCode: json.code,
+        httpStatus: 503,
+      };
+    }
+
+    if (
+      resp.status === 409 &&
+      (json.code === 'DELETE_IN_PROGRESS' ||
+        json.code === 'DELETE_LEASE_LOST' ||
+        json.code === 'PROFILE_RESTORED_RECONCILED')
+    ) {
+      return {
+        ok: false,
+        error:
+          json.error ||
+          'A deletion workflow conflict or rollback reconciliation occurred. Please refresh and verify the account status.',
+        errorCode: json.code,
+        httpStatus: 409,
+      };
+    }
+
+    if (resp.status === 409 && json.code === 'DELETE_MANUAL_REVIEW_REQUIRED') {
+      return {
+        ok: false,
+        error:
+          json.error ||
+          'This deletion requires manual administrator review in Supabase Auth and Postgres. No automatic changes were made.',
+        errorCode: 'DELETE_MANUAL_REVIEW_REQUIRED',
+        httpStatus: 409,
+      };
+    }
+
+    return {
+      ok: false,
+      error: json.error || 'Failed to delete employee account.',
+      errorCode: json.code,
+      httpStatus: resp.status,
+    };
+  } catch (err) {
+    const classified = classifyProfileFetchError(err);
+    return {
+      ok: false,
+      error:
+        classified.error ||
+        'Unable to reach the secure server-side employee deletion endpoint. No account was modified.',
+      errorKind: classified.errorKind,
+      errorCode: classified.errorCode ?? 'SERVER_ADMIN_UNAVAILABLE',
+    };
+  }
+}
+
+/**
+ * Super Admin-only role promotion/demotion (Make Admin / Remove Admin).
+ * - Strictly requires an approved SUPER_ADMIN session
+ * - Only permits assigning 'ADMIN' or 'EMPLOYEE' (never 'SUPER_ADMIN')
+ * - Never permits modifying self or any SUPER_ADMIN account
+ * - Primary path: authenticated server endpoint PATCH /api/admin/employees/:profileId/role
+ * - Fallback path: SECURITY DEFINER RPC `super_admin_set_employee_role`
+ */
+export async function superAdminSetEmployeeRole(
+  targetProfile: EmployeeProfile,
+  newRole: Extract<EmployeeRole, 'ADMIN' | 'EMPLOYEE'>,
+  actingAdmin: EmployeeProfile | null,
+  client?: SupabaseClient | null,
+  fetchImpl?: typeof fetch
+): Promise<AuthActionResult<EmployeeProfile>> {
+  const roleGuard = canChangeEmployeeRole(actingAdmin, targetProfile, newRole);
+  if (!roleGuard.allowed || !actingAdmin) {
+    return {
+      ok: false,
+      error:
+        roleGuard.reason ??
+        'Forbidden: Only an approved Super Admin can promote or demote Admins.',
+      errorKind: !isApprovedSuperAdmin(actingAdmin) ? 'rls' : undefined,
+    };
+  }
+
+  const sb = getClient(client);
+  if (!sb) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY).',
+    };
+  }
+
+  const sessionCheck = await ensureActiveSession(sb);
+  if (!sessionCheck.session) {
+    return {
+      ok: false,
+      error:
+        sessionCheck.error ??
+        'Your authentication session is missing or expired. Please sign in again.',
+      errorKind: sessionCheck.errorKind ?? 'auth',
+    };
+  }
+
+  const sessionUserId = sessionCheck.session.user.id;
+  if (!isApprovedSuperAdmin(actingAdmin, sessionUserId)) {
+    return {
+      ok: false,
+      error: 'Forbidden: Active session does not match an approved Super Admin profile.',
+      errorKind: 'rls',
+    };
+  }
+
+  if (targetProfile.auth_user_id === sessionUserId) {
+    return {
+      ok: false,
+      error: 'Super Admin cannot change their own role.',
+    };
+  }
+
   let shouldFallbackToRpc = false;
-  const activeFetch = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  const activeFetch =
+    fetchImpl ??
+    (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
 
   if (activeFetch && (fetchImpl || typeof window !== 'undefined')) {
     try {
       const apiBase = resolveAdminEmployeeApiBaseUrl();
       const resp = await withTimeout(
-        activeFetch(`${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}`, {
-          method: 'DELETE',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${sessionCheck.session.access_token}`,
-          },
-        }),
+        activeFetch(
+          `${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}/role`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              Authorization: `Bearer ${sessionCheck.session.access_token}`,
+            },
+            body: JSON.stringify({ role: newRole }),
+          }
+        ),
         AUTH_TIMEOUT_MS,
-        'Employee deletion'
+        'Role update'
       );
 
       const contentType = resp.headers.get('content-type') || '';
@@ -2023,22 +2205,26 @@ export async function adminDeleteEmployee(
           ok?: boolean;
           code?: string;
           error?: string;
-          deletedProfileId?: string;
+          profile?: unknown;
         };
 
-        if (resp.ok && json.ok) {
-          return {
-            ok: true,
-            data: { deletedProfileId: json.deletedProfileId ?? targetProfile.id },
-          };
+        if (resp.ok && json.ok && json.profile) {
+          const normalized = normalizeEmployeeProfileRow(json.profile);
+          if (normalized) {
+            return { ok: true, data: normalized };
+          }
         }
 
-        if (resp.status === 503 && json.code === 'SERVER_ADMIN_NOT_CONFIGURED') {
+        if (
+          resp.status === 503 &&
+          (json.code === 'SERVER_ADMIN_NOT_CONFIGURED' ||
+            json.code === 'SERVER_CALLER_CLIENT_NOT_CONFIGURED')
+        ) {
           shouldFallbackToRpc = true;
         } else {
           return {
             ok: false,
-            error: json.error || 'Failed to delete employee account.',
+            error: json.error || 'Failed to update user role.',
             errorCode: json.code,
             httpStatus: resp.status,
           };
@@ -2056,7 +2242,7 @@ export async function adminDeleteEmployee(
   if (!shouldFallbackToRpc) {
     return {
       ok: false,
-      error: 'Unable to delete employee account.',
+      error: 'Unable to update user role.',
     };
   }
 
@@ -2064,17 +2250,18 @@ export async function adminDeleteEmployee(
     return {
       ok: false,
       error:
-        'Deleting employee accounts requires server-side SUPABASE_SERVICE_ROLE_KEY or the admin_delete_employee_profile Supabase migration (006).',
+        'Updating admin roles requires server-side SUPABASE_SERVICE_ROLE_KEY or applying migration 007 in Supabase.',
     };
   }
 
   try {
     const rpcRes = await withTimeout(
-      sb.rpc('admin_delete_employee_profile', {
+      sb.rpc('super_admin_set_employee_role', {
         p_profile_id: targetProfile.id,
+        p_new_role: newRole,
       }),
       AUTH_TIMEOUT_MS,
-      'Admin employee deletion'
+      'Super Admin role update'
     );
 
     if (rpcRes.error) {
@@ -2082,21 +2269,30 @@ export async function adminDeleteEmployee(
         return {
           ok: false,
           error:
-            'Deleting employee accounts requires either SUPABASE_SERVICE_ROLE_KEY on the server or applying supabase/migrations/006_admin_employee_edit_delete.sql in Supabase.',
+            'The super_admin_set_employee_role database function is unavailable. Please apply supabase/migrations/007_super_admin_rbac_and_catalogue_sync.sql in Supabase.',
         };
       }
 
       return {
         ok: false,
-        error: rpcRes.error.message || 'Administrative employee deletion failed.',
+        error: rpcRes.error.message || 'Role update failed.',
         errorCode: rpcRes.error.code,
         httpStatus: rpcRes.status,
       };
     }
 
+    const updatedRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+    const normalized = normalizeEmployeeProfileRow(updatedRow);
+    if (!normalized) {
+      return {
+        ok: false,
+        error: 'Role update did not return an updated employee profile.',
+      };
+    }
+
     return {
       ok: true,
-      data: { deletedProfileId: targetProfile.id },
+      data: normalized,
     };
   } catch (err) {
     const classified = classifyProfileFetchError(err);

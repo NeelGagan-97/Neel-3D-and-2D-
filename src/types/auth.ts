@@ -1,4 +1,4 @@
-export type EmployeeRole = 'ADMIN' | 'EMPLOYEE';
+export type EmployeeRole = 'SUPER_ADMIN' | 'ADMIN' | 'EMPLOYEE';
 
 export type AccountStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
 

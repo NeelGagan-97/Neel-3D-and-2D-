@@ -37,6 +37,7 @@ import {
 import {
   handleAdminDeleteEmployee,
   handleAdminUpdateEmployee,
+  handleSuperAdminSetEmployeeRole,
   verifyStrictSupabaseAdminRequest,
 } from './src/server/adminEmployeeManagement';
 
@@ -1703,6 +1704,7 @@ export function createApp() {
     const sbUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
     const sbServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
     const sbAnonKey = (
+      process.env.SUPABASE_ANON_KEY ||
       process.env.VITE_SUPABASE_ANON_KEY ||
       process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
       ''
@@ -1714,8 +1716,18 @@ export function createApp() {
       if (!token) {
         return { ok: false, status: 401, error: 'Authentication bearer token is required.' };
       }
-      const sb = createClient(sbUrl, sbServiceKey || sbAnonKey, {
+      const useServiceKey = Boolean(sbServiceKey);
+      const sb = createClient(sbUrl, useServiceKey ? sbServiceKey : sbAnonKey, {
         auth: { persistSession: false, autoRefreshToken: false },
+        ...(!useServiceKey
+          ? {
+              global: {
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                },
+              },
+            }
+          : {}),
       });
       const { data: userData, error: userErr } = await sb.auth.getUser(token);
       if (userErr || !userData?.user?.id) {
@@ -1727,7 +1739,13 @@ export function createApp() {
         .eq('auth_user_id', userData.user.id)
         .maybeSingle();
 
-      if (profErr || !profile || profile.role !== 'ADMIN' || profile.account_status !== 'APPROVED') {
+      const role = typeof profile?.role === 'string' ? profile.role.trim().toUpperCase() : '';
+      if (
+        profErr ||
+        !profile ||
+        (role !== 'SUPER_ADMIN' && role !== 'ADMIN') ||
+        profile.account_status !== 'APPROVED'
+      ) {
         return {
           ok: false,
           status: 403,
@@ -1739,7 +1757,7 @@ export function createApp() {
 
     // Preview / non-Supabase local mode: require explicit admin intent header
     const roleHeader = String(req.headers['x-bluespace-role'] || '').trim().toUpperCase();
-    if (roleHeader !== 'ADMIN') {
+    if (roleHeader !== 'ADMIN' && roleHeader !== 'SUPER_ADMIN') {
       return { ok: false, status: 403, error: 'Administrator privileges are required.' };
     }
     return { ok: true, status: 200 };
@@ -2054,7 +2072,7 @@ export function createApp() {
   // --------------------------------------------------------------------------
   app.patch('/api/admin/employees/:profileId', async (req: Request, res: Response) => {
     const auth = await verifyStrictSupabaseAdminRequest(req);
-    if (!auth.ok || !auth.sb || !auth.adminAuthUserId) {
+    if (!auth.ok || !auth.sb || !auth.adminAuthUserId || !auth.adminRole) {
       res.status(auth.status).json({
         ok: false,
         code: auth.code ?? 'UNAUTHORIZED',
@@ -2068,7 +2086,8 @@ export function createApp() {
         auth.sb,
         auth.adminAuthUserId,
         String(req.params.profileId || ''),
-        req.body
+        req.body,
+        auth.adminRole
       );
       if (!result.ok || !result.data) {
         res.status(result.status).json({
@@ -2094,9 +2113,51 @@ export function createApp() {
     }
   });
 
+  app.patch('/api/admin/employees/:profileId/role', async (req: Request, res: Response) => {
+    const auth = await verifyStrictSupabaseAdminRequest(req, { requireCallerClient: true });
+    if (!auth.ok || !auth.sb || !auth.callerSb || !auth.adminAuthUserId || !auth.adminRole) {
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code ?? 'UNAUTHORIZED',
+        error: auth.error ?? 'Unauthorized.',
+      });
+      return;
+    }
+
+    try {
+      const result = await handleSuperAdminSetEmployeeRole(
+        auth.sb,
+        auth.adminAuthUserId,
+        auth.adminRole,
+        String(req.params.profileId || ''),
+        req.body,
+        auth.callerSb
+      );
+      if (!result.ok || !result.data) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code ?? 'ROLE_UPDATE_FAILED',
+          error: result.error ?? 'Failed to update employee role.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        profile: result.data.profile,
+      });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        error: 'Failed to update employee role.',
+      });
+    }
+  });
+
   app.delete('/api/admin/employees/:profileId', async (req: Request, res: Response) => {
-    const auth = await verifyStrictSupabaseAdminRequest(req);
-    if (!auth.ok || !auth.sb || !auth.adminAuthUserId) {
+    const auth = await verifyStrictSupabaseAdminRequest(req, { requireCallerClient: true });
+    if (!auth.ok || !auth.sb || !auth.callerSb || !auth.adminAuthUserId || !auth.adminRole) {
       res.status(auth.status).json({
         ok: false,
         code: auth.code ?? 'UNAUTHORIZED',
@@ -2109,7 +2170,9 @@ export function createApp() {
       const result = await handleAdminDeleteEmployee(
         auth.sb,
         auth.adminAuthUserId,
-        String(req.params.profileId || '')
+        String(req.params.profileId || ''),
+        auth.adminRole,
+        auth.callerSb
       );
       if (!result.ok || !result.data) {
         res.status(result.status).json({
@@ -2124,11 +2187,11 @@ export function createApp() {
         ok: true,
         ...result.data,
       });
-    } catch (err) {
+    } catch {
       res.status(500).json({
         ok: false,
         code: 'INTERNAL_ERROR',
-        error: err instanceof Error ? err.message : 'Failed to delete employee account.',
+        error: 'Failed to delete employee account.',
       });
     }
   });

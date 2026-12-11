@@ -30,7 +30,7 @@ import {
   ProfileErrorKind,
   ProfileRecoveryInput,
 } from '../types/auth';
-import { isApprovedAdmin, isApprovedUser } from '../utils/authValidation';
+import { isApprovedAdmin, isApprovedSuperAdmin, isApprovedUser } from '../utils/authValidation';
 import {
   clearAuthUrlParams,
   isEmailConfirmationUrl,
@@ -60,6 +60,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isApproved: boolean;
   isAdmin: boolean;
+  isSuperAdmin: boolean;
   signIn: (email: string, password: string) => Promise<AuthActionResult<LoginResult>>;
   register: (input: EmployeeRegistrationInput) => Promise<AuthActionResult<RegisterResult>>;
   signOut: () => Promise<void>;
@@ -931,6 +932,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isAuthenticated,
       isApproved: isAuthenticated && !isBusy && isApprovedUser(profile, verifiedUserId),
       isAdmin: isAuthenticated && !isBusy && isApprovedAdmin(profile, verifiedUserId),
+      isSuperAdmin: isAuthenticated && !isBusy && isApprovedSuperAdmin(profile, verifiedUserId),
       signIn: handleSignIn,
       register: handleRegister,
       signOut: handleSignOut,

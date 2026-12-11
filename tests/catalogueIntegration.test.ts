@@ -15,8 +15,18 @@ import { sanitizeSafeCatalogueImageUrl } from '../src/utils/urlSecurity';
 import {
   CATALOGUE_CATEGORIES,
   hydrateCentralCatalogue,
+  loadCatalogueManufacturers,
+  loadCatalogueProducts,
+  removeCentralCatalogueProduct,
+  removeCentralManufacturer,
+  resetCentralCatalogueStateForTests,
   resolveProductWithVariant,
   saveCatalogueProducts,
+  saveCentralCatalogueProduct,
+  saveCentralCatalogueProductsBatch,
+  saveCentralManufacturer,
+  setCatalogueSupabaseClientForTests,
+  subscribeCentralCatalogue,
   updateCatalogueProduct,
 } from '../src/services/productCatalogueStorage';
 import { computeProjectMetrics, INITIAL_PROJECTS } from '../src/data/presets';
@@ -427,5 +437,677 @@ test('Supabase provisioner reads additive 004 catalogue migration SQL and detect
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+  }
+});
+
+// ----------------------------------------------------------------------------
+// Central Supabase Catalogue Persistence, Live Realtime Sync & Employee RLS
+// ----------------------------------------------------------------------------
+interface MockCatalogueDbState {
+  products: Array<Record<string, unknown>>;
+  manufacturers: Array<Record<string, unknown>>;
+  realtimeHandlers: Array<{
+    channelName: string;
+    table: string;
+    callback: (payload: unknown) => void;
+  }>;
+  statusCallbacks: Array<{
+    channelName: string;
+    callback: (status: string) => void;
+  }>;
+  setAuthTokens: string[];
+  channelCreateCount: number;
+  productReadDelayMs: number;
+}
+
+const VALID_MANUFACTURER_SOURCES = new Set(['official-directory', 'cauvery-import', 'admin-entry']);
+
+function createMockCatalogueSupabaseClient(
+  db: MockCatalogueDbState,
+  sessionRole: 'SUPER_ADMIN' | 'ADMIN' | 'EMPLOYEE',
+  accessToken: string
+) {
+  const isApprovedAdminRole = sessionRole === 'SUPER_ADMIN' || sessionRole === 'ADMIN';
+  let uuidCounter = 1000;
+  const nextUuid = () => {
+    uuidCounter += 1;
+    return `11111111-1111-4111-8111-${String(uuidCounter).padStart(12, '0')}`;
+  };
+
+  const from = (table: string) => {
+    const filters: Array<(r: Record<string, unknown>) => boolean> = [];
+    let op: 'select' | 'upsert' | 'update' | 'delete' = 'select';
+    let payload: unknown = null;
+    let conflictCol = 'id';
+    let rangeBounds: [number, number] | null = null;
+
+    const getStore = () =>
+      table === 'catalogue_products' ? db.products : db.manufacturers;
+
+    const execute = async (mode: 'list' | 'maybeSingle' | 'single' = 'list') => {
+      if (op === 'select') {
+        if (table === 'catalogue_products' && db.productReadDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, db.productReadDelayMs));
+        }
+        const matched = getStore().filter((r) => filters.every((f) => f(r)));
+        const sliced = rangeBounds
+          ? matched.slice(rangeBounds[0], rangeBounds[1] + 1)
+          : matched;
+        if (mode === 'maybeSingle') return { data: sliced[0] ?? null, error: null };
+        if (mode === 'single') return { data: sliced[0] ?? null, error: sliced[0] ? null : { code: 'PGRST116', message: 'No rows' } };
+        return { data: sliced.map((r) => ({ ...r })), error: null };
+      }
+
+      if (op === 'upsert') {
+        if (!isApprovedAdminRole) {
+          return {
+            data: null,
+            error: {
+              code: '42501',
+              message: `new row violates row-level security policy for table "${table}"`,
+            },
+          };
+        }
+        const rows = Array.isArray(payload) ? payload : [payload];
+        const store = getStore();
+        const saved: Array<Record<string, unknown>> = [];
+        for (const raw of rows as Array<Record<string, unknown>>) {
+          if (table === 'catalogue_manufacturers') {
+            const src = String(raw.source || '');
+            if (!VALID_MANUFACTURER_SOURCES.has(src)) {
+              return {
+                data: null,
+                error: {
+                  code: '23514',
+                  message: `new row for relation "catalogue_manufacturers" violates check constraint "catalogue_manufacturers_source_check" (got "${src}")`,
+                },
+              };
+            }
+          }
+          const idx = store.findIndex((r) => r[conflictCol] === raw[conflictCol]);
+          const nowIso = new Date().toISOString();
+          if (idx >= 0) {
+            const merged = { ...store[idx], ...raw, updated_at: nowIso };
+            store[idx] = merged;
+            saved.push({ ...merged });
+          } else {
+            const inserted = {
+              id: raw.id || nextUuid(),
+              ...raw,
+              updated_at: nowIso,
+            };
+            store.push(inserted);
+            saved.push({ ...inserted });
+          }
+        }
+        if (mode === 'maybeSingle' || mode === 'single') {
+          return { data: saved[0] ?? null, error: null };
+        }
+        return { data: saved, error: null };
+      }
+
+      if (op === 'update') {
+        // Mirror Supabase PostgreSQL RLS: UPDATE USING (is_approved_admin()) affects 0 rows for non-admins
+        if (!isApprovedAdminRole) {
+          return { data: mode === 'list' ? [] : null, error: null };
+        }
+        const store = getStore();
+        const patch = payload as Record<string, unknown>;
+        const updated: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < store.length; i += 1) {
+          if (filters.every((f) => f(store[i]))) {
+            store[i] = { ...store[i], ...patch, updated_at: new Date().toISOString() };
+            updated.push({ ...store[i] });
+          }
+        }
+        if (mode === 'maybeSingle') return { data: updated[0] ?? null, error: null };
+        return { data: updated, error: null };
+      }
+
+      if (op === 'delete') {
+        // Mirror Supabase PostgreSQL RLS: DELETE USING (is_approved_admin()) affects 0 rows for non-admins
+        if (!isApprovedAdminRole) {
+          return { data: [], error: null };
+        }
+        const store = getStore();
+        const deleted: Array<Record<string, unknown>> = [];
+        const remaining: Array<Record<string, unknown>> = [];
+        for (const row of store) {
+          if (filters.every((f) => f(row))) {
+            deleted.push({ id: row.id });
+          } else {
+            remaining.push(row);
+          }
+        }
+        if (table === 'catalogue_products') db.products = remaining;
+        else db.manufacturers = remaining;
+        return { data: deleted, error: null };
+      }
+
+      return { data: null, error: null };
+    };
+
+    const builder: any = {
+      select() {
+        return builder;
+      },
+      upsert(rows: unknown, opts?: { onConflict?: string }) {
+        op = 'upsert';
+        payload = rows;
+        conflictCol = opts?.onConflict || 'id';
+        return builder;
+      },
+      update(patch: Record<string, unknown>) {
+        op = 'update';
+        payload = patch;
+        return builder;
+      },
+      delete() {
+        op = 'delete';
+        return builder;
+      },
+      eq(col: string, val: unknown) {
+        filters.push((r) => r[col] === val);
+        return builder;
+      },
+      order() {
+        return builder;
+      },
+      range(fromIdx: number, toIdx: number) {
+        rangeBounds = [fromIdx, toIdx];
+        return execute('list');
+      },
+      maybeSingle() {
+        return execute('maybeSingle');
+      },
+      single() {
+        return execute('single');
+      },
+      then(resolve: any, reject: any) {
+        return execute('list').then(resolve, reject);
+      },
+    };
+    return builder;
+  };
+
+  return {
+    from,
+    auth: {
+      async getSession() {
+        return { data: { session: { access_token: accessToken } }, error: null };
+      },
+      onAuthStateChange() {
+        return { data: { subscription: { unsubscribe() {} } } };
+      },
+    },
+    realtime: {
+      setAuth(token: string) {
+        db.setAuthTokens.push(token);
+      },
+    },
+    channel(name: string) {
+      db.channelCreateCount += 1;
+      const ch: any = {
+        name,
+        on(_event: string, filter: { table: string }, callback: (payload: unknown) => void) {
+          db.realtimeHandlers.push({ channelName: name, table: filter.table, callback });
+          return ch;
+        },
+        subscribe(statusCb?: (status: string) => void) {
+          if (statusCb) {
+            db.statusCallbacks.push({ channelName: name, callback: statusCb });
+            statusCb('SUBSCRIBED');
+          }
+          return ch;
+        },
+      };
+      return ch;
+    },
+    removeChannel(ch: { name?: string }) {
+      if (!ch?.name) return;
+      db.realtimeHandlers = db.realtimeHandlers.filter((h) => h.channelName !== ch.name);
+      db.statusCallbacks = db.statusCallbacks.filter((s) => s.channelName !== ch.name);
+    },
+  } as any;
+}
+
+test('Central Supabase catalogue pagination loads all 1,606 products, persists admin edits/CSV imports/deletes, and preserves manufacturer metadata', async () => {
+  const db: MockCatalogueDbState = {
+    products: [],
+    manufacturers: [
+      {
+        id: '22222222-2222-4222-8222-000000000001',
+        slug: 'legrand',
+        name: 'Legrand',
+        website_url: 'https://www.legrand.co.in/',
+        primary_categories: ['Switches', 'MCBs'],
+        notes: 'Official Legrand directory metadata',
+        source: 'official-directory',
+        is_active: true,
+      },
+    ],
+    realtimeHandlers: [],
+    statusCallbacks: [],
+    setAuthTokens: [],
+    channelCreateCount: 0,
+    productReadDelayMs: 0,
+  };
+
+  // Seed 1,606 active central products to verify multi-page (>1,000) pagination
+  for (let i = 1; i <= 1606; i += 1) {
+    db.products.push({
+      id: `33333333-3333-4333-8333-${String(i).padStart(12, '0')}`,
+      source_key: `cauvery:sku-${i}`,
+      source: 'cauvery-import',
+      category: 'Switches',
+      manufacturer_id: '22222222-2222-4222-8222-000000000001',
+      manufacturer: 'Legrand',
+      brand: 'Legrand',
+      product_name: `Legrand Switch SKU-${i}`,
+      model_number: `LG-${i}`,
+      specification: '10A 240V AC',
+      rating: '10A',
+      wattage_w: 0,
+      cable_size_sq_mm: null,
+      dimensions: '1M',
+      unit: 'Nos',
+      mrp: 120,
+      unit_price: 95,
+      discount_percent: 20.83,
+      gst_percent: 18,
+      is_active: true,
+      updated_at: '2026-01-10T00:00:00.000Z',
+    });
+  }
+
+  try {
+    resetCentralCatalogueStateForTests();
+    const adminClient = createMockCatalogueSupabaseClient(db, 'SUPER_ADMIN', 'super-admin-jwt');
+    setCatalogueSupabaseClientForTests(adminClient, true, { debounceMs: 0, reconnectBaseMs: 10 });
+
+    const hydrated = await hydrateCentralCatalogue(true);
+    assert.equal(hydrated.storageBackend, 'supabase');
+    assert.equal(hydrated.products.length, 1606, 'Must paginate and load all 1,606 central products');
+    // Authoritative Supabase manufacturers must NOT resurrect 13 hardcoded defaults
+    assert.equal(hydrated.manufacturers.length, 1);
+    assert.equal(hydrated.manufacturers[0].slug, 'legrand');
+    assert.equal(hydrated.manufacturers[0].productCount, 1606);
+
+    // 1. Admin edits an existing UUID product in-place without clobbering Legrand's manufacturer metadata/categories
+    const targetId = '33333333-3333-4333-8333-000000000001';
+    const editRes = await saveCentralCatalogueProduct({
+      id: targetId,
+      sourceKey: 'cauvery:sku-1',
+      category: 'Sockets',
+      manufacturer: 'Legrand',
+      brand: 'Legrand',
+      productName: 'Legrand Updated 16A Socket',
+      modelNumber: 'LG-1-UPD',
+      specification: '16A 240V AC',
+      rating: '16A',
+      wattageW: 0,
+      cableSizeSqMm: null,
+      dimensions: '2M',
+      unit: 'Nos',
+      mrp: 220,
+      unitPrice: 180,
+      discountPercent: 18.18,
+      gstPercent: 18,
+      source: 'cauvery-import',
+    });
+    assert.equal(editRes.ok, true, `Edit failed: ${editRes.error}`);
+    assert.equal(db.products.length, 1606, 'In-place UUID edit must not create duplicate rows');
+    assert.equal(db.products[0].product_name, 'Legrand Updated 16A Socket');
+    assert.equal(db.products[0].unit_price, 180);
+    // Verify Legrand manufacturer metadata was preserved and merged (not wiped)
+    assert.equal(db.manufacturers[0].website_url, 'https://www.legrand.co.in/');
+    assert.equal(db.manufacturers[0].notes, 'Official Legrand directory metadata');
+    assert.equal(db.manufacturers[0].source, 'official-directory');
+    assert.deepEqual(
+      new Set(db.manufacturers[0].primary_categories as string[]),
+      new Set(['Switches', 'MCBs', 'Sockets'])
+    );
+
+    // 2. Admin CSV batch import writes valid manufacturer source ('admin-entry', passing DB CHECK constraint)
+    const batchRes = await saveCentralCatalogueProductsBatch([
+      {
+        id: 'tmp-csv-1',
+        category: 'Cables & Wires',
+        manufacturer: 'Polycab',
+        brand: 'Polycab',
+        productName: 'Polycab 4 sq.mm FRLS Wire',
+        modelNumber: 'PC-4FRLS',
+        specification: 'IS 694 1100V',
+        rating: '1100V',
+        wattageW: null,
+        cableSizeSqMm: 4,
+        dimensions: '90m',
+        unit: 'm',
+        mrp: 60,
+        unitPrice: 48,
+        discountPercent: 20,
+        gstPercent: 18,
+        source: 'csv-import',
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(batchRes.ok, true, `Batch CSV import failed: ${batchRes.error}`);
+    assert.equal(batchRes.savedCount, 1);
+    assert.equal(db.products.length, 1607);
+    const polycabMfr = db.manufacturers.find((m) => m.slug === 'polycab');
+    assert.ok(polycabMfr, 'Imported manufacturer must be persisted in catalogue_manufacturers');
+    assert.equal(polycabMfr?.source, 'admin-entry');
+
+    // 3. Admin deletes product centrally and removes manufacturer centrally
+    const delRes = await removeCentralCatalogueProduct(targetId);
+    assert.equal(delRes.ok, true);
+    assert.equal(db.products.length, 1606);
+    assert.equal(loadCatalogueProducts().some((p) => p.id === targetId), false);
+
+    const newMfrRes = await saveCentralManufacturer({
+      name: 'Temporary Brand',
+      websiteUrl: 'https://example.com/',
+      primaryCategories: ['Fans'],
+      notes: 'Temp',
+      source: 'admin-entry',
+    });
+    assert.equal(newMfrRes.ok, true);
+    assert.ok(db.manufacturers.some((m) => m.slug === 'temporary-brand'));
+
+    const delMfrRes = await removeCentralManufacturer('temporary-brand');
+    assert.equal(delMfrRes.ok, true);
+    assert.equal(db.manufacturers.some((m) => m.slug === 'temporary-brand'), false);
+    assert.equal(loadCatalogueManufacturers().some((m) => m.slug === 'temporary-brand'), false);
+  } finally {
+    setCatalogueSupabaseClientForTests(undefined, undefined);
+    resetCentralCatalogueStateForTests();
+  }
+});
+
+test('Catalogue Realtime sync updates subscribed studio sessions without manual reload and recovers after CHANNEL_ERROR', async () => {
+  const db: MockCatalogueDbState = {
+    products: [
+      {
+        id: '44444444-4444-4444-8444-000000000001',
+        source_key: 'admin:prod-initial',
+        source: 'admin-entry',
+        category: 'LED Panels',
+        manufacturer_id: '22222222-2222-4222-8222-000000000009',
+        manufacturer: 'Philips / Signify',
+        brand: 'Philips',
+        product_name: 'Philips 18W LED Panel',
+        model_number: 'PH-18W',
+        specification: '18W 6500K',
+        rating: '18W',
+        wattage_w: 18,
+        cable_size_sq_mm: null,
+        dimensions: '225mm',
+        unit: 'Nos',
+        mrp: 650,
+        unit_price: 520,
+        discount_percent: 20,
+        gst_percent: 18,
+        is_active: true,
+        updated_at: '2026-01-10T00:00:00.000Z',
+      },
+    ],
+    manufacturers: [
+      {
+        id: '22222222-2222-4222-8222-000000000009',
+        slug: 'philips-signify',
+        name: 'Philips / Signify',
+        website_url: 'https://www.lighting.philips.co.in/',
+        primary_categories: ['LED Panels'],
+        notes: 'Lighting',
+        source: 'official-directory',
+        is_active: true,
+      },
+    ],
+    realtimeHandlers: [],
+    statusCallbacks: [],
+    setAuthTokens: [],
+    channelCreateCount: 0,
+    productReadDelayMs: 0,
+  };
+
+  try {
+    resetCentralCatalogueStateForTests();
+    const employeeClient = createMockCatalogueSupabaseClient(db, 'EMPLOYEE', 'employee-jwt-session');
+    setCatalogueSupabaseClientForTests(employeeClient, true, { debounceMs: 0, reconnectBaseMs: 15 });
+
+    let studioNotificationCount = 0;
+    const unsubscribe = subscribeCentralCatalogue(() => {
+      studioNotificationCount += 1;
+    });
+
+    await hydrateCentralCatalogue(true);
+    assert.ok(db.setAuthTokens.includes('employee-jwt-session'), 'Realtime auth JWT must be set before subscribing');
+    assert.equal(loadCatalogueProducts()[0].unitPrice, 520);
+    const notifBeforeRealtime = studioNotificationCount;
+
+    // Simulate another admin session updating the product in central PostgreSQL and Realtime firing postgres_changes
+    db.products[0] = {
+      ...db.products[0],
+      product_name: 'Philips 18W Pro LED Panel',
+      unit_price: 590,
+      updated_at: '2026-01-11T00:00:00.000Z',
+    };
+    const prodHandler = db.realtimeHandlers.find((h) => h.table === 'catalogue_products');
+    assert.ok(prodHandler, 'Expected active postgres_changes subscription on catalogue_products');
+    prodHandler.callback({ eventType: 'UPDATE', table: 'catalogue_products' });
+
+    // Wait a tick for async rehydration
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(studioNotificationCount > notifBeforeRealtime, 'Subscribed UI listeners must be notified automatically');
+    assert.equal(loadCatalogueProducts()[0].productName, 'Philips 18W Pro LED Panel');
+    assert.equal(loadCatalogueProducts()[0].unitPrice, 590);
+
+    // Simulate Realtime disconnect (CHANNEL_ERROR) while another admin adds a new product
+    const channelsBeforeDrop = db.channelCreateCount;
+    db.products.push({
+      id: '44444444-4444-4444-8444-000000000002',
+      source_key: 'admin:prod-after-drop',
+      source: 'admin-entry',
+      category: 'Fans',
+      manufacturer_id: null,
+      manufacturer: 'Crompton',
+      brand: 'Crompton',
+      product_name: 'Crompton BLDC Ceiling Fan',
+      model_number: 'CR-BLDC',
+      specification: '28W BLDC',
+      rating: '28W',
+      wattage_w: 28,
+      cable_size_sq_mm: null,
+      dimensions: '1200mm',
+      unit: 'Nos',
+      mrp: 3500,
+      unit_price: 2990,
+      discount_percent: 14.57,
+      gst_percent: 18,
+      is_active: true,
+      updated_at: '2026-01-12T00:00:00.000Z',
+    });
+
+    const activeStatusCb = db.statusCallbacks[db.statusCallbacks.length - 1];
+    assert.ok(activeStatusCb, 'Expected status callback on Realtime channel');
+    activeStatusCb.callback('CHANNEL_ERROR');
+
+    // Wait for backoff reconnect + automatic post-reconnect rehydration
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(
+      db.channelCreateCount > channelsBeforeDrop,
+      'Realtime must automatically re-subscribe after CHANNEL_ERROR'
+    );
+    assert.equal(
+      loadCatalogueProducts().length,
+      2,
+      'Reconnected Realtime session must automatically rehydrate missed changes'
+    );
+    assert.ok(loadCatalogueProducts().some((p) => p.modelNumber === 'CR-BLDC'));
+    unsubscribe();
+  } finally {
+    setCatalogueSupabaseClientForTests(undefined, undefined);
+    resetCentralCatalogueStateForTests();
+  }
+});
+
+test('Employee accounts can read the central catalogue but fail closed on every write/import/delete attempt under RLS', async () => {
+  const existingId = '55555555-5555-4555-8555-000000000001';
+  const db: MockCatalogueDbState = {
+    products: [
+      {
+        id: existingId,
+        source_key: 'cauvery:emp-readonly-test',
+        source: 'cauvery-import',
+        category: 'MCBs',
+        manufacturer_id: '22222222-2222-4222-8222-000000000010',
+        manufacturer: 'Schneider Electric',
+        brand: 'Schneider Electric',
+        product_name: 'Schneider Acti9 16A MCB',
+        model_number: 'A9N16A',
+        specification: '16A C-Curve 10kA',
+        rating: '16A',
+        wattage_w: 0,
+        cable_size_sq_mm: null,
+        dimensions: '1M',
+        unit: 'Nos',
+        mrp: 340,
+        unit_price: 270,
+        discount_percent: 20.59,
+        gst_percent: 18,
+        is_active: true,
+        updated_at: '2026-01-10T00:00:00.000Z',
+      },
+    ],
+    manufacturers: [
+      {
+        id: '22222222-2222-4222-8222-000000000010',
+        slug: 'schneider-electric',
+        name: 'Schneider Electric',
+        website_url: 'https://www.se.com/in/en/',
+        primary_categories: ['MCBs'],
+        notes: 'Acti9',
+        source: 'official-directory',
+        is_active: true,
+      },
+    ],
+    realtimeHandlers: [],
+    statusCallbacks: [],
+    setAuthTokens: [],
+    channelCreateCount: 0,
+    productReadDelayMs: 0,
+  };
+
+  try {
+    resetCentralCatalogueStateForTests();
+    const employeeClient = createMockCatalogueSupabaseClient(db, 'EMPLOYEE', 'employee-jwt');
+    setCatalogueSupabaseClientForTests(employeeClient, true, { debounceMs: 0, reconnectBaseMs: 10 });
+
+    // Employee CAN read central catalogue
+    const hydrated = await hydrateCentralCatalogue(true);
+    assert.equal(hydrated.storageBackend, 'supabase');
+    assert.equal(hydrated.products.length, 1);
+
+    // 1. Employee CANNOT add a product
+    const addAttempt = await saveCentralCatalogueProduct({
+      category: 'MCBs',
+      manufacturer: 'Schneider Electric',
+      brand: 'Schneider Electric',
+      productName: 'Unauthorized Employee Product',
+      modelNumber: 'UNAUTH-1',
+      specification: 'N/A',
+      rating: '10A',
+      wattageW: 0,
+      cableSizeSqMm: null,
+      dimensions: '1M',
+      unit: 'Nos',
+      mrp: 100,
+      unitPrice: 80,
+      discountPercent: 20,
+      gstPercent: 18,
+      source: 'admin-entry',
+    });
+    assert.equal(addAttempt.ok, false);
+    assert.match(addAttempt.error ?? '', /forbidden/i);
+
+    // 2. Employee CANNOT edit an existing UUID product
+    const editAttempt = await saveCentralCatalogueProduct({
+      id: existingId,
+      sourceKey: 'cauvery:emp-readonly-test',
+      category: 'MCBs',
+      manufacturer: 'Schneider Electric',
+      brand: 'Schneider Electric',
+      productName: 'Tampered MCB',
+      modelNumber: 'A9N16A',
+      specification: 'Tampered',
+      rating: '16A',
+      wattageW: 0,
+      cableSizeSqMm: null,
+      dimensions: '1M',
+      unit: 'Nos',
+      mrp: 1,
+      unitPrice: 1,
+      discountPercent: 0,
+      gstPercent: 18,
+      source: 'cauvery-import',
+    });
+    assert.equal(editAttempt.ok, false);
+    assert.match(editAttempt.error ?? '', /forbidden/i);
+
+    // 3. Employee CANNOT batch CSV import
+    const batchAttempt = await saveCentralCatalogueProductsBatch([
+      {
+        id: 'tmp-emp-csv',
+        category: 'MCBs',
+        manufacturer: 'Schneider Electric',
+        brand: 'Schneider Electric',
+        productName: 'Unauthorized CSV Row',
+        modelNumber: 'CSV-1',
+        specification: '',
+        rating: '10A',
+        wattageW: 0,
+        cableSizeSqMm: null,
+        dimensions: '',
+        unit: 'Nos',
+        mrp: 100,
+        unitPrice: 90,
+        gstPercent: 18,
+        source: 'csv-import',
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(batchAttempt.ok, false);
+    assert.equal(batchAttempt.savedCount, 0);
+    assert.match(batchAttempt.error ?? '', /forbidden/i);
+
+    // 4. Employee CANNOT delete a product
+    const deleteAttempt = await removeCentralCatalogueProduct(existingId);
+    assert.equal(deleteAttempt.ok, false);
+    assert.match(deleteAttempt.error ?? '', /forbidden/i);
+
+    // 5. Employee CANNOT save or delete a manufacturer
+    const saveMfrAttempt = await saveCentralManufacturer({
+      name: 'Unauthorized Brand',
+      websiteUrl: 'https://example.com',
+      primaryCategories: ['MCBs'],
+      notes: '',
+      source: 'admin-entry',
+    });
+    assert.equal(saveMfrAttempt.ok, false);
+    assert.match(saveMfrAttempt.error ?? '', /forbidden/i);
+
+    const delMfrAttempt = await removeCentralManufacturer('schneider-electric');
+    assert.equal(delMfrAttempt.ok, false);
+    assert.match(delMfrAttempt.error ?? '', /forbidden/i);
+
+    // Central DB and cached catalogue remain completely unchanged
+    assert.equal(db.products.length, 1);
+    assert.equal(db.products[0].product_name, 'Schneider Acti9 16A MCB');
+    assert.equal(db.products[0].unit_price, 270);
+    assert.equal(db.manufacturers.length, 1);
+    assert.equal(loadCatalogueProducts().length, 1);
+  } finally {
+    setCatalogueSupabaseClientForTests(undefined, undefined);
+    resetCentralCatalogueStateForTests();
   }
 });

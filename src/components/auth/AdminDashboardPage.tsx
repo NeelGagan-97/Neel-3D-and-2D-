@@ -6,17 +6,23 @@ import {
   adminUpdateEmployeeProfile,
   adminUpdateEmployeeStatus,
   fetchAllEmployeeProfiles,
+  superAdminSetEmployeeRole,
 } from '../../services/authService';
 import {
   AccountStatus,
   AdminUpdateEmployeeInput,
   AppRoute,
   EmployeeProfile,
+  EmployeeRole,
 } from '../../types/auth';
 import { ScreenId, ViewMode } from '../../types/design';
 import {
+  canChangeEmployeeRole,
+  canManageEmployeeTarget,
   computeAdminStats,
+  formatRoleLabel,
   isApprovedAdmin,
+  isApprovedSuperAdmin,
   validateAdminEmployeeEditInput,
 } from '../../utils/authValidation';
 import { Navbar } from '../Navbar';
@@ -33,6 +39,11 @@ interface PendingConfirmation {
   employee: EmployeeProfile;
   action: AdminActionType;
   targetStatus: Extract<AccountStatus, 'APPROVED' | 'REJECTED' | 'SUSPENDED'>;
+}
+
+interface PendingRoleChange {
+  employee: EmployeeProfile;
+  targetRole: Extract<EmployeeRole, 'ADMIN' | 'EMPLOYEE'>;
 }
 
 const EMPTY_EDIT_FORM: AdminUpdateEmployeeInput = {
@@ -75,6 +86,16 @@ function statusTextClass(status: AccountStatus): string {
   return 'text-error';
 }
 
+function roleBadgeClass(role: EmployeeRole): string {
+  if (role === 'SUPER_ADMIN') {
+    return 'bg-amber-500/15 border-amber-400/70 text-amber-300';
+  }
+  if (role === 'ADMIN') {
+    return 'bg-primary-container/60 border-primary/70 text-primary';
+  }
+  return 'bg-surface-container-low border-outline text-on-surface-variant';
+}
+
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   onNavigate,
   onNavigateRoute,
@@ -82,6 +103,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const {
     isAuthenticated,
     isAdmin,
+    isSuperAdmin,
     authLoading,
     profileLoading,
     user,
@@ -93,6 +115,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     !profileLoading &&
     isAdmin &&
     isApprovedAdmin(currentAdmin, user?.id ?? null);
+  const isVerifiedSuperAdmin =
+    isVerifiedAdmin &&
+    isSuperAdmin &&
+    isApprovedSuperAdmin(currentAdmin, user?.id ?? null);
 
   const [employees, setEmployees] = useState<EmployeeProfile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -103,6 +129,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [selectedEmployee, setSelectedEmployee] = useState<EmployeeProfile | null>(null);
   const [confirmAction, setConfirmAction] = useState<PendingConfirmation | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
+
+  const [roleChangeTarget, setRoleChangeTarget] = useState<PendingRoleChange | null>(null);
+  const [roleChangeLoading, setRoleChangeLoading] = useState(false);
 
   const [editingEmployee, setEditingEmployee] = useState<EmployeeProfile | null>(null);
   const [editForm, setEditForm] = useState<AdminUpdateEmployeeInput>(EMPTY_EDIT_FORM);
@@ -227,6 +256,47 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       });
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const openRoleChangeConfirmation = (
+    employee: EmployeeProfile,
+    targetRole: Extract<EmployeeRole, 'ADMIN' | 'EMPLOYEE'>
+  ) => {
+    setRoleChangeTarget({ employee, targetRole });
+  };
+
+  const executeRoleChange = async () => {
+    if (!roleChangeTarget || roleChangeLoading) return;
+    setRoleChangeLoading(true);
+    setToast(null);
+    try {
+      const { employee, targetRole } = roleChangeTarget;
+      const res = await superAdminSetEmployeeRole(employee, targetRole, currentAdmin);
+      if (!res.ok || !res.data) {
+        setToast({
+          kind: 'error',
+          text: res.error ?? 'Failed to update user role.',
+        });
+        return;
+      }
+
+      const updated = res.data;
+      if (selectedEmployee?.id === updated.id) {
+        setSelectedEmployee(updated);
+      }
+      setRoleChangeTarget(null);
+      await loadEmployees();
+
+      setToast({
+        kind: 'success',
+        text:
+          targetRole === 'ADMIN'
+            ? `${updated.full_name} (${updated.employee_id}) has been promoted to Admin.`
+            : `${updated.full_name} (${updated.employee_id}) has been changed to Employee.`,
+      });
+    } finally {
+      setRoleChangeLoading(false);
     }
   };
 
@@ -389,10 +459,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {/* Top Header */}
         <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-gutter-lg pb-gutter-lg border-b border-outline-variant">
           <div className="flex flex-col gap-gutter-xs">
-            <div className="flex items-center gap-gutter-sm font-mono text-mono-sm text-on-surface-variant">
+            <div className="flex flex-wrap items-center gap-gutter-sm font-mono text-mono-sm text-on-surface-variant">
               <span className="text-primary">ADMINISTRATION</span>
               <span aria-hidden="true">·</span>
               <span>Signed in as {currentAdmin?.full_name ?? 'Administrator'}</span>
+              {currentAdmin && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border font-mono text-[11px] font-semibold uppercase tracking-wide ${roleBadgeClass(
+                    currentAdmin.role
+                  )}`}
+                >
+                  {formatRoleLabel(currentAdmin.role)}
+                </span>
+              )}
             </div>
             <h1 className="font-headline text-headline-lg-mobile lg:text-headline-lg text-on-surface text-balance">
               Employee Management Dashboard
@@ -627,7 +706,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 ) : (
                   filteredEmployees.map((emp) => {
                     const isSelf = emp.auth_user_id === currentAdmin?.auth_user_id;
-                    const isProtectedAdmin = isSelf || emp.role === 'ADMIN';
+                    const manageCheck = canManageEmployeeTarget(currentAdmin, emp);
+                    const canManage = manageCheck.allowed;
+                    const canPromoteToAdmin =
+                      isVerifiedSuperAdmin &&
+                      emp.role === 'EMPLOYEE' &&
+                      canChangeEmployeeRole(currentAdmin, emp, 'ADMIN').allowed;
+                    const canRemoveAdmin =
+                      isVerifiedSuperAdmin &&
+                      emp.role === 'ADMIN' &&
+                      canChangeEmployeeRole(currentAdmin, emp, 'EMPLOYEE').allowed;
 
                     return (
                       <tr key={emp.id} className="group hover:bg-surface-container-high/40">
@@ -674,8 +762,22 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         >
                           {emp.account_status}
                         </td>
-                        <td className="py-2.5 px-2.5 font-mono text-mono-sm text-on-surface whitespace-nowrap">
-                          {emp.role}
+                        <td className="py-2.5 px-2.5 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border font-mono text-[11px] font-semibold uppercase tracking-wide ${roleBadgeClass(
+                              emp.role
+                            )}`}
+                          >
+                            {emp.role === 'SUPER_ADMIN' && (
+                              <span
+                                className="material-symbols-outlined text-[13px] leading-none"
+                                aria-hidden="true"
+                              >
+                                verified_user
+                              </span>
+                            )}
+                            <span>{formatRoleLabel(emp.role)}</span>
+                          </span>
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap sticky right-0 z-10 bg-surface-container group-hover:bg-surface-container-high border-l border-outline-variant/60">
                           <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
@@ -687,12 +789,56 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                               Details
                             </button>
 
-                            {isProtectedAdmin ? (
-                              <span className="inline-flex items-center h-7 px-2 font-mono text-mono-sm text-on-surface-variant whitespace-nowrap">
-                                Protected Admin
+                            {!canManage ? (
+                              <span className="inline-flex items-center gap-1 h-7 px-2 font-mono text-mono-sm text-on-surface-variant whitespace-nowrap">
+                                <span
+                                  className="material-symbols-outlined text-[14px] leading-none"
+                                  aria-hidden="true"
+                                >
+                                  lock
+                                </span>
+                                <span>
+                                  {emp.role === 'SUPER_ADMIN'
+                                    ? 'Protected Super Admin'
+                                    : isSelf
+                                      ? 'Your Account'
+                                      : 'Protected Admin'}
+                                </span>
                               </span>
                             ) : (
                               <>
+                                {canPromoteToAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openRoleChangeConfirmation(emp, 'ADMIN')}
+                                    className="inline-flex items-center justify-center gap-1 h-7 px-2.5 rounded-sm border border-amber-400/70 bg-amber-500/15 text-amber-300 hover:bg-amber-500 hover:text-black font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
+                                  >
+                                    <span
+                                      className="material-symbols-outlined text-[14px] leading-none"
+                                      aria-hidden="true"
+                                    >
+                                      add_moderator
+                                    </span>
+                                    <span>Make Admin</span>
+                                  </button>
+                                )}
+
+                                {canRemoveAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openRoleChangeConfirmation(emp, 'EMPLOYEE')}
+                                    className="inline-flex items-center justify-center gap-1 h-7 px-2.5 rounded-sm border border-amber-400/60 bg-amber-500/10 text-amber-200 hover:bg-amber-500 hover:text-black font-label text-label-sm leading-none whitespace-nowrap cursor-pointer"
+                                  >
+                                    <span
+                                      className="material-symbols-outlined text-[14px] leading-none"
+                                      aria-hidden="true"
+                                    >
+                                      remove_moderator
+                                    </span>
+                                    <span>Remove Admin</span>
+                                  </button>
+                                )}
+
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(emp)}
@@ -795,12 +941,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 >
                   {selectedEmployee.full_name}
                 </h2>
-                <p className="font-mono text-mono-sm text-on-surface-variant">
-                  {selectedEmployee.employee_id} · {selectedEmployee.role} ·{' '}
+                <div className="flex flex-wrap items-center gap-2 mt-1 font-mono text-mono-sm text-on-surface-variant">
+                  <span>{selectedEmployee.employee_id}</span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[11px] font-semibold uppercase ${roleBadgeClass(
+                      selectedEmployee.role
+                    )}`}
+                  >
+                    {formatRoleLabel(selectedEmployee.role)}
+                  </span>
+                  <span aria-hidden="true">·</span>
                   <span className={statusTextClass(selectedEmployee.account_status)}>
                     {selectedEmployee.account_status}
                   </span>
-                </p>
+                </div>
               </div>
               <button
                 type="button"
@@ -868,9 +1023,36 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </dl>
 
             <div className="pt-gutter-md border-t border-outline-variant flex flex-wrap items-center justify-end gap-gutter-sm">
-              {selectedEmployee.auth_user_id !== currentAdmin?.auth_user_id &&
-                selectedEmployee.role !== 'ADMIN' && (
+              {canManageEmployeeTarget(currentAdmin, selectedEmployee).allowed && (
                   <>
+                    {isVerifiedSuperAdmin &&
+                      selectedEmployee.role === 'EMPLOYEE' &&
+                      canChangeEmployeeRole(currentAdmin, selectedEmployee, 'ADMIN').allowed && (
+                        <button
+                          type="button"
+                          onClick={() => openRoleChangeConfirmation(selectedEmployee, 'ADMIN')}
+                          className="inline-flex items-center gap-1 px-gutter-md py-gutter-xs rounded-md bg-amber-500/15 border border-amber-400/70 text-amber-300 hover:bg-amber-500 hover:text-black font-label text-label-md cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                            add_moderator
+                          </span>
+                          <span>Make Admin</span>
+                        </button>
+                      )}
+                    {isVerifiedSuperAdmin &&
+                      selectedEmployee.role === 'ADMIN' &&
+                      canChangeEmployeeRole(currentAdmin, selectedEmployee, 'EMPLOYEE').allowed && (
+                        <button
+                          type="button"
+                          onClick={() => openRoleChangeConfirmation(selectedEmployee, 'EMPLOYEE')}
+                          className="inline-flex items-center gap-1 px-gutter-md py-gutter-xs rounded-md bg-amber-500/10 border border-amber-400/60 text-amber-200 hover:bg-amber-500 hover:text-black font-label text-label-md cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                            remove_moderator
+                          </span>
+                          <span>Remove Admin</span>
+                        </button>
+                      )}
                     <button
                       type="button"
                       onClick={() => openEditModal(selectedEmployee)}
@@ -1330,6 +1512,82 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 }`}
               >
                 {actionLoading ? 'Updating...' : 'Confirm Action'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Dialog for Super Admin Role Changes (Make Admin / Remove Admin) */}
+      {roleChangeTarget && isVerifiedSuperAdmin && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-role-change-title"
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-gutter-lg"
+          onClick={() => !roleChangeLoading && setRoleChangeTarget(null)}
+        >
+          <div
+            className="w-full max-w-md bg-surface-container border border-outline rounded-xl p-gutter-xl flex flex-col gap-gutter-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-col gap-gutter-xs">
+              <h2
+                id="confirm-role-change-title"
+                className="font-headline text-headline-sm text-on-surface"
+              >
+                {roleChangeTarget.targetRole === 'ADMIN'
+                  ? 'Promote to Admin'
+                  : 'Remove Admin Privileges'}
+              </h2>
+              <p className="font-body text-body-md text-on-surface-variant">
+                You are about to change{' '}
+                <strong className="text-on-surface">{roleChangeTarget.employee.full_name}</strong> (
+                <span className="font-mono">{roleChangeTarget.employee.employee_id}</span>) from{' '}
+                <span className="font-mono font-semibold text-on-surface">
+                  {formatRoleLabel(roleChangeTarget.employee.role)}
+                </span>{' '}
+                to{' '}
+                <span className="font-mono font-semibold text-primary">
+                  {formatRoleLabel(roleChangeTarget.targetRole)}
+                </span>
+                .
+              </p>
+              {roleChangeTarget.targetRole === 'ADMIN' ? (
+                <p className="font-body text-body-sm text-on-surface-variant">
+                  Admins can add, edit, delete, and import central catalogue products, manufacturers,
+                  and pricing, and manage standard Employee accounts. Admins cannot promote/demote
+                  other Admins or modify Super Admin.
+                </p>
+              ) : (
+                <p className="font-body text-body-sm text-on-surface-variant">
+                  This account will revert to standard Employee access: able to browse, compare, and
+                  add catalogue products to projects, with central catalogue editing and Admin
+                  Dashboard access immediately revoked.
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-gutter-sm pt-gutter-sm border-t border-outline-variant">
+              <button
+                type="button"
+                disabled={roleChangeLoading}
+                onClick={() => setRoleChangeTarget(null)}
+                className="px-gutter-md py-gutter-xs rounded-md border border-outline text-on-surface-variant hover:text-on-surface font-label text-label-md disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={roleChangeLoading}
+                onClick={() => void executeRoleChange()}
+                className="px-gutter-lg py-gutter-xs rounded-md bg-primary text-on-primary hover:bg-on-primary-container font-label text-label-md disabled:opacity-50 cursor-pointer"
+              >
+                {roleChangeLoading
+                  ? 'Updating Role...'
+                  : roleChangeTarget.targetRole === 'ADMIN'
+                    ? 'Confirm Make Admin'
+                    : 'Confirm Remove Admin'}
               </button>
             </div>
           </div>

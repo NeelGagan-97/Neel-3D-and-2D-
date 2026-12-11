@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { useRouteNavigation } from '../context/RouteNavigationContext';
 import { AppRoute } from '../types/auth';
 import { ScreenId } from '../types/design';
-import { canViewAdminNavigation } from '../utils/authValidation';
+import { canViewAdminNavigation, formatRoleLabel } from '../utils/authValidation';
 
 interface NavbarProps {
   activeScreen: ScreenId;
@@ -204,9 +204,22 @@ export const Navbar: React.FC<NavbarProps> = ({
                 >
                   {profile && (
                     <div className="px-gutter-md py-gutter-xs border-b border-outline-variant mb-1">
-                      <p className="font-label text-label-sm text-on-surface truncate">
-                        {profile.full_name}
-                      </p>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-label text-label-sm text-on-surface truncate">
+                          {profile.full_name}
+                        </p>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-sm border font-mono text-[10px] uppercase shrink-0 ${
+                            profile.role === 'SUPER_ADMIN'
+                              ? 'border-amber-400/70 bg-amber-500/15 text-amber-300'
+                              : profile.role === 'ADMIN'
+                                ? 'border-primary/70 bg-primary-container/60 text-primary'
+                                : 'border-outline bg-surface-container-low text-on-surface-variant'
+                          }`}
+                        >
+                          {formatRoleLabel(profile.role)}
+                        </span>
+                      </div>
                       <p className="font-mono text-mono-sm text-on-surface-variant truncate">
                         {profile.email}
                       </p>

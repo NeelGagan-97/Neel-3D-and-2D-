@@ -3,7 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { computeProjectMetrics } from '../../data/presets';
 import { AppRoute } from '../../types/auth';
 import { ProjectData, ScreenId, ViewMode } from '../../types/design';
-import { canViewAdminNavigation } from '../../utils/authValidation';
+import { canViewAdminNavigation, formatRoleLabel } from '../../utils/authValidation';
 import { downloadProjectJson } from '../../utils/exporters';
 import { Navbar } from '../Navbar';
 import { ProjectCreationInput, ProjectCreationModal } from '../ProjectCreationModal';
@@ -221,7 +221,7 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
             <div>
               <dt className="text-on-surface-variant">Assigned Role</dt>
               <dd className="font-mono text-body-md text-primary mt-0.5">
-                {profile?.role ?? '—'}
+                {formatRoleLabel(profile?.role)}
               </dd>
             </div>
             <div>

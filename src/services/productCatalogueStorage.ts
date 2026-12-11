@@ -350,29 +350,278 @@ let centralManufacturersCache: ManufacturerReference[] | null = null;
 let centralStorageBackend: 'supabase' | 'local-store' = 'local-store';
 let centralHydrationPromise: Promise<void> | null = null;
 let centralHydratedOnce = false;
+let hydrationRequestSeq = 0;
+let latestCommittedHydrationSeq = 0;
+let pendingForcedRehydration = false;
 let authRehydrationWired = false;
+let realtimeChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+let realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let realtimeReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let realtimeReconnectAttempts = 0;
+let realtimeSubscriptionSeq = 0;
+let realtimeHasConnectedOnce = false;
+let realtimeDebounceMs = 250;
+let realtimeReconnectBaseMs = 1_000;
+let focusSyncWired = false;
+let lastFocusSyncAt = 0;
+let supabaseClientOverride: typeof supabase | undefined = undefined;
+let supabaseConfiguredOverride: boolean | undefined = undefined;
 const catalogueListeners = new Set<() => void>();
 
+function getCatalogueSupabaseClient(): typeof supabase {
+  return supabaseClientOverride !== undefined ? supabaseClientOverride : supabase;
+}
+
+function isCatalogueSupabaseActive(): boolean {
+  const configured =
+    supabaseConfiguredOverride !== undefined ? supabaseConfiguredOverride : isSupabaseConfigured;
+  return Boolean(configured && getCatalogueSupabaseClient());
+}
+
+/**
+ * Test-only dependency injection hook to bind a mock Supabase client and tune
+ * Realtime debounce/backoff timers without touching the live Supabase database.
+ */
+export function setCatalogueSupabaseClientForTests(
+  client?: typeof supabase | null,
+  configured?: boolean,
+  options?: { debounceMs?: number; reconnectBaseMs?: number }
+): void {
+  teardownRealtimeCatalogueSubscription();
+  supabaseClientOverride = client === undefined ? undefined : client;
+  supabaseConfiguredOverride = configured;
+  realtimeDebounceMs = options?.debounceMs ?? 250;
+  realtimeReconnectBaseMs = options?.reconnectBaseMs ?? 1_000;
+}
+
+/**
+ * Test-only reset helper for deterministic catalogue hydration & Realtime tests.
+ */
+export function resetCentralCatalogueStateForTests(): void {
+  teardownRealtimeCatalogueSubscription();
+  centralProductsCache = null;
+  centralManufacturersCache = null;
+  centralStorageBackend = 'local-store';
+  centralHydrationPromise = null;
+  centralHydratedOnce = false;
+  hydrationRequestSeq = 0;
+  latestCommittedHydrationSeq = 0;
+  pendingForcedRehydration = false;
+  authRehydrationWired = false;
+  realtimeReconnectAttempts = 0;
+  realtimeHasConnectedOnce = false;
+  lastFocusSyncAt = 0;
+  catalogueListeners.clear();
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string | undefined | null): value is string {
+  return Boolean(value && UUID_REGEX.test(value.trim()));
+}
+
+function isSupabasePermissionError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42501' ||
+    msg.includes('row-level security') ||
+    msg.includes('permission denied') ||
+    msg.includes('forbidden') ||
+    msg.includes('not authorized')
+  );
+}
+
+function scheduleRealtimeRehydration(): void {
+  if (realtimeDebounceTimer) {
+    clearTimeout(realtimeDebounceTimer);
+  }
+  const delay = Math.max(0, realtimeDebounceMs);
+  if (delay === 0) {
+    realtimeDebounceTimer = null;
+    void hydrateCentralCatalogue(true);
+    return;
+  }
+  realtimeDebounceTimer = setTimeout(() => {
+    realtimeDebounceTimer = null;
+    void hydrateCentralCatalogue(true);
+  }, delay);
+}
+
+function teardownRealtimeCatalogueSubscription(): void {
+  realtimeSubscriptionSeq += 1;
+  if (realtimeDebounceTimer) {
+    clearTimeout(realtimeDebounceTimer);
+    realtimeDebounceTimer = null;
+  }
+  if (realtimeReconnectTimer) {
+    clearTimeout(realtimeReconnectTimer);
+    realtimeReconnectTimer = null;
+  }
+  const client = getCatalogueSupabaseClient();
+  if (realtimeChannel && client) {
+    try {
+      void client.removeChannel(realtimeChannel);
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+  realtimeChannel = null;
+}
+
+function scheduleRealtimeReconnect(expectedSeq: number): void {
+  if (realtimeReconnectTimer || expectedSeq !== realtimeSubscriptionSeq) return;
+  if (!isCatalogueSupabaseActive()) return;
+
+  const attempt = realtimeReconnectAttempts;
+  realtimeReconnectAttempts = Math.min(realtimeReconnectAttempts + 1, 5);
+  const delayMs = Math.min(15_000, realtimeReconnectBaseMs * 2 ** attempt);
+
+  realtimeReconnectTimer = setTimeout(() => {
+    realtimeReconnectTimer = null;
+    if (expectedSeq !== realtimeSubscriptionSeq) return;
+    const client = getCatalogueSupabaseClient();
+    if (!client || !isCatalogueSupabaseActive()) return;
+    void client.auth
+      .getSession()
+      .then(({ data }) => {
+        if (expectedSeq !== realtimeSubscriptionSeq) return;
+        const token = data?.session?.access_token;
+        if (token) {
+          ensureRealtimeCatalogueSubscription(token);
+        }
+      })
+      .catch(() => {
+        // Retry on next auth/focus event if session lookup fails
+      });
+  }, delayMs);
+}
+
+function ensureRealtimeCatalogueSubscription(accessToken?: string | null): void {
+  const client = getCatalogueSupabaseClient();
+  if (!client || !isCatalogueSupabaseActive()) {
+    return;
+  }
+
+  if (accessToken && typeof client.realtime?.setAuth === 'function') {
+    try {
+      client.realtime.setAuth(accessToken);
+    } catch {
+      // ignore realtime auth update errors on partial clients
+    }
+  }
+
+  if (realtimeChannel) return;
+
+  if (realtimeReconnectTimer) {
+    clearTimeout(realtimeReconnectTimer);
+    realtimeReconnectTimer = null;
+  }
+
+  const subSeq = ++realtimeSubscriptionSeq;
+  try {
+    const channel = client
+      .channel(`blue-space-central-catalogue-sync-${subSeq}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'catalogue_products' },
+        () => {
+          scheduleRealtimeRehydration();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'catalogue_manufacturers' },
+        () => {
+          scheduleRealtimeRehydration();
+        }
+      );
+
+    realtimeChannel = channel;
+    channel.subscribe((status: string) => {
+      if (subSeq !== realtimeSubscriptionSeq) return;
+      if (status === 'SUBSCRIBED') {
+        const isReconnect = realtimeHasConnectedOnce;
+        realtimeHasConnectedOnce = true;
+        realtimeReconnectAttempts = 0;
+        if (isReconnect) {
+          void hydrateCentralCatalogue(true);
+        }
+        return;
+      }
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        const currentChannel = realtimeChannel;
+        realtimeChannel = null;
+        if (currentChannel && client) {
+          try {
+            void client.removeChannel(currentChannel);
+          } catch {
+            // ignore cleanup failures
+          }
+        }
+        scheduleRealtimeReconnect(subSeq);
+      }
+    });
+  } catch {
+    realtimeChannel = null;
+    scheduleRealtimeReconnect(subSeq);
+  }
+}
+
+function ensureFocusSyncListener(): void {
+  if (focusSyncWired || !isCatalogueSupabaseActive() || typeof window === 'undefined') {
+    return;
+  }
+  focusSyncWired = true;
+  const triggerIfStale = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now - lastFocusSyncAt < 15_000) return;
+    lastFocusSyncAt = now;
+    void hydrateCentralCatalogue(true);
+  };
+  window.addEventListener('focus', triggerIfStale);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', triggerIfStale);
+  }
+}
+
 function ensureAuthRehydrationListener(): void {
-  if (authRehydrationWired || !supabase || !isSupabaseConfigured || typeof window === 'undefined') {
+  const client = getCatalogueSupabaseClient();
+  if (authRehydrationWired || !client || !isCatalogueSupabaseActive()) {
     return;
   }
   authRehydrationWired = true;
-  supabase.auth.onAuthStateChange((event, session) => {
+  ensureFocusSyncListener();
+  client.auth.onAuthStateChange((event, session) => {
     if (event === 'SIGNED_OUT') {
       centralHydratedOnce = false;
+      realtimeHasConnectedOnce = false;
+      teardownRealtimeCatalogueSubscription();
       return;
     }
-    if (
-      session?.access_token &&
-      (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED')
-    ) {
-      if (!centralProductsCache || centralProductsCache.length === 0 || centralStorageBackend !== 'supabase') {
-        // Defer off the onAuthStateChange callback tick to prevent Supabase Auth Web Lock deadlocks
-        window.setTimeout(() => {
-          void hydrateCentralCatalogue(true);
-        }, 0);
+    if (!session?.access_token) return;
+
+    if (event === 'TOKEN_REFRESHED') {
+      ensureRealtimeCatalogueSubscription(session.access_token);
+      setTimeout(() => {
+        void hydrateCentralCatalogue(true);
+      }, 0);
+      return;
+    }
+
+    if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+      // Refresh channel with the active session's JWT on account login/switch
+      if (event === 'SIGNED_IN') {
+        teardownRealtimeCatalogueSubscription();
       }
+      ensureRealtimeCatalogueSubscription(session.access_token);
+      // Defer off the onAuthStateChange callback tick to prevent Supabase Auth Web Lock deadlocks
+      setTimeout(() => {
+        void hydrateCentralCatalogue(true);
+      }, 0);
     }
   });
 }
@@ -460,21 +709,24 @@ function mergeProductLists(
 
 function computeManufacturerCounts(
   products: ProductCatalogueItem[],
-  baseManufacturers: ManufacturerReference[]
+  baseManufacturers: ManufacturerReference[],
+  includeBuiltInDefaults = true
 ): ManufacturerReference[] {
   const byKey = new Map<string, ManufacturerReference>();
   const makeKey = (name: string, slug?: string) =>
     (slug || name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')) ||
     'unspecified';
 
-  for (const m of MANUFACTURER_REFERENCES) {
-    const key = makeKey(m.name, m.slug);
-    byKey.set(key, {
-      ...m,
-      slug: key,
-      primaryCategories: [...m.primaryCategories],
-      productCount: 0,
-    });
+  if (includeBuiltInDefaults) {
+    for (const m of MANUFACTURER_REFERENCES) {
+      const key = makeKey(m.name, m.slug);
+      byKey.set(key, {
+        ...m,
+        slug: key,
+        primaryCategories: [...m.primaryCategories],
+        productCount: 0,
+      });
+    }
   }
   for (const m of baseManufacturers) {
     const key = makeKey(m.name, m.slug);
@@ -524,11 +776,11 @@ function computeManufacturerCounts(
 async function buildAdminHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-BlueSpace-Role': 'ADMIN',
   };
-  if (supabase && isSupabaseConfigured) {
+  const client = getCatalogueSupabaseClient();
+  if (client && isCatalogueSupabaseActive()) {
     try {
-      const { data } = await supabase.auth.getSession();
+      const { data } = await client.auth.getSession();
       const token = data?.session?.access_token;
       if (token) {
         headers.Authorization = `Bearer ${token}`;
@@ -536,6 +788,8 @@ async function buildAdminHeaders(): Promise<Record<string, string>> {
     } catch {
       // ignore session lookup failure
     }
+  } else {
+    headers['X-BlueSpace-Role'] = 'ADMIN';
   }
   return headers;
 }
@@ -552,13 +806,19 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
 }> {
   ensureAuthRehydrationListener();
 
-  if (centralHydrationPromise && !force) {
+  if (centralHydrationPromise) {
+    if (!force) {
+      await centralHydrationPromise;
+      return {
+        products: loadCatalogueProducts(),
+        manufacturers: loadCatalogueManufacturers(),
+        storageBackend: centralStorageBackend,
+      };
+    }
+    // Queue a trailing forced refresh so concurrent Realtime updates are never dropped or overwritten
+    pendingForcedRehydration = true;
     await centralHydrationPromise;
-    return {
-      products: loadCatalogueProducts(),
-      manufacturers: loadCatalogueManufacturers(),
-      storageBackend: centralStorageBackend,
-    };
+    return hydrateCentralCatalogue(true);
   }
 
   if (
@@ -575,22 +835,26 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
   }
 
   const run = async () => {
+    const requestSeq = ++hydrationRequestSeq;
     const localItems = loadLocalBrowserProducts();
     let remoteProducts: ProductCatalogueItem[] = [];
     let remoteManufacturers: ManufacturerReference[] = [];
+    let mfrQueryErrored = false;
     let backend: 'supabase' | 'local-store' = 'local-store';
 
     // 1. Primary source across dev & production (Cloudflare Worker): direct Supabase PostgreSQL read
-    if (supabase && isSupabaseConfigured) {
+    const client = getCatalogueSupabaseClient();
+    if (client && isCatalogueSupabaseActive()) {
       try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        if (sessionData?.session?.access_token) {
+        const { data: sessionData } = await client.auth.getSession();
+        const accessToken = sessionData?.session?.access_token;
+        if (accessToken) {
           const collected: ProductCatalogueItem[] = [];
           const pageSize = 1000;
           let offset = 0;
           let supabaseQueryErrored = false;
           while (true) {
-            const { data, error } = await supabase
+            const { data, error } = await client
               .from('catalogue_products')
               .select('*')
               .eq('is_active', true)
@@ -674,12 +938,13 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
           const collectedMfrs: ManufacturerReference[] = [];
           let mfrOffset = 0;
           while (true) {
-            const { data: mfrRows, error: mfrErr } = await supabase
+            const { data: mfrRows, error: mfrErr } = await client
               .from('catalogue_manufacturers')
               .select('*')
               .eq('is_active', true)
               .range(mfrOffset, mfrOffset + pageSize - 1);
             if (mfrErr) {
+              mfrQueryErrored = true;
               console.warn('[Catalogue] Supabase catalogue_manufacturers query error:', mfrErr.message);
               break;
             }
@@ -704,10 +969,13 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
             mfrOffset += pageSize;
           }
 
-          if (!supabaseQueryErrored && (collected.length > 0 || collectedMfrs.length > 0)) {
+          if (!supabaseQueryErrored) {
             remoteProducts = collected;
-            remoteManufacturers = collectedMfrs;
+            remoteManufacturers = mfrQueryErrored
+              ? centralManufacturersCache ?? []
+              : collectedMfrs;
             backend = 'supabase';
+            ensureRealtimeCatalogueSubscription(accessToken);
           }
         }
       } catch (err) {
@@ -715,8 +983,8 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
       }
     }
 
-    // 2. Fallback: Blue Space server central catalogue API (only when JSON response is returned)
-    if (remoteProducts.length === 0 && typeof fetch === 'function') {
+    // 2. Fallback: Blue Space server central catalogue API (only when Supabase direct query did not succeed)
+    if (backend !== 'supabase' && remoteProducts.length === 0 && typeof fetch === 'function') {
       try {
         const resp = await fetch('/api/catalogue/central', {
           headers: { Accept: 'application/json' },
@@ -740,20 +1008,43 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
       }
     }
 
-    const mergedProducts = mergeProductLists(remoteProducts, localItems);
+    // Ignore stale hydration responses that finished after a newer request committed
+    if (requestSeq < latestCommittedHydrationSeq) {
+      return;
+    }
+    latestCommittedHydrationSeq = requestSeq;
+
+    // When Supabase is authoritative, never resurrect deleted items or deleted manufacturers
+    // from stale browser localStorage or hardcoded defaults
+    const mergedProducts =
+      backend === 'supabase' ? remoteProducts : mergeProductLists(remoteProducts, localItems);
     const mergedManufacturers = computeManufacturerCounts(
       mergedProducts,
-      remoteManufacturers.length > 0 ? remoteManufacturers : loadLocalBrowserManufacturers()
+      backend === 'supabase'
+        ? remoteManufacturers
+        : remoteManufacturers.length > 0
+          ? remoteManufacturers
+          : loadLocalBrowserManufacturers(),
+      backend !== 'supabase'
     );
 
     centralProductsCache = mergedProducts;
     centralManufacturersCache = mergedManufacturers;
     centralStorageBackend = backend;
+    if (backend === 'supabase' && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(CATALOGUE_STORAGE_KEY);
+      } catch {
+        // ignore storage cleanup errors
+      }
+    }
     // Only lock hydration once we have loaded real records or confirmed Supabase connection
     if (mergedProducts.length > 0 || backend === 'supabase') {
       centralHydratedOnce = true;
     }
-    saveLocalBrowserManufacturers(mergedManufacturers);
+    if (backend !== 'supabase') {
+      saveLocalBrowserManufacturers(mergedManufacturers);
+    }
     notifyCatalogueListeners();
   };
 
@@ -762,6 +1053,11 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
     await centralHydrationPromise;
   } finally {
     centralHydrationPromise = null;
+  }
+
+  if (pendingForcedRehydration) {
+    pendingForcedRehydration = false;
+    return hydrateCentralCatalogue(true);
   }
 
   return {
@@ -848,97 +1144,184 @@ export function deleteCatalogueProduct(id: string): ProductCatalogueItem[] {
 export async function saveCentralCatalogueProduct(
   payload: Omit<ProductCatalogueItem, 'id' | 'updatedAt'> & { id?: string }
 ): Promise<{ ok: boolean; product?: ProductCatalogueItem; products: ProductCatalogueItem[]; error?: string }> {
-  // 1. Direct Supabase upsert when configured & signed in (works identically on Cloudflare Workers & dev)
-  if (supabase && isSupabaseConfigured) {
+  let supabaseErrorMsg: string | null = null;
+  const client = getCatalogueSupabaseClient();
+  const supabaseActive = isCatalogueSupabaseActive();
+
+  // 1. Direct Supabase write when configured & signed in (enforces Supabase RLS)
+  if (client && supabaseActive) {
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      if (sessionData?.session?.access_token) {
-        const sourceKey =
-          payload.sourceKey?.trim() ||
-          (payload.id ? `admin:${payload.id}` : `admin:cat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
-        const mSlug =
-          payload.manufacturer
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '') || 'unspecified';
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.access_token) {
+        return {
+          ok: false,
+          products: loadCatalogueProducts(),
+          error: 'An active authenticated administrator session is required to modify the central catalogue.',
+        };
+      }
 
-        const { data: mfrRow } = await supabase
-          .from('catalogue_manufacturers')
-          .upsert(
-            {
-              slug: mSlug,
-              name: payload.manufacturer.trim() || 'Unspecified',
-              website_url: payload.manufacturerUrl ?? null,
-              primary_categories: [payload.category],
-              source: payload.source === 'cauvery-import' ? 'cauvery-import' : 'admin-entry',
-              is_active: true,
-            },
-            { onConflict: 'slug' }
-          )
-          .select('id')
-          .maybeSingle();
+      const existingMatch = payload.id
+        ? loadCatalogueProducts().find((p) => p.id === payload.id)
+        : undefined;
+      const sourceKey =
+        payload.sourceKey?.trim() ||
+        existingMatch?.sourceKey?.trim() ||
+        (payload.id ? `admin:${payload.id}` : `admin:cat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+      const mSlug =
+        payload.manufacturer
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'unspecified';
 
-        const { data: savedRow, error: upsertErr } = await supabase
+      // Preserve existing manufacturer metadata & categories when upserting
+      const existingMfr = loadCatalogueManufacturers().find((m) => m.slug === mSlug);
+      const mergedCategories = Array.from(
+        new Set([...(existingMfr?.primaryCategories ?? []), payload.category])
+      );
+      const preservedMfrSource: 'official-directory' | 'cauvery-import' | 'admin-entry' =
+        existingMfr?.source === 'official-directory' || existingMfr?.source === 'cauvery-import'
+          ? existingMfr.source
+          : payload.source === 'cauvery-import'
+            ? 'cauvery-import'
+            : 'admin-entry';
+
+      const { data: mfrRow, error: mfrErr } = await client
+        .from('catalogue_manufacturers')
+        .upsert(
+          {
+            slug: mSlug,
+            name: payload.manufacturer.trim() || existingMfr?.name || 'Unspecified',
+            website_url: payload.manufacturerUrl ?? existingMfr?.websiteUrl ?? null,
+            logo_storage_path: existingMfr?.logoStoragePath ?? null,
+            logo_url: existingMfr?.logoUrl ?? null,
+            primary_categories: mergedCategories,
+            notes: existingMfr?.notes ?? '',
+            source: preservedMfrSource,
+            is_active: true,
+          },
+          { onConflict: 'slug' }
+        )
+        .select('id')
+        .maybeSingle();
+
+      if (mfrErr) {
+        if (isSupabasePermissionError(mfrErr)) {
+          return {
+            ok: false,
+            products: loadCatalogueProducts(),
+            error: 'Forbidden: Only approved Admins and Super Admins can modify the central product catalogue.',
+          };
+        }
+        return {
+          ok: false,
+          products: loadCatalogueProducts(),
+          error: mfrErr.message || 'Failed to persist manufacturer in central catalogue.',
+        };
+      }
+
+      const dbRowPayload = {
+        source_key: sourceKey,
+        source: payload.source || existingMatch?.source || 'admin-entry',
+        source_url: payload.sourceUrl ?? existingMatch?.sourceUrl ?? null,
+        source_category: payload.sourceCategory ?? existingMatch?.sourceCategory ?? null,
+        category: payload.category,
+        subcategory: payload.subcategory ?? null,
+        manufacturer_id: mfrRow?.id ?? payload.manufacturerId ?? existingMatch?.manufacturerId ?? null,
+        manufacturer: payload.manufacturer,
+        brand: payload.brand || payload.manufacturer,
+        product_name: payload.productName,
+        model_number: payload.modelNumber || 'Not specified',
+        sku: payload.sku ?? null,
+        specification: payload.specification || '',
+        technical_specs: payload.technicalSpecs ?? existingMatch?.technicalSpecs ?? {},
+        variants: payload.variants ?? existingMatch?.variants ?? [],
+        rating: payload.rating || '',
+        wattage_w: payload.wattageW,
+        cable_size_sq_mm: payload.cableSizeSqMm,
+        dimensions: payload.dimensions || '',
+        unit: payload.unit || 'Nos',
+        mrp: payload.mrp ?? null,
+        unit_price: payload.unitPrice,
+        discount_percent: payload.discountPercent ?? null,
+        gst_percent: payload.gstPercent,
+        gst_details: payload.gstDetails ?? existingMatch?.gstDetails ?? null,
+        image_storage_path: payload.imageStoragePath ?? null,
+        image_url: payload.imageUrl ?? null,
+        gallery_images: payload.galleryImages ?? existingMatch?.galleryImages ?? [],
+        datasheet_url: payload.datasheetUrl ?? null,
+        manufacturer_url: payload.manufacturerUrl ?? null,
+        mapped_item_type: payload.mappedItemType ?? null,
+        is_active: payload.isActive !== false,
+      };
+
+      let savedRow: Record<string, unknown> | null = null;
+      let writeErr: { code?: string; message?: string } | null = null;
+
+      // Update in-place by UUID when editing an existing Supabase product so it never duplicates.
+      // Fail closed immediately when 0 rows match (RLS denial for non-admins or missing row).
+      if (isUuid(payload.id)) {
+        const updateRes = await client
           .from('catalogue_products')
-          .upsert(
-            {
-              source_key: sourceKey,
-              source: payload.source || 'admin-entry',
-              source_url: payload.sourceUrl ?? null,
-              source_category: payload.sourceCategory ?? null,
-              category: payload.category,
-              subcategory: payload.subcategory ?? null,
-              manufacturer_id: mfrRow?.id ?? payload.manufacturerId ?? null,
-              manufacturer: payload.manufacturer,
-              brand: payload.brand || payload.manufacturer,
-              product_name: payload.productName,
-              model_number: payload.modelNumber || 'Not specified',
-              sku: payload.sku ?? null,
-              specification: payload.specification || '',
-              technical_specs: payload.technicalSpecs ?? {},
-              variants: payload.variants ?? [],
-              rating: payload.rating || '',
-              wattage_w: payload.wattageW,
-              cable_size_sq_mm: payload.cableSizeSqMm,
-              dimensions: payload.dimensions || '',
-              unit: payload.unit || 'Nos',
-              mrp: payload.mrp ?? null,
-              unit_price: payload.unitPrice,
-              discount_percent: payload.discountPercent ?? null,
-              gst_percent: payload.gstPercent,
-              gst_details: payload.gstDetails ?? null,
-              image_storage_path: payload.imageStoragePath ?? null,
-              image_url: payload.imageUrl ?? null,
-              gallery_images: payload.galleryImages ?? [],
-              datasheet_url: payload.datasheetUrl ?? null,
-              manufacturer_url: payload.manufacturerUrl ?? null,
-              mapped_item_type: payload.mappedItemType ?? null,
-              is_active: payload.isActive !== false,
-            },
-            { onConflict: 'source_key' }
-          )
+          .update(dbRowPayload)
+          .eq('id', payload.id)
+          .select('*')
+          .maybeSingle();
+        savedRow = (updateRes.data as Record<string, unknown> | null) ?? null;
+        writeErr = updateRes.error;
+        if (!savedRow && !writeErr) {
+          return {
+            ok: false,
+            products: loadCatalogueProducts(),
+            error:
+              'Forbidden or product not found: Only approved Admins and Super Admins can update central catalogue products.',
+          };
+        }
+      } else {
+        const upsertRes = await client
+          .from('catalogue_products')
+          .upsert(dbRowPayload, { onConflict: 'source_key' })
           .select('*')
           .single();
-
-        if (!upsertErr && savedRow) {
-          const saved = sanitizeStoredProductUrls({
-            ...payload,
-            id: String(savedRow.id),
-            sourceKey,
-            manufacturerId: typeof savedRow.manufacturer_id === 'string' ? savedRow.manufacturer_id : null,
-            updatedAt: String(savedRow.updated_at || new Date().toISOString()),
-          });
-          const existing = loadCatalogueProducts();
-          const idx = existing.findIndex((p) => p.id === saved.id || (p.sourceKey && p.sourceKey === sourceKey));
-          const next =
-            idx >= 0 ? existing.map((p, i) => (i === idx ? saved : p)) : [saved, ...existing];
-          saveCatalogueProducts(next);
-          return { ok: true, product: saved, products: next };
-        }
+        savedRow = (upsertRes.data as Record<string, unknown> | null) ?? null;
+        writeErr = upsertRes.error;
       }
-    } catch {
-      // Fall through to Express API when available
+
+      if (writeErr) {
+        if (isSupabasePermissionError(writeErr)) {
+          return {
+            ok: false,
+            products: loadCatalogueProducts(),
+            error: 'Forbidden: Only approved Admins and Super Admins can modify the central product catalogue.',
+          };
+        }
+        supabaseErrorMsg = writeErr.message || 'Supabase catalogue update failed.';
+      } else if (savedRow) {
+        const saved = sanitizeStoredProductUrls({
+          ...payload,
+          id: String(savedRow.id),
+          sourceKey: typeof savedRow.source_key === 'string' ? savedRow.source_key : sourceKey,
+          manufacturerId: typeof savedRow.manufacturer_id === 'string' ? savedRow.manufacturer_id : null,
+          updatedAt: String(savedRow.updated_at || new Date().toISOString()),
+        });
+        const existing = loadCatalogueProducts();
+        const idx = existing.findIndex(
+          (p) => p.id === saved.id || (p.sourceKey && p.sourceKey === saved.sourceKey)
+        );
+        const next =
+          idx >= 0 ? existing.map((p, i) => (i === idx ? saved : p)) : [saved, ...existing];
+        centralProductsCache = next;
+        centralManufacturersCache = computeManufacturerCounts(
+          next,
+          centralManufacturersCache ?? [],
+          false
+        );
+        centralStorageBackend = 'supabase';
+        notifyCatalogueListeners();
+        return { ok: true, product: saved, products: next };
+      }
+    } catch (err) {
+      supabaseErrorMsg = err instanceof Error ? err.message : 'Supabase catalogue save failed.';
     }
   }
 
@@ -951,11 +1334,15 @@ export async function saveCentralCatalogueProduct(
     });
     const ct = resp.headers.get('content-type') || '';
     if (!ct.includes('application/json')) {
-      throw new Error('Server API route is not available on this host.');
+      throw new Error(supabaseErrorMsg || 'Server API route is not available on this host.');
     }
     const json = (await resp.json()) as { ok?: boolean; product?: ProductCatalogueItem; error?: string };
     if (!resp.ok || !json.ok || !json.product) {
-      throw new Error(json?.error || `HTTP ${resp.status}`);
+      return {
+        ok: false,
+        products: loadCatalogueProducts(),
+        error: json?.error || supabaseErrorMsg || `HTTP ${resp.status}`,
+      };
     }
     const saved = sanitizeStoredProductUrls(json.product);
     const existing = loadCatalogueProducts();
@@ -967,6 +1354,16 @@ export async function saveCentralCatalogueProduct(
     saveCatalogueProducts(next);
     return { ok: true, product: saved, products: next };
   } catch (err) {
+    // When Supabase is configured, never silently fall back to localStorage-only success
+    if (supabaseActive) {
+      return {
+        ok: false,
+        products: loadCatalogueProducts(),
+        error:
+          supabaseErrorMsg ||
+          (err instanceof Error ? err.message : 'Failed to save product to Supabase.'),
+      };
+    }
     const next = payload.id
       ? updateCatalogueProduct(payload.id, payload)
       : addCatalogueProduct(payload);
@@ -978,25 +1375,242 @@ export async function saveCentralCatalogueProduct(
   }
 }
 
+/**
+ * Persists a batch of imported Excel/CSV catalogue items directly to Supabase
+ * (or server API in local mode) so imported SKUs immediately sync to all users.
+ */
+export async function saveCentralCatalogueProductsBatch(
+  items: ProductCatalogueItem[]
+): Promise<{ ok: boolean; savedCount: number; products: ProductCatalogueItem[]; error?: string }> {
+  if (items.length === 0) {
+    return { ok: true, savedCount: 0, products: loadCatalogueProducts() };
+  }
+
+  const client = getCatalogueSupabaseClient();
+  const supabaseActive = isCatalogueSupabaseActive();
+
+  if (client && supabaseActive) {
+    try {
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.access_token) {
+        return {
+          ok: false,
+          savedCount: 0,
+          products: loadCatalogueProducts(),
+          error: 'An active authenticated administrator session is required to import products.',
+        };
+      }
+
+      // Upsert unique manufacturers first using valid catalogue_manufacturers.source values
+      // ('official-directory' | 'cauvery-import' | 'admin-entry') and preserving existing metadata.
+      const existingMfrsBySlug = new Map(
+        loadCatalogueManufacturers().map((m) => [m.slug, m] as const)
+      );
+      const mfrMap = new Map<
+        string,
+        {
+          slug: string;
+          name: string;
+          website_url: string | null;
+          logo_storage_path: string | null;
+          logo_url: string | null;
+          primary_categories: string[];
+          notes: string;
+          source: 'official-directory' | 'cauvery-import' | 'admin-entry';
+          is_active: boolean;
+        }
+      >();
+      for (const item of items) {
+        const name = (item.manufacturer || 'Unspecified').trim();
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'unspecified';
+        const prev = mfrMap.get(slug);
+        if (prev) {
+          if (!prev.primary_categories.includes(item.category)) {
+            prev.primary_categories.push(item.category);
+          }
+        } else {
+          const existingMfr = existingMfrsBySlug.get(slug);
+          const preservedSource: 'official-directory' | 'cauvery-import' | 'admin-entry' =
+            existingMfr?.source === 'official-directory' || existingMfr?.source === 'cauvery-import'
+              ? existingMfr.source
+              : 'admin-entry';
+          mfrMap.set(slug, {
+            slug,
+            name: existingMfr?.name || name,
+            website_url: existingMfr?.websiteUrl || item.manufacturerUrl || null,
+            logo_storage_path: existingMfr?.logoStoragePath ?? null,
+            logo_url: existingMfr?.logoUrl ?? null,
+            primary_categories: Array.from(
+              new Set([...(existingMfr?.primaryCategories ?? []), item.category])
+            ),
+            notes: existingMfr?.notes ?? '',
+            source: preservedSource,
+            is_active: true,
+          });
+        }
+      }
+
+      const mfrRows = Array.from(mfrMap.values());
+      const mfrIdBySlug = new Map<string, string>();
+      if (mfrRows.length > 0) {
+        const { data: upMfrs, error: mfrErr } = await client
+          .from('catalogue_manufacturers')
+          .upsert(mfrRows, { onConflict: 'slug' })
+          .select('id, slug');
+        if (mfrErr) {
+          return {
+            ok: false,
+            savedCount: 0,
+            products: loadCatalogueProducts(),
+            error: isSupabasePermissionError(mfrErr)
+              ? 'Forbidden: Only approved Admins and Super Admins can import catalogue products.'
+              : mfrErr.message || 'Failed to save imported manufacturers to Supabase.',
+          };
+        }
+        for (const r of upMfrs ?? []) {
+          if (r?.slug && r?.id) mfrIdBySlug.set(String(r.slug), String(r.id));
+        }
+      }
+
+      const rowsToUpsert = items.map((item, idx) => {
+        const mSlug =
+          (item.manufacturer || 'Unspecified')
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'unspecified';
+        const sourceKey =
+          item.sourceKey?.trim() ||
+          `csv:${mSlug}:${(item.modelNumber || item.productName).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 64)}:${idx}`;
+        return {
+          source_key: sourceKey,
+          source: 'csv-import',
+          source_url: item.sourceUrl ?? null,
+          source_category: item.sourceCategory ?? null,
+          category: item.category,
+          subcategory: item.subcategory ?? null,
+          manufacturer_id: mfrIdBySlug.get(mSlug) ?? null,
+          manufacturer: item.manufacturer || 'Unspecified',
+          brand: item.brand || item.manufacturer || 'Unspecified',
+          product_name: item.productName,
+          model_number: item.modelNumber || 'Not specified',
+          sku: item.sku ?? null,
+          specification: item.specification || '',
+          technical_specs: item.technicalSpecs ?? {},
+          variants: item.variants ?? [],
+          rating: item.rating || '',
+          wattage_w: item.wattageW,
+          cable_size_sq_mm: item.cableSizeSqMm,
+          dimensions: item.dimensions || '',
+          unit: item.unit || 'Nos',
+          mrp: item.mrp ?? null,
+          unit_price: item.unitPrice,
+          discount_percent: item.discountPercent ?? null,
+          gst_percent: item.gstPercent,
+          gst_details: item.gstDetails ?? null,
+          image_storage_path: item.imageStoragePath ?? null,
+          image_url: item.imageUrl ?? null,
+          gallery_images: item.galleryImages ?? [],
+          datasheet_url: item.datasheetUrl ?? null,
+          manufacturer_url: item.manufacturerUrl ?? null,
+          mapped_item_type: item.mappedItemType ?? null,
+          is_active: true,
+        };
+      });
+
+      const chunkSize = 100;
+      let savedCount = 0;
+      for (let i = 0; i < rowsToUpsert.length; i += chunkSize) {
+        const chunk = rowsToUpsert.slice(i, i + chunkSize);
+        const { error: prodErr } = await client
+          .from('catalogue_products')
+          .upsert(chunk, { onConflict: 'source_key' });
+        if (prodErr) {
+          return {
+            ok: false,
+            savedCount,
+            products: loadCatalogueProducts(),
+            error: isSupabasePermissionError(prodErr)
+              ? 'Forbidden: Only approved Admins and Super Admins can import catalogue products.'
+              : prodErr.message || 'Failed to save imported products to Supabase.',
+          };
+        }
+        savedCount += chunk.length;
+      }
+
+      const hydrated = await hydrateCentralCatalogue(true);
+      return { ok: true, savedCount, products: hydrated.products };
+    } catch (err) {
+      return {
+        ok: false,
+        savedCount: 0,
+        products: loadCatalogueProducts(),
+        error: err instanceof Error ? err.message : 'Failed to import products to Supabase.',
+      };
+    }
+  }
+
+  // Non-Supabase local preview mode: persist via saveCentralCatalogueProduct or local cache
+  const merged = [...items, ...loadCatalogueProducts()];
+  saveCatalogueProducts(merged);
+  return { ok: true, savedCount: items.length, products: merged };
+}
+
 export async function removeCentralCatalogueProduct(
   id: string
 ): Promise<{ ok: boolean; products: ProductCatalogueItem[]; error?: string }> {
-  if (supabase && isSupabaseConfigured) {
+  let supabaseErrorMsg: string | null = null;
+  const client = getCatalogueSupabaseClient();
+  const supabaseActive = isCatalogueSupabaseActive();
+
+  if (client && supabaseActive) {
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      if (sessionData?.session?.access_token) {
-        const target = loadCatalogueProducts().find((p) => p.id === id);
-        const query = target?.sourceKey
-          ? supabase.from('catalogue_products').delete().eq('source_key', target.sourceKey)
-          : supabase.from('catalogue_products').delete().eq('id', id);
-        const { error } = await query;
-        if (!error) {
-          const next = deleteCatalogueProduct(id);
-          return { ok: true, products: next };
-        }
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.access_token) {
+        return {
+          ok: false,
+          products: loadCatalogueProducts(),
+          error: 'An active authenticated administrator session is required to delete products.',
+        };
       }
-    } catch {
-      // Fall through to Express API
+      const target = loadCatalogueProducts().find((p) => p.id === id);
+      const query = isUuid(id)
+        ? client.from('catalogue_products').delete().eq('id', id).select('id')
+        : target?.sourceKey
+          ? client.from('catalogue_products').delete().eq('source_key', target.sourceKey).select('id')
+          : client.from('catalogue_products').delete().eq('id', id).select('id');
+      const { data: deletedRows, error } = await query;
+      if (error) {
+        if (isSupabasePermissionError(error)) {
+          return {
+            ok: false,
+            products: loadCatalogueProducts(),
+            error: 'Forbidden: Only approved Admins and Super Admins can delete catalogue products.',
+          };
+        }
+        supabaseErrorMsg = error.message || 'Supabase delete failed.';
+      } else if (!deletedRows || deletedRows.length === 0) {
+        // RLS silently prevents deletion with 0 rows affected for non-admins
+        return {
+          ok: false,
+          products: loadCatalogueProducts(),
+          error:
+            'Forbidden or product not found: Only approved Admins and Super Admins can delete central catalogue products.',
+        };
+      } else {
+        const next = loadCatalogueProducts().filter((p) => p.id !== id);
+        centralProductsCache = next;
+        centralManufacturersCache = computeManufacturerCounts(
+          next,
+          centralManufacturersCache ?? [],
+          false
+        );
+        centralStorageBackend = 'supabase';
+        notifyCatalogueListeners();
+        return { ok: true, products: next };
+      }
+    } catch (err) {
+      supabaseErrorMsg = err instanceof Error ? err.message : 'Supabase delete failed.';
     }
   }
 
@@ -1007,12 +1621,33 @@ export async function removeCentralCatalogueProduct(
       headers,
     });
     const ct = resp.headers.get('content-type') || '';
-    if (!resp.ok && ct.includes('application/json')) {
-      const json = (await resp.json().catch(() => null)) as { error?: string } | null;
-      return { ok: false, products: loadCatalogueProducts(), error: json?.error || `HTTP ${resp.status}` };
+    if (!resp.ok) {
+      const json = ct.includes('application/json')
+        ? ((await resp.json().catch(() => null)) as { error?: string } | null)
+        : null;
+      return {
+        ok: false,
+        products: loadCatalogueProducts(),
+        error: json?.error || supabaseErrorMsg || `HTTP ${resp.status}`,
+      };
     }
-  } catch {
-    // allow local fallback when offline
+    if (!ct.includes('application/json') && supabaseActive) {
+      return {
+        ok: false,
+        products: loadCatalogueProducts(),
+        error: supabaseErrorMsg || 'Unable to delete product from Supabase.',
+      };
+    }
+  } catch (err) {
+    if (supabaseActive) {
+      return {
+        ok: false,
+        products: loadCatalogueProducts(),
+        error:
+          supabaseErrorMsg ||
+          (err instanceof Error ? err.message : 'Failed to delete product from Supabase.'),
+      };
+    }
   }
   const next = deleteCatalogueProduct(id);
   return { ok: true, products: next };
@@ -1021,64 +1656,86 @@ export async function removeCentralCatalogueProduct(
 export async function saveCentralManufacturer(
   mfr: Omit<ManufacturerReference, 'slug'> & { slug?: string }
 ): Promise<{ ok: boolean; manufacturers: ManufacturerReference[]; error?: string }> {
-  if (supabase && isSupabaseConfigured) {
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      if (sessionData?.session?.access_token) {
-        const slug =
-          mfr.slug?.trim() ||
-          mfr.name
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '') ||
-          'unspecified';
-        const { data: savedRow, error } = await supabase
-          .from('catalogue_manufacturers')
-          .upsert(
-            {
-              slug,
-              name: mfr.name.trim(),
-              website_url: mfr.websiteUrl?.trim() || null,
-              logo_storage_path: mfr.logoStoragePath ?? null,
-              logo_url: mfr.logoUrl ?? null,
-              primary_categories: mfr.primaryCategories ?? [],
-              notes: mfr.notes?.trim() || '',
-              source: mfr.source || 'admin-entry',
-              is_active: mfr.isActive !== false,
-            },
-            { onConflict: 'slug' }
-          )
-          .select('*')
-          .single();
+  let supabaseErrorMsg: string | null = null;
+  const client = getCatalogueSupabaseClient();
+  const supabaseActive = isCatalogueSupabaseActive();
 
-        if (!error && savedRow) {
-          const saved: ManufacturerReference = {
-            id: String(savedRow.id),
-            slug: String(savedRow.slug),
-            name: String(savedRow.name),
-            websiteUrl: String(savedRow.website_url || ''),
-            logoStoragePath: typeof savedRow.logo_storage_path === 'string' ? savedRow.logo_storage_path : null,
-            logoUrl: typeof savedRow.logo_url === 'string' ? savedRow.logo_url : null,
-            primaryCategories: Array.isArray(savedRow.primary_categories)
-              ? (savedRow.primary_categories as CatalogueCategory[])
-              : [],
-            notes: String(savedRow.notes || ''),
-            source: (savedRow.source as ManufacturerReference['source']) || 'admin-entry',
-            isActive: savedRow.is_active !== false,
-          };
-          const existing = loadCatalogueManufacturers();
-          const idx = existing.findIndex((x) => x.slug === saved.slug);
-          const merged =
-            idx >= 0 ? existing.map((x, i) => (i === idx ? { ...x, ...saved } : x)) : [...existing, saved];
-          centralManufacturersCache = computeManufacturerCounts(loadCatalogueProducts(), merged);
-          saveLocalBrowserManufacturers(centralManufacturersCache);
-          notifyCatalogueListeners();
-          return { ok: true, manufacturers: centralManufacturersCache };
-        }
+  if (client && supabaseActive) {
+    try {
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.access_token) {
+        return {
+          ok: false,
+          manufacturers: loadCatalogueManufacturers(),
+          error: 'An active authenticated administrator session is required to modify manufacturers.',
+        };
       }
-    } catch {
-      // Fall through to Express API
+      const slug =
+        mfr.slug?.trim() ||
+        mfr.name
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') ||
+        'unspecified';
+      const { data: savedRow, error } = await client
+        .from('catalogue_manufacturers')
+        .upsert(
+          {
+            slug,
+            name: mfr.name.trim(),
+            website_url: mfr.websiteUrl?.trim() || null,
+            logo_storage_path: mfr.logoStoragePath ?? null,
+            logo_url: mfr.logoUrl ?? null,
+            primary_categories: mfr.primaryCategories ?? [],
+            notes: mfr.notes?.trim() || '',
+            source: mfr.source || 'admin-entry',
+            is_active: mfr.isActive !== false,
+          },
+          { onConflict: 'slug' }
+        )
+        .select('*')
+        .single();
+
+      if (error) {
+        if (isSupabasePermissionError(error)) {
+          return {
+            ok: false,
+            manufacturers: loadCatalogueManufacturers(),
+            error: 'Forbidden: Only approved Admins and Super Admins can modify manufacturers.',
+          };
+        }
+        supabaseErrorMsg = error.message || 'Failed to save manufacturer in Supabase.';
+      } else if (savedRow) {
+        const saved: ManufacturerReference = {
+          id: String(savedRow.id),
+          slug: String(savedRow.slug),
+          name: String(savedRow.name),
+          websiteUrl: String(savedRow.website_url || ''),
+          logoStoragePath: typeof savedRow.logo_storage_path === 'string' ? savedRow.logo_storage_path : null,
+          logoUrl: typeof savedRow.logo_url === 'string' ? savedRow.logo_url : null,
+          primaryCategories: Array.isArray(savedRow.primary_categories)
+            ? (savedRow.primary_categories as CatalogueCategory[])
+            : [],
+          notes: String(savedRow.notes || ''),
+          source: (savedRow.source as ManufacturerReference['source']) || 'admin-entry',
+          isActive: savedRow.is_active !== false,
+        };
+        const existing = loadCatalogueManufacturers();
+        const idx = existing.findIndex((x) => x.slug === saved.slug);
+        const merged =
+          idx >= 0 ? existing.map((x, i) => (i === idx ? { ...x, ...saved } : x)) : [...existing, saved];
+        centralManufacturersCache = computeManufacturerCounts(
+          loadCatalogueProducts(),
+          merged,
+          false
+        );
+        centralStorageBackend = 'supabase';
+        notifyCatalogueListeners();
+        return { ok: true, manufacturers: centralManufacturersCache };
+      }
+    } catch (err) {
+      supabaseErrorMsg = err instanceof Error ? err.message : 'Failed to save manufacturer.';
     }
   }
 
@@ -1094,7 +1751,9 @@ export async function saveCentralManufacturer(
       return {
         ok: false,
         manufacturers: loadCatalogueManufacturers(),
-        error: 'Administrator Supabase session is required to modify manufacturers.',
+        error:
+          supabaseErrorMsg ||
+          'Administrator Supabase session is required to modify manufacturers.',
       };
     }
     const json = (await resp.json()) as {
@@ -1106,7 +1765,7 @@ export async function saveCentralManufacturer(
       return {
         ok: false,
         manufacturers: loadCatalogueManufacturers(),
-        error: json?.error || `HTTP ${resp.status}`,
+        error: json?.error || supabaseErrorMsg || `HTTP ${resp.status}`,
       };
     }
     const existing = loadCatalogueManufacturers();
@@ -1124,7 +1783,9 @@ export async function saveCentralManufacturer(
     return {
       ok: false,
       manufacturers: loadCatalogueManufacturers(),
-      error: err instanceof Error ? err.message : 'Failed to save manufacturer.',
+      error:
+        supabaseErrorMsg ||
+        (err instanceof Error ? err.message : 'Failed to save manufacturer.'),
     };
   }
 }
@@ -1132,24 +1793,50 @@ export async function saveCentralManufacturer(
 export async function removeCentralManufacturer(
   slug: string
 ): Promise<{ ok: boolean; manufacturers: ManufacturerReference[]; error?: string }> {
-  if (supabase && isSupabaseConfigured) {
+  let supabaseErrorMsg: string | null = null;
+  const client = getCatalogueSupabaseClient();
+  const supabaseActive = isCatalogueSupabaseActive();
+
+  if (client && supabaseActive) {
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      if (sessionData?.session?.access_token) {
-        const { error } = await supabase
-          .from('catalogue_manufacturers')
-          .delete()
-          .eq('slug', slug);
-        if (!error) {
-          const next = loadCatalogueManufacturers().filter((m) => m.slug !== slug);
-          centralManufacturersCache = next;
-          saveLocalBrowserManufacturers(next);
-          notifyCatalogueListeners();
-          return { ok: true, manufacturers: next };
-        }
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.access_token) {
+        return {
+          ok: false,
+          manufacturers: loadCatalogueManufacturers(),
+          error: 'An active authenticated administrator session is required to delete manufacturers.',
+        };
       }
-    } catch {
-      // Fall through to Express API
+      const { data: deletedRows, error } = await client
+        .from('catalogue_manufacturers')
+        .delete()
+        .eq('slug', slug)
+        .select('id');
+      if (error) {
+        if (isSupabasePermissionError(error)) {
+          return {
+            ok: false,
+            manufacturers: loadCatalogueManufacturers(),
+            error: 'Forbidden: Only approved Admins and Super Admins can delete manufacturers.',
+          };
+        }
+        supabaseErrorMsg = error.message || 'Failed to delete manufacturer from Supabase.';
+      } else if (!deletedRows || deletedRows.length === 0) {
+        return {
+          ok: false,
+          manufacturers: loadCatalogueManufacturers(),
+          error:
+            'Forbidden or manufacturer not found: Only approved Admins and Super Admins can delete manufacturers.',
+        };
+      } else {
+        const next = loadCatalogueManufacturers().filter((m) => m.slug !== slug);
+        centralManufacturersCache = next;
+        centralStorageBackend = 'supabase';
+        notifyCatalogueListeners();
+        return { ok: true, manufacturers: next };
+      }
+    } catch (err) {
+      supabaseErrorMsg = err instanceof Error ? err.message : 'Failed to delete manufacturer.';
     }
   }
 
@@ -1164,7 +1851,7 @@ export async function removeCentralManufacturer(
       return {
         ok: false,
         manufacturers: loadCatalogueManufacturers(),
-        error: json?.error || `HTTP ${resp.status}`,
+        error: json?.error || supabaseErrorMsg || `HTTP ${resp.status}`,
       };
     }
     const next = loadCatalogueManufacturers().filter((m) => m.slug !== slug);
@@ -1176,7 +1863,9 @@ export async function removeCentralManufacturer(
     return {
       ok: false,
       manufacturers: loadCatalogueManufacturers(),
-      error: err instanceof Error ? err.message : 'Failed to delete manufacturer.',
+      error:
+        supabaseErrorMsg ||
+        (err instanceof Error ? err.message : 'Failed to delete manufacturer.'),
     };
   }
 }
@@ -1197,9 +1886,10 @@ export async function uploadCatalogueProductImage(
   }
 
   // Try direct Supabase Storage upload when configured & authenticated
-  if (supabase && isSupabaseConfigured) {
+  const client = getCatalogueSupabaseClient();
+  if (client && isCatalogueSupabaseActive()) {
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
+      const { data: sessionData } = await client.auth.getSession();
       if (sessionData?.session?.access_token) {
         const ext =
           file.type === 'image/png'
@@ -1210,11 +1900,11 @@ export async function uploadCatalogueProductImage(
                 ? 'gif'
                 : 'jpg';
         const objectPath = `products/admin-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-        const up = await supabase.storage
+        const up = await client.storage
           .from(SUPABASE_STORAGE_BUCKET)
           .upload(objectPath, file, { contentType: file.type, upsert: true });
         if (!up.error) {
-          const pub = supabase.storage.from(SUPABASE_STORAGE_BUCKET).getPublicUrl(objectPath);
+          const pub = client.storage.from(SUPABASE_STORAGE_BUCKET).getPublicUrl(objectPath);
           if (pub?.data?.publicUrl) {
             return { ok: true, storagePath: objectPath, publicUrl: pub.data.publicUrl };
           }

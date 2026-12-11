@@ -13,8 +13,8 @@ import {
   removeCentralCatalogueProduct,
   removeCentralManufacturer,
   resolveProductWithVariant,
-  saveCatalogueProducts,
   saveCentralCatalogueProduct,
+  saveCentralCatalogueProductsBatch,
   saveCentralManufacturer,
   subscribeCentralCatalogue,
   triggerCauveryImport,
@@ -209,6 +209,15 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   useEffect(() => {
     setTargetCircuit(activeCircuit);
   }, [activeCircuit]);
+
+  // Immediately exit admin tab & clear editing state if admin privileges are revoked
+  useEffect(() => {
+    if (!isAdmin) {
+      if (tab === 'admin') setTab('browse');
+      if (editingId) setEditingId(null);
+      if (showMfgForm) setShowMfgForm(false);
+    }
+  }, [isAdmin, tab, editingId, showMfgForm]);
 
   // Reset to page 1 when filters change
   useEffect(() => {
@@ -468,7 +477,19 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
     try {
       const existing = editingId ? products.find((p) => p.id === editingId) : undefined;
       const saved = await saveCentralCatalogueProduct({
-        ...(existing ? { id: existing.id, sourceKey: existing.sourceKey, variants: existing.variants } : {}),
+        ...(existing
+          ? {
+              id: existing.id,
+              sourceKey: existing.sourceKey,
+              sourceUrl: existing.sourceUrl,
+              sourceCategory: existing.sourceCategory,
+              manufacturerId: existing.manufacturerId,
+              technicalSpecs: existing.technicalSpecs,
+              gstDetails: existing.gstDetails,
+              galleryImages: existing.galleryImages,
+              variants: existing.variants,
+            }
+          : {}),
         category: form.category,
         subcategory: form.subcategory.trim() || undefined,
         manufacturer: form.manufacturer.trim() || 'Unspecified',
@@ -491,7 +512,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         datasheetUrl: datasheetCheck.normalized,
         manufacturerUrl: manufacturerCheck.normalized,
         mappedItemType: inferMappedItemType(form.category, name),
-        source: 'admin-entry',
+        source: existing?.source || 'admin-entry',
       });
 
       if (!saved.ok) {
@@ -521,8 +542,11 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const handleDeleteProduct = async (id: string) => {
     if (!isAdmin) return;
     try {
-      await removeCentralCatalogueProduct(id);
-      setProducts(loadCatalogueProducts());
+      const res = await removeCentralCatalogueProduct(id);
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to delete product.');
+      }
+      setProducts(res.products);
       setCompareIds((prev) => prev.filter((x) => x !== id));
       setConfirmDeleteId(null);
       setNotice({ kind: 'ok', text: 'Removed product from central catalogue.' });
@@ -556,7 +580,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-+|-+$/g, '');
-      await saveCentralManufacturer({
+      const res = await saveCentralManufacturer({
         slug,
         name,
         websiteUrl: sanitizeSafeUrl(mfgForm.websiteUrl) ?? '',
@@ -565,7 +589,10 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
           mfgForm.primaryCategories.length > 0 ? mfgForm.primaryCategories : ['Switches'],
         source: 'admin-entry',
       });
-      setManufacturers(loadCatalogueManufacturers());
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to save manufacturer.');
+      }
+      setManufacturers(res.manufacturers);
       setEditingMfgSlug(null);
       setMfgForm(EMPTY_MANUFACTURER_FORM);
       setShowMfgForm(false);
@@ -581,8 +608,11 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const handleDeleteManufacturer = async (slug: string, name: string) => {
     if (!isAdmin) return;
     try {
-      await removeCentralManufacturer(slug);
-      setManufacturers(loadCatalogueManufacturers());
+      const res = await removeCentralManufacturer(slug);
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to remove manufacturer.');
+      }
+      setManufacturers(res.manufacturers);
       setNotice({ kind: 'ok', text: `Removed manufacturer "${name}" from directory.` });
     } catch (err) {
       setNotice({
@@ -655,12 +685,18 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         });
         return;
       }
-      const merged = [...res.items, ...products];
-      saveCatalogueProducts(merged);
-      setProducts(merged);
+      const persisted = await saveCentralCatalogueProductsBatch(res.items);
+      if (!persisted.ok) {
+        setNotice({
+          kind: 'err',
+          text: persisted.error || 'Failed to save imported products to central catalogue.',
+        });
+        return;
+      }
+      setProducts(persisted.products);
       setNotice({
         kind: 'ok',
-        text: `Imported ${res.items.length} catalogue product(s) from ${file.name}${
+        text: `Imported and synced ${persisted.savedCount} catalogue product(s) from ${file.name}${
           res.errors.length > 0 ? ` (${res.errors.length} row warning(s))` : ''
         }.`,
       });

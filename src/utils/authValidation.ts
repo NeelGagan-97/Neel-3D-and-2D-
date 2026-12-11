@@ -238,9 +238,28 @@ export function validateResetPasswordInput(
 }
 
 /**
- * Grants administrator access ONLY when:
+ * Grants Super Administrator access ONLY when:
  *   1. profile exists,
- *   2. profile.role === 'ADMIN' AND profile.account_status === 'APPROVED', and
+ *   2. profile.role === 'SUPER_ADMIN' AND profile.account_status === 'APPROVED', and
+ *   3. when authUserId is supplied, profile.auth_user_id strictly matches authUserId.
+ */
+export function isApprovedSuperAdmin(
+  profile: EmployeeProfile | null,
+  authUserId?: string | null
+): boolean {
+  if (!profile) return false;
+  if (authUserId !== undefined) {
+    if (!authUserId || profile.auth_user_id !== authUserId) {
+      return false;
+    }
+  }
+  return profile.role === 'SUPER_ADMIN' && profile.account_status === 'APPROVED';
+}
+
+/**
+ * Grants administrator access (Employee Dashboard & Central Catalogue management) ONLY when:
+ *   1. profile exists,
+ *   2. profile.role is 'SUPER_ADMIN' or 'ADMIN' AND profile.account_status === 'APPROVED', and
  *   3. when authUserId is supplied, profile.auth_user_id strictly matches authUserId.
  * Never trusts email, username, localStorage, or hardcoded roles.
  */
@@ -254,7 +273,10 @@ export function isApprovedAdmin(
       return false;
     }
   }
-  return profile.role === 'ADMIN' && profile.account_status === 'APPROVED';
+  return (
+    (profile.role === 'SUPER_ADMIN' || profile.role === 'ADMIN') &&
+    profile.account_status === 'APPROVED'
+  );
 }
 
 export function isApprovedUser(
@@ -268,15 +290,102 @@ export function isApprovedUser(
     }
   }
   return (
-    (profile.role === 'ADMIN' || profile.role === 'EMPLOYEE') &&
+    (profile.role === 'SUPER_ADMIN' || profile.role === 'ADMIN' || profile.role === 'EMPLOYEE') &&
     profile.account_status === 'APPROVED'
   );
 }
 
 /**
+ * Enforces the 3-tier management hierarchy (SUPER_ADMIN > ADMIN > EMPLOYEE):
+ * - No user can modify/suspend/delete their own account via employee management.
+ * - SUPER_ADMIN accounts are unconditionally protected from modification, suspension, or deletion.
+ * - Ordinary ADMINs can manage EMPLOYEE accounts only; they cannot modify other ADMINs or SUPER_ADMIN.
+ * - Approved SUPER_ADMINs can manage both EMPLOYEE and ADMIN accounts (excluding self & SUPER_ADMIN).
+ */
+export function canManageEmployeeTarget(
+  actingProfile: EmployeeProfile | null,
+  targetProfile: Pick<EmployeeProfile, 'auth_user_id' | 'role'> | null
+): { allowed: boolean; reason?: string } {
+  if (!isApprovedAdmin(actingProfile) || !actingProfile) {
+    return {
+      allowed: false,
+      reason: 'Forbidden: Only an approved administrator can perform this action.',
+    };
+  }
+  if (!targetProfile) {
+    return { allowed: false, reason: 'Target employee profile is missing.' };
+  }
+  if (targetProfile.auth_user_id === actingProfile.auth_user_id) {
+    return {
+      allowed: false,
+      reason: 'Administrators cannot modify their own account through employee management.',
+    };
+  }
+  if (targetProfile.role === 'SUPER_ADMIN') {
+    return {
+      allowed: false,
+      reason: 'Super Admin accounts are protected and cannot be modified, suspended, or deleted.',
+    };
+  }
+  if (targetProfile.role === 'ADMIN' && actingProfile.role !== 'SUPER_ADMIN') {
+    return {
+      allowed: false,
+      reason: 'Administrator accounts cannot be modified through employee management actions.',
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Strictly restricts role promotion/demotion (Make Admin / Remove Admin) to approved SUPER_ADMIN.
+ * Never permits changing own role, changing a SUPER_ADMIN's role, or promoting unapproved accounts.
+ */
+export function canChangeEmployeeRole(
+  actingProfile: EmployeeProfile | null,
+  targetProfile: Pick<EmployeeProfile, 'auth_user_id' | 'role' | 'account_status'> | null,
+  newRole?: 'ADMIN' | 'EMPLOYEE'
+): { allowed: boolean; reason?: string } {
+  if (!isApprovedSuperAdmin(actingProfile) || !actingProfile) {
+    return {
+      allowed: false,
+      reason: 'Forbidden: Only an approved Super Admin can promote or demote Admins.',
+    };
+  }
+  if (!targetProfile) {
+    return { allowed: false, reason: 'Target employee profile is missing.' };
+  }
+  if (targetProfile.auth_user_id === actingProfile.auth_user_id) {
+    return {
+      allowed: false,
+      reason: 'Super Admin cannot change their own role.',
+    };
+  }
+  if (targetProfile.role === 'SUPER_ADMIN') {
+    return {
+      allowed: false,
+      reason: 'Super Admin accounts cannot be demoted or modified.',
+    };
+  }
+  if (newRole === 'ADMIN' && targetProfile.account_status !== 'APPROVED') {
+    return {
+      allowed: false,
+      reason: 'Only approved employees can be promoted to Admin. Approve this account first.',
+    };
+  }
+  return { allowed: true };
+}
+
+export function formatRoleLabel(role: EmployeeProfile['role'] | null | undefined): string {
+  if (role === 'SUPER_ADMIN') return 'Super Admin';
+  if (role === 'ADMIN') return 'Admin';
+  if (role === 'EMPLOYEE') return 'Employee';
+  return '—';
+}
+
+/**
  * Authoritative predicate for rendering Admin navigation links, buttons, or tabs.
  * Always returns false while loading, when unauthenticated, when identity does not match,
- * or for any non-ADMIN / non-APPROVED account.
+ * or for any non-admin / non-APPROVED account.
  */
 export function canViewAdminNavigation(ctx: {
   isAuthenticated: boolean;
@@ -321,7 +430,10 @@ export function resolvePostLoginRoute(
     return 'pending-approval';
   }
 
-  if (profile.role === 'ADMIN' && profile.account_status === 'APPROVED') {
+  if (
+    (profile.role === 'SUPER_ADMIN' || profile.role === 'ADMIN') &&
+    profile.account_status === 'APPROVED'
+  ) {
     return 'admin';
   }
   if (profile.role === 'EMPLOYEE' && profile.account_status === 'APPROVED') {
