@@ -7,10 +7,10 @@ import {
   computeReconciledElectricalSchedule,
   computeWireConsumptionSummary,
   computeWireLengthMeters,
-  DEFAULT_INSTALLATION_ALLOWANCE_PCT,
   getFloorLabel,
   getProjectFloors,
   inferBuildingType,
+  resolveProjectWireAllowancePct,
   validateCableSizeForCircuit,
   WIRE_CATEGORY_LABELS,
 } from './buildingWiring';
@@ -73,8 +73,10 @@ export function buildExcelBoqSheets(
   const reconciled = computeReconciledElectricalSchedule(project);
   const boq = computeReconciledBoq(project, options);
   const wireSummary = computeWireConsumptionSummary(project, {
-    procurementAllowancePct:
-      options.wireProcurementAllowancePct ?? DEFAULT_INSTALLATION_ALLOWANCE_PCT,
+    procurementAllowancePct: resolveProjectWireAllowancePct(
+      project,
+      options.wireProcurementAllowancePct
+    ),
   });
   const floors = getProjectFloors(project);
   const wires = project.wires ?? [];

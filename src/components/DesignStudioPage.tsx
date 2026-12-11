@@ -31,6 +31,7 @@ import {
   subscribeCentralCatalogue,
 } from '../services/productCatalogueStorage';
 import { sanitizeSafeCatalogueImageUrl } from '../utils/urlSecurity';
+import { buildAuthenticatedHeaders } from '../services/apiAuthHeaders';
 import { ParsedImportPreview, projectStorage } from '../services/projectStorage';
 import { ProductCatalogueItem } from '../types/catalogue';
 import { ConvertTo2DResult } from '../utils/aiDrawingConverter';
@@ -250,7 +251,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   onOpenCloudFiles,
   onOpenVersionHistory,
 }) => {
-  const { isAdmin } = useAuth();
+  const { isAdmin, isApproved } = useAuth();
 
   const [viewMode, setViewMode] = useState<ViewMode>(
     project.siteConfigured === false ? '2d' : initialViewMode
@@ -452,8 +453,10 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   const [cadCapabilities, setCadCapabilities] = useState<CadCapabilitiesResponse | null>(null);
 
   useEffect(() => {
+    if (!isApproved) return;
     const ctrl = new AbortController();
-    fetch('/api/cad/capabilities', { signal: ctrl.signal })
+    void buildAuthenticatedHeaders({ Accept: 'application/json' })
+      .then((headers) => fetch('/api/cad/capabilities', { headers, signal: ctrl.signal }))
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data && typeof data.dxfReady === 'boolean') {
@@ -462,9 +465,18 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, []);
+  }, [isApproved]);
+
+  const ensureExportAuthorized = (): boolean => {
+    if (!isApproved) {
+      notify('An approved employee session is required to export project files.', 'error');
+      return false;
+    }
+    return true;
+  };
 
   const handleExportValidatedDxf = () => {
+    if (!ensureExportAuthorized()) return;
     const res = downloadValidatedProjectDxf(project, activeFloor);
     if (!res.ok) {
       notify(res.error, 'error');
@@ -477,6 +489,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   };
 
   const handleExportNativeDwg = async () => {
+    if (!ensureExportAuthorized()) return;
     if (!cadCapabilities?.dwgReady) {
       notify(
         cadCapabilities?.dwgReason ||
@@ -486,9 +499,10 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
       return;
     }
     try {
+      const headers = await buildAuthenticatedHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/cad/export-dwg', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ project, activeFloor }),
       });
       if (!resp.ok) {
@@ -3082,8 +3096,9 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    downloadNativeBluespace(project);
                     setShowExportMenu(false);
+                    if (!ensureExportAuthorized()) return;
+                    downloadNativeBluespace(project);
                     notify(`Downloaded lossless native project (${project.name}.bluespace)`);
                   }}
                   className="px-gutter-md py-gutter-xs text-left font-label text-label-sm text-primary hover:bg-surface-container-high flex items-center gap-gutter-sm cursor-pointer"
@@ -3094,8 +3109,9 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    downloadProjectJson(project);
                     setShowExportMenu(false);
+                    if (!ensureExportAuthorized()) return;
+                    downloadProjectJson(project);
                     notify(`Downloaded ${project.name}.json`);
                   }}
                   className="px-gutter-md py-gutter-xs text-left font-label text-label-sm text-on-surface hover:bg-surface-container-high flex items-center gap-gutter-sm cursor-pointer"
@@ -3108,6 +3124,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   type="button"
                   onClick={() => {
                     setShowExportMenu(false);
+                    if (!ensureExportAuthorized()) return;
                     setPdfModalOpen(true);
                   }}
                   className="px-gutter-md py-gutter-xs text-left font-label text-label-sm text-secondary hover:bg-surface-container-high flex items-center gap-gutter-sm cursor-pointer"
@@ -3119,6 +3136,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                   type="button"
                   onClick={() => {
                     setShowExportMenu(false);
+                    if (!ensureExportAuthorized()) return;
                     void downloadExcelBoq(project)
                       .then(() => {
                         notify(
@@ -3143,8 +3161,9 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    downloadFloorPlanPdf(project, activeFloor);
                     setShowExportMenu(false);
+                    if (!ensureExportAuthorized()) return;
+                    downloadFloorPlanPdf(project, activeFloor);
                     notify(`Exported ${project.name} (${getFloorLabel(project, activeFloor)}) PDF`);
                   }}
                   className="px-gutter-md py-gutter-xs text-left font-label text-label-sm text-on-surface hover:bg-surface-container-high flex items-center gap-gutter-sm cursor-pointer"
@@ -3155,8 +3174,9 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    downloadFloorPlanPng(project, activeFloor);
                     setShowExportMenu(false);
+                    if (!ensureExportAuthorized()) return;
+                    downloadFloorPlanPng(project, activeFloor);
                     notify(`Exported ${project.name} (${getFloorLabel(project, activeFloor)}) PNG`);
                   }}
                   className="px-gutter-md py-gutter-xs text-left font-label text-label-sm text-on-surface hover:bg-surface-container-high flex items-center gap-gutter-sm cursor-pointer"

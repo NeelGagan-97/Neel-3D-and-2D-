@@ -125,6 +125,10 @@ export function extractSupabaseProjectRef(supabaseUrl: string): string | null {
   }
 }
 
+function isManagementApiAutomationEnabled(): boolean {
+  return readEnv('ENABLE_SUPABASE_MANAGEMENT_API_DDL').toLowerCase() === 'true';
+}
+
 export function getCloudProjectEnvDiagnostics(): {
   supabaseUrl: string;
   serviceRoleKey: string;
@@ -149,14 +153,17 @@ export function getCloudProjectEnvDiagnostics(): {
     readEnv('SUPABASE_DATABASE_URL') ||
     readEnv('SUPABASE_POSTGRES_URL') ||
     buildDirectDbUrlFromPassword(supabaseUrl, dbPassword);
-  const accessToken =
-    readEnv('SUPABASE_TOKEN') ||
-    readEnv('SUPABASE_MANAGEMENT_TOKEN') ||
-    readEnv('SUPABASE_MANAGEMENT_API_TOKEN') ||
-    readEnv('SUPABASE_PERSONAL_ACCESS_TOKEN') ||
-    readEnv('SUPABASE_PAT') ||
-    readEnv('SUPABASE_API_TOKEN') ||
-    readEnv('SUPABASE_ACCESS_TOKEN');
+  // Management API DDL automation is disabled by default so stale/expired platform
+  // tokens cannot trigger automated Management API queries unless explicitly opted in.
+  const accessToken = isManagementApiAutomationEnabled()
+    ? readEnv('SUPABASE_TOKEN') ||
+      readEnv('SUPABASE_MANAGEMENT_TOKEN') ||
+      readEnv('SUPABASE_MANAGEMENT_API_TOKEN') ||
+      readEnv('SUPABASE_PERSONAL_ACCESS_TOKEN') ||
+      readEnv('SUPABASE_PAT') ||
+      readEnv('SUPABASE_API_TOKEN') ||
+      readEnv('SUPABASE_ACCESS_TOKEN')
+    : '';
 
   const browserSupabaseConfigured = Boolean(viteUrl && viteAnon);
   const serverSupabaseConfigured = Boolean(supabaseUrl && serviceRoleKey);
@@ -217,6 +224,11 @@ async function executeSqlViaManagementApi(
   accessToken: string,
   sql: string
 ): Promise<void> {
+  if (!isManagementApiAutomationEnabled()) {
+    throw new Error(
+      'Supabase Management API DDL automation is disabled by default. Set ENABLE_SUPABASE_MANAGEMENT_API_DDL=true to explicitly opt in.'
+    );
+  }
   const projectRef = extractSupabaseProjectRef(supabaseUrl);
   if (!projectRef) {
     throw new Error('Could not extract Supabase project reference from SUPABASE_URL.');

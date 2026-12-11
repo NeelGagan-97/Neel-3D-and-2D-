@@ -409,14 +409,19 @@ test('Supabase provisioner reads additive 004 catalogue migration SQL and detect
     SUPABASE_DB_URL: process.env.SUPABASE_DB_URL,
     SUPABASE_DB_PASSWORD: process.env.SUPABASE_DB_PASSWORD,
     SUPABASE_ACCESS_TOKEN: process.env.SUPABASE_ACCESS_TOKEN,
+    SUPABASE_TOKEN: process.env.SUPABASE_TOKEN,
+    SUPABASE_MANAGEMENT_TOKEN: process.env.SUPABASE_MANAGEMENT_TOKEN,
+    SUPABASE_MANAGEMENT_API_TOKEN: process.env.SUPABASE_MANAGEMENT_API_TOKEN,
+    SUPABASE_PERSONAL_ACCESS_TOKEN: process.env.SUPABASE_PERSONAL_ACCESS_TOKEN,
+    SUPABASE_PAT: process.env.SUPABASE_PAT,
+    SUPABASE_API_TOKEN: process.env.SUPABASE_API_TOKEN,
+    ENABLE_SUPABASE_MANAGEMENT_API_DDL: process.env.ENABLE_SUPABASE_MANAGEMENT_API_DDL,
     DATABASE_URL: process.env.DATABASE_URL,
     POSTGRES_URL: process.env.POSTGRES_URL,
     POSTGRES_URL_NON_POOLING: process.env.POSTGRES_URL_NON_POOLING,
     SUPABASE_DATABASE_URL: process.env.SUPABASE_DATABASE_URL,
     SUPABASE_POSTGRES_URL: process.env.SUPABASE_POSTGRES_URL,
     POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD,
-    SUPABASE_PAT: process.env.SUPABASE_PAT,
-    SUPABASE_MANAGEMENT_TOKEN: process.env.SUPABASE_MANAGEMENT_TOKEN,
   };
 
   try {
@@ -424,9 +429,19 @@ test('Supabase provisioner reads additive 004 catalogue migration SQL and detect
     process.env.SUPABASE_URL = 'https://exampleproj.supabase.co';
     assert.equal(getCloudProjectEnvDiagnostics().ddlAutomationMethod, 'none');
 
+    // Management API DDL automation must stay disabled by default even when tokens exist
     process.env.SUPABASE_ACCESS_TOKEN = 'sbp_test_token';
+    process.env.SUPABASE_TOKEN = 'sbp_test_token';
+    const disabledDiag = getCloudProjectEnvDiagnostics();
+    assert.equal(disabledDiag.ddlAutomationMethod, 'none');
+    assert.equal(disabledDiag.accessToken, '');
+
+    // Explicit opt-in enables Management API DDL automation
+    process.env.ENABLE_SUPABASE_MANAGEMENT_API_DDL = 'true';
     assert.equal(getCloudProjectEnvDiagnostics().ddlAutomationMethod, 'supabase-management-api');
+    delete process.env.ENABLE_SUPABASE_MANAGEMENT_API_DDL;
     delete process.env.SUPABASE_ACCESS_TOKEN;
+    delete process.env.SUPABASE_TOKEN;
 
     process.env.SUPABASE_DB_PASSWORD = 'test-password';
     const pwDiag = getCloudProjectEnvDiagnostics();

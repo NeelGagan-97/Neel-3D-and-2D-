@@ -18,6 +18,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { buildAuthenticatedHeaders } from '../../services/apiAuthHeaders';
 import {
   AiDrawingProviderStatus,
   AiDrawingType,
@@ -288,7 +289,8 @@ export const AiDrawingImporterModal: React.FC<AiDrawingImporterModalProps> = ({
     fetchAiDrawingStatus(ctrl.signal)
       .then((status) => setProviderStatus(status))
       .catch(() => {});
-    fetch('/api/cad/capabilities', { signal: ctrl.signal })
+    void buildAuthenticatedHeaders({ Accept: 'application/json' })
+      .then((headers) => fetch('/api/cad/capabilities', { headers, signal: ctrl.signal }))
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data && typeof data.dxfReady === 'boolean') {

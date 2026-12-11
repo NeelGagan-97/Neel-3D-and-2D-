@@ -5,6 +5,7 @@ import {
   UnsupportedDrawingElement,
   UploadedFormatCategory,
 } from '../types/aiDrawing';
+import { buildAuthenticatedHeaders } from './apiAuthHeaders';
 
 export interface LocalImporterCapabilities {
   ok: boolean;
@@ -86,9 +87,10 @@ export async function fetchLocalImporterCapabilities(
   signal?: AbortSignal
 ): Promise<LocalImporterCapabilities | null> {
   try {
+    const headers = await buildAuthenticatedHeaders({ Accept: 'application/json' });
     const res = await fetch('/api/local-importer/capabilities', {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers,
       signal,
     });
     if (!res.ok) return null;
@@ -123,9 +125,13 @@ export async function inspectUploadedDrawingLocal(params: {
   }
 
   const fileBase64 = await fileToBase64(params.file);
+  const headers = await buildAuthenticatedHeaders({
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  });
   const res = await fetch('/api/local-importer/inspect', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers,
     body: JSON.stringify({
       fileName: params.file.name,
       fileBase64,
@@ -177,9 +183,13 @@ export async function runLocalArchitecturalConversion(params: {
     };
   }
 
+  const headers = await buildAuthenticatedHeaders({
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  });
   const res = await fetch('/api/local-importer/convert', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers,
     body: JSON.stringify({
       fileName: effectiveName,
       fileBase64,

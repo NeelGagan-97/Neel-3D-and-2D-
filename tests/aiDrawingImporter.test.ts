@@ -403,7 +403,15 @@ async function runTests() {
     const prevKey = process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_API_KEY;
 
-    const app = createApp();
+    const app = createApp({
+      verifyWorkspaceAuth: async () => ({
+        ok: true,
+        status: 200,
+        code: 'OK',
+        role: 'EMPLOYEE',
+        accountStatus: 'APPROVED',
+      }),
+    });
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const { port } = server.address() as AddressInfo;
@@ -516,7 +524,15 @@ async function runTests() {
     delete process.env.AI_DRAWING_PROVIDER;
     process.env.ALLOWED_CORS_ORIGINS = 'https://bluespace.pages.dev';
 
-    const app = createApp();
+    const app = createApp({
+      verifyWorkspaceAuth: async () => ({
+        ok: true,
+        status: 200,
+        code: 'OK',
+        role: 'EMPLOYEE',
+        accountStatus: 'APPROVED',
+      }),
+    });
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const { port } = server.address() as AddressInfo;
@@ -558,7 +574,7 @@ async function runTests() {
       assert.equal(resolvedMissingGemini.configured, false);
       assert.equal(resolvedMissingGemini.provider, 'none');
 
-      // Cloudflare Pages Functions unit verification (status + analyze + OPTIONS + 405)
+      // Cloudflare Pages Functions unit verification (status + analyze + OPTIONS + 405 + fail-closed auth)
       const cfOpt = await cfAnalyzeOptions({
         request: new Request('https://bluespace.pages.dev/api/ai-drawing/analyze', { method: 'OPTIONS' }),
         env: {},
@@ -571,9 +587,18 @@ async function runTests() {
       });
       assert.equal(cfStatOpt.status, 204);
 
+      // Without Supabase auth configured, Cloudflare Pages Functions fail closed (503)
+      const cfStatFailClosed = await cfStatusGet({
+        request: new Request('https://bluespace.pages.dev/api/ai-drawing/status', { method: 'GET' }),
+        env: { KIMI_API_KEY: 'sk-kimi-edge-secret-123456' },
+      });
+      assert.equal(cfStatFailClosed.status, 503);
+
+      const allowEdgeAuth = async () => ({ ok: true, status: 200, code: 'OK' });
       const cfStat = await cfStatusGet({
         request: new Request('https://bluespace.pages.dev/api/ai-drawing/status', { method: 'GET' }),
         env: { KIMI_API_KEY: 'sk-kimi-edge-secret-123456' },
+        verifyEdgeAuth: allowEdgeAuth,
       });
       assert.equal(cfStat.status, 200);
       const cfStatBody = (await cfStat.json()) as { configured: boolean; provider: string };
@@ -599,6 +624,7 @@ async function runTests() {
           body: JSON.stringify({ mimeType: 'image/gif', imageBase64: 'bad' }),
         }),
         env: {},
+        verifyEdgeAuth: allowEdgeAuth,
       });
       assert.equal(cfAnalyzeBad.status, 400);
     } finally {

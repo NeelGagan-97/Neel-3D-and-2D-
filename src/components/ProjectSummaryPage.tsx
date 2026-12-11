@@ -37,16 +37,17 @@ import {
   syncBoqCompanyChangeToProject,
 } from '../utils/boqSync';
 import {
+  clampWireAllowancePct,
   computeBuildingElectricalSummary,
-  computeReconciledBoq,
-  computeWireConsumptionSummary,
-  DEFAULT_INSTALLATION_ALLOWANCE_PCT,
+  computeEffectiveSmartBoq,
+  EffectiveSmartBoqRow,
   getFloorLabel,
   WIRE_CATEGORY_LABELS,
 } from '../utils/buildingWiring';
 import { formatSafeCsvRow } from '../utils/csvSecurity';
 import { downloadExcelBoq } from '../utils/excelBoqExporter';
 import { downloadFloorPlanPdf } from '../utils/exporters';
+import { useAuth } from '../context/AuthContext';
 import { FloorPlan2D } from './FloorPlan2D';
 import { Navbar } from './Navbar';
 import { PdfExportModal } from './PdfExportModal';
@@ -65,35 +66,25 @@ interface MergedRoomRow extends RoomBreakdownRow {
   live?: RoomBreakdownRow;
 }
 
-interface MergedBoqRow extends BoqRow {
-  key: string;
-  unitPrice: number;
-  isCustom?: boolean;
-  live?: BoqRow;
-}
-
 export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   project,
   onNavigate,
   onSaveProject,
   onUpdateProject,
 }) => {
+  const { isApproved } = useAuth();
   const metrics = useMemo(() => computeProjectMetrics(project), [project]);
   const buildingSummary = useMemo(
     () => computeBuildingElectricalSummary(project),
     [project]
   );
-  const reconciledBoq = useMemo(() => computeReconciledBoq(project), [project]);
-  const [wireAllowancePct, setWireAllowancePct] = useState<number>(
-    DEFAULT_INSTALLATION_ALLOWANCE_PCT
-  );
-  const wireConsumption = useMemo(
-    () =>
-      computeWireConsumptionSummary(project, {
-        procurementAllowancePct: wireAllowancePct,
-      }),
-    [project, wireAllowancePct]
-  );
+  const smartBoq = useMemo(() => computeEffectiveSmartBoq(project), [project]);
+  const {
+    rows: boqRows,
+    totals: boqTotals,
+    wireConsumption,
+    wireAllowancePct,
+  } = smartBoq;
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pdfModalOpen, setPdfModalOpen] = useState(false);
   const [showQuoteModal, setShowQuoteModal] = useState(false);
@@ -169,69 +160,8 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     return [...liveMerged, ...added];
   }, [metrics.roomBreakdown, overrides.deletedRoomIds, overrides.roomEdits, overrides.addedRooms]);
 
-  // Live-reconciled Bill of Quantities (BOQ): always reflects 2D/3D Electrical Library items + user edits/deletions
-  const boqRows: MergedBoqRow[] = useMemo(() => {
-    const deleted = new Set(overrides.deletedBoqKeys ?? []);
-    const edits = overrides.boqEdits ?? {};
-    const liveMerged: MergedBoqRow[] = metrics.boqRows
-      .filter((b) => !deleted.has(b.id ?? b.itemType))
-      .map((live) => {
-        const key = live.id ?? live.itemType;
-        const ed = edits[key];
-        const quantity = Math.max(0, live.quantity + (ed?.quantityDelta ?? 0));
-        const liveUnitPrice =
-          typeof live.unitPrice === 'number' && Number.isFinite(live.unitPrice)
-            ? live.unitPrice
-            : live.quantity > 0
-              ? Number((live.estimatedCost / live.quantity).toFixed(2))
-              : 0;
-        const unitPrice =
-          ed?.unitPrice !== undefined && Number.isFinite(ed.unitPrice)
-            ? Math.max(0, Number(ed.unitPrice.toFixed(2)))
-            : ed?.costDelta !== undefined
-              ? quantity > 0
-                ? Number((Math.max(0, live.estimatedCost + ed.costDelta) / quantity).toFixed(2))
-                : liveUnitPrice
-              : liveUnitPrice;
-        const estimatedCost = Number((quantity * unitPrice).toFixed(2));
-        return {
-          ...live,
-          id: key,
-          key,
-          productName: ed?.productName ?? live.productName,
-          category: ed?.category ?? live.category,
-          manufacturerId:
-            ed?.manufacturerId !== undefined ? ed.manufacturerId : live.manufacturerId,
-          manufacturer:
-            ed?.manufacturer !== undefined ? ed.manufacturer : live.manufacturer,
-          quantity,
-          unitPrice,
-          totalWattage: Math.max(0, live.totalWattage + (ed?.wattageDelta ?? 0)),
-          estimatedCost,
-          live,
-        };
-      });
-    const added: MergedBoqRow[] = (overrides.addedBoqRows ?? []).map((b, idx) => {
-      const quantity = Math.max(0, Number(b.quantity) || 0);
-      const unitPrice =
-        typeof b.unitPrice === 'number' && Number.isFinite(b.unitPrice)
-          ? Math.max(0, Number(b.unitPrice.toFixed(2)))
-          : quantity > 0
-            ? Number((Math.max(0, Number(b.estimatedCost) || 0) / quantity).toFixed(2))
-            : 0;
-      const estimatedCost = Number((quantity * unitPrice).toFixed(2));
-      return {
-        ...b,
-        id: b.id ?? `custom-boq-${idx}`,
-        key: b.id ?? `custom-boq-${idx}`,
-        quantity,
-        unitPrice,
-        estimatedCost,
-        isCustom: true,
-      };
-    });
-    return [...liveMerged, ...added];
-  }, [metrics.boqRows, overrides.deletedBoqKeys, overrides.boqEdits, overrides.addedBoqRows]);
+  // Bill of Quantities (BOQ) rows, totals, and wire summary come directly from computeEffectiveSmartBoq(project)
+  // so the Smart BOQ screen, exports, and Contractor Quotation snapshots share one canonical calculation engine.
 
   const isRoomCustomized = Boolean(
     (overrides.deletedRoomIds && overrides.deletedRoomIds.length > 0) ||
@@ -262,20 +192,13 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     [roomRows]
   );
 
-  const boqTotals = useMemo(() => {
-    const totalPoints = boqRows.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
-    const totalWatts = boqRows.reduce((s, r) => s + (Number(r.totalWattage) || 0), 0);
-    const totalCost = boqRows.reduce((s, r) => s + (Number(r.estimatedCost) || 0), 0);
-    const totalKw = Number((totalWatts / 1000).toFixed(2));
-    const estimatedAmps = Number((totalWatts / 230).toFixed(1));
-    return { totalPoints, totalWatts, totalCost, totalKw, estimatedAmps };
-  }, [boqRows]);
-
   const effectiveTotalPoints = boqTotals.totalPoints;
   const effectiveTotalWatts = boqTotals.totalWatts;
   const effectiveTotalKw = boqTotals.totalKw;
   const effectiveEstimatedAmps = boqTotals.estimatedAmps;
-  const effectiveTotalCost = boqTotals.totalCost;
+  const effectiveTotalCost = boqTotals.subtotalInr;
+  const effectiveConfiguredGst = boqTotals.configuredGstInr;
+  const effectiveGrandTotal = boqTotals.grandTotalInr;
 
   const effectiveCategoryCounts = {
     Fans: roomTotals.fans,
@@ -424,7 +347,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
 
   // --- Bill of Quantities (BOQ) Row Handlers (live delta-synced with 2D/3D) ---
   const handleUpdateBoqRow = (
-    row: MergedBoqRow,
+    row: EffectiveSmartBoqRow,
     field: 'productName' | 'category' | 'quantity' | 'unitPrice' | 'totalWattage',
     value: string | number
   ) => {
@@ -437,8 +360,8 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             ...prev,
             summaryOverrides: {
               ...cur,
-              addedBoqRows: (cur.addedBoqRows ?? []).map((b) => {
-                if ((b.id ?? b.itemType) !== row.key) return b;
+              addedBoqRows: (cur.addedBoqRows ?? []).map((b, idx) => {
+                if ((b.id ?? `custom-boq-${idx}`) !== row.key && (b.id ?? b.itemType) !== row.key) return b;
                 if (field === 'productName' || field === 'category') {
                   return { ...b, [field]: String(value) };
                 }
@@ -498,7 +421,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   };
 
   const handleChangeBoqCompany = (
-    row: MergedBoqRow,
+    row: EffectiveSmartBoqRow,
     choice: { manufacturerId: string | null; manufacturer: string }
   ) => {
     onUpdateProject(
@@ -532,7 +455,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   };
 
   const handleSelectBoqCatalogueModel = (
-    row: MergedBoqRow,
+    row: EffectiveSmartBoqRow,
     productId: string,
     variantSku?: string
   ) => {
@@ -569,7 +492,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     );
   };
 
-  const handleDeleteBoqRow = (row: MergedBoqRow) => {
+  const handleDeleteBoqRow = (row: EffectiveSmartBoqRow) => {
     onUpdateProject(
       (prev) => {
         const cur: ProjectSummaryOverrides = prev.summaryOverrides ?? {};
@@ -578,7 +501,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             ...prev,
             summaryOverrides: {
               ...cur,
-              addedBoqRows: (cur.addedBoqRows ?? []).filter((b) => (b.id ?? b.itemType) !== row.key),
+              addedBoqRows: (cur.addedBoqRows ?? []).filter(
+                (b, idx) => (b.id ?? `custom-boq-${idx}`) !== row.key && (b.id ?? b.itemType) !== row.key
+              ),
             },
           };
         }
@@ -712,12 +637,22 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     notify('Project & BOQ snapshot saved to local workspace.');
   };
 
+  const ensureExportAuthorized = (): boolean => {
+    if (!isApproved) {
+      notify('An approved employee session is required to export project reports.');
+      return false;
+    }
+    return true;
+  };
+
   const handleDownloadPdf = () => {
+    if (!ensureExportAuthorized()) return;
     downloadFloorPlanPdf(project);
     notify(`Downloaded architectural floor plan PDF for "${project.name}".`);
   };
 
   const handleExportExcel = () => {
+    if (!ensureExportAuthorized()) return;
     const lines: string[] = [];
     lines.push(formatSafeCsvRow(['Blue Space — Engineering BOQ Report']));
     lines.push(formatSafeCsvRow(['Project', project.name, 'Reference', project.refCode]));
@@ -795,7 +730,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
         effectiveTotalCost,
       ])
     );
-    if (reconciledBoq.totalGstConfigured > 0) {
+    if (effectiveConfiguredGst > 0) {
       lines.push(
         formatSafeCsvRow([
           'CONFIGURED GST TOTAL',
@@ -804,7 +739,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           '',
           '',
           '',
-          reconciledBoq.totalGstConfigured,
+          effectiveConfiguredGst,
         ])
       );
       lines.push(
@@ -815,7 +750,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           '',
           '',
           '',
-          Number((effectiveTotalCost + reconciledBoq.totalGstConfigured).toFixed(2)),
+          effectiveGrandTotal,
         ])
       );
     }
@@ -981,7 +916,10 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setPdfModalOpen(true)}
+              onClick={() => {
+                if (!ensureExportAuthorized()) return;
+                setPdfModalOpen(true);
+              }}
               className="inline-flex items-center justify-center gap-gutter-xs bg-surface-container-high text-primary border border-primary/70 px-gutter-md py-gutter-sm rounded-sm font-label text-label-md hover:bg-primary-container/30 transition-colors duration-state-change cursor-pointer whitespace-nowrap"
             >
               <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
@@ -992,6 +930,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (!ensureExportAuthorized()) return;
                 void downloadExcelBoq(project, {
                   wireProcurementAllowancePct: wireAllowancePct,
                 })
@@ -1841,14 +1780,14 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                   </td>
                   <td className="no-print" />
                 </tr>
-                {reconciledBoq.totalGstConfigured > 0 && (
+                {effectiveConfiguredGst > 0 && (
                   <>
                     <tr className="border-t border-outline-variant bg-surface-container-low">
                       <td colSpan={6} className="px-gutter-md py-gutter-sm font-label text-label-sm text-on-surface-variant">
                         Configured GST Total
                       </td>
                       <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-on-surface-variant text-right tabular-nums">
-                        {formatINR(reconciledBoq.totalGstConfigured)}
+                        {formatINR(effectiveConfiguredGst)}
                       </td>
                       <td className="no-print" />
                     </tr>
@@ -1857,7 +1796,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                         Grand Total (Incl. Configured GST)
                       </td>
                       <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-primary text-right tabular-nums">
-                        {formatINR(effectiveTotalCost + reconciledBoq.totalGstConfigured)}
+                        {formatINR(effectiveGrandTotal)}
                       </td>
                       <td className="no-print" />
                     </tr>
@@ -1895,9 +1834,14 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                   value={wireAllowancePct}
                   onFocus={(e) => e.currentTarget.select()}
                   onChange={(e) => {
-                    const next = Number(e.target.value);
-                    setWireAllowancePct(
-                      Number.isFinite(next) ? Math.max(0, Math.min(50, next)) : 0
+                    const raw = e.target.value;
+                    const next = raw === '' ? 0 : clampWireAllowancePct(Number(raw), 0);
+                    onUpdateProject(
+                      (prev) => ({
+                        ...prev,
+                        wireAllowancePct: next,
+                      }),
+                      false
                     );
                   }}
                   className="w-16 bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-0.5 font-mono text-mono-sm text-on-surface text-right tabular-nums"

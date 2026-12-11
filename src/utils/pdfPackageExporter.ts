@@ -16,13 +16,13 @@ import {
   computeStaircaseFootprint,
   computeWireConsumptionSummary,
   computeWireLengthMeters,
-  DEFAULT_INSTALLATION_ALLOWANCE_PCT,
   getFloorBoundaryMeters,
   getFloorLabel,
   getProjectFloors,
   getWiringConfig,
   inferBuildingType,
   ReconciledElectricalSchedule,
+  resolveProjectWireAllowancePct,
   WIRE_CATEGORY_LABELS,
   WIRE_STANDARD_COLORS,
 } from './buildingWiring';
@@ -2327,11 +2327,14 @@ function drawSummaryAndDiagnosticsSheets(
     buildingTypeLabel: string;
     dateStr: string;
   },
-  wireProcurementAllowancePct: number = DEFAULT_INSTALLATION_ALLOWANCE_PCT
+  wireProcurementAllowancePct?: number
 ): Array<{ sheetNo: string; title: string; draw: (ctx: CanvasRenderingContext2D, pageIndex: number, pageTotal: number) => void }> {
   const boq = computeReconciledBoq(project);
   const wireSummary = computeWireConsumptionSummary(project, {
-    procurementAllowancePct: wireProcurementAllowancePct,
+    procurementAllowancePct: resolveProjectWireAllowancePct(
+      project,
+      wireProcurementAllowancePct
+    ),
   });
   const ui = getUiScale(widthPx, heightPx);
   const pages: Array<{
@@ -2936,7 +2939,7 @@ export function downloadProjectPdfPackage(
           buildingTypeLabel,
           dateStr,
         },
-        options.wireProcurementAllowancePct ?? DEFAULT_INSTALLATION_ALLOWANCE_PCT
+        resolveProjectWireAllowancePct(project, options.wireProcurementAllowancePct)
       )
     : [];
 

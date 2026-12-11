@@ -5,6 +5,8 @@ import { computeProjectMetrics, INITIAL_PROJECTS } from '../src/data/presets';
 import { ElectricalPoint, ElectricalWire, ProjectData } from '../src/types/design';
 import {
   autoRouteUnwiredCables,
+  buildEffectiveBoqSnapshot,
+  computeEffectiveSmartBoq,
   computeReconciledBoq,
   computeWireConsumptionSummary,
   computeWireLengthMeters,
@@ -242,3 +244,389 @@ test('6. Distinct Phase (L), Neutral (N), and Earth (E) conductors between the s
   assert.equal(summary.duplicateRoutesExcluded, 0);
   assert.equal(summary.rows.length, 3);
 });
+
+test('7. Positive and negative quantityDelta (including clamp-to-zero) match identically across computeReconciledBoq and computeEffectiveSmartBoq', () => {
+  const project = cloneSampleProject();
+  project.points = project.points.map((p) =>
+    p.itemType === 'ceiling_fan'
+      ? { ...p, gstPercent: 18 }
+      : p.itemType === 'panel_light'
+        ? { ...p, gstPercent: 12 }
+        : p
+  );
+
+  const baseline = computeEffectiveSmartBoq(project);
+  const baseFan = baseline.rows.find((r) => r.itemType === 'ceiling_fan')!;
+  const baseLight = baseline.rows.find((r) => r.itemType === 'panel_light')!;
+  const baseAc = baseline.rows.find((r) => r.itemType === 'split_ac')!;
+  assert.ok(baseFan && baseLight && baseAc, 'Baseline sample rows must exist');
+  assert.ok(baseLight.quantity >= 2, 'Sample project must have at least 2 panel lights');
+
+  // Apply +3 on fans, -1 on lights, and -99 (clamp to 0) on split_ac
+  project.summaryOverrides = {
+    boqEdits: {
+      [baseFan.key]: { quantityDelta: 3 },
+      [baseLight.key]: { quantityDelta: -1 },
+      [baseAc.key]: { quantityDelta: -99 },
+    },
+  };
+
+  const smart = computeEffectiveSmartBoq(project);
+  const reconciled = computeReconciledBoq(project);
+
+  const fanSmart = smart.rows.find((r) => r.key === baseFan.key)!;
+  const fanRec = reconciled.rows.find((r) => r.boqKey === baseFan.key)!;
+  assert.equal(fanSmart.quantity, baseFan.quantity + 3);
+  assert.equal(fanRec.quantity, baseFan.quantity + 3);
+  assert.equal(fanRec.subtotal, Number((fanRec.quantity * (fanRec.unitPrice ?? 0)).toFixed(2)));
+  assert.equal(fanRec.gstAmount, Number(((fanRec.subtotal ?? 0) * 0.18).toFixed(2)));
+  assert.equal(fanSmart.estimatedCost, fanRec.subtotal);
+  assert.equal(fanSmart.gstAmount, fanRec.gstAmount);
+
+  const lightSmart = smart.rows.find((r) => r.key === baseLight.key)!;
+  const lightRec = reconciled.rows.find((r) => r.boqKey === baseLight.key)!;
+  assert.equal(lightSmart.quantity, baseLight.quantity - 1);
+  assert.equal(lightRec.quantity, baseLight.quantity - 1);
+  assert.equal(lightSmart.estimatedCost, lightRec.subtotal);
+  assert.equal(lightSmart.gstAmount, lightRec.gstAmount);
+
+  const acSmart = smart.rows.find((r) => r.key === baseAc.key)!;
+  const acRec = reconciled.rows.find((r) => r.boqKey === baseAc.key)!;
+  assert.equal(acSmart.quantity, 0, 'Negative quantityDelta must clamp at 0');
+  assert.equal(acRec.quantity, 0, 'Negative quantityDelta must clamp at 0 in computeReconciledBoq');
+  assert.equal(acSmart.estimatedCost, 0);
+  assert.equal(acRec.subtotal, 0);
+
+  // Totals must match identically
+  assert.equal(smart.totals.totalPoints, reconciled.totalComponentQty);
+  assert.equal(smart.totals.subtotalInr, reconciled.itemsSubtotalConfigured);
+  assert.equal(smart.totals.configuredGstInr, reconciled.itemsGstConfigured);
+  assert.equal(smart.totals.grandTotalInr, reconciled.itemsGrandTotalConfigured);
+});
+
+test('8. deletedBoqKeys removes rows from computeReconciledBoq, floorBoqs, computeEffectiveSmartBoq, GST, Excel sheets, and totals', () => {
+  const project = cloneSampleProject();
+  project.points = project.points.map((p) =>
+    p.itemType === 'ceiling_fan' || p.itemType === 'panel_light'
+      ? { ...p, gstPercent: 18 }
+      : p
+  );
+
+  const before = computeEffectiveSmartBoq(project);
+  const fanRow = before.rows.find((r) => r.itemType === 'ceiling_fan')!;
+  const lightRow = before.rows.find((r) => r.itemType === 'panel_light')!;
+  assert.ok(fanRow && lightRow);
+
+  // Delete ceiling_fan by canonical key and panel_light by legacy plain itemType key
+  project.summaryOverrides = {
+    deletedBoqKeys: [fanRow.key, 'panel_light'],
+  };
+
+  const afterSmart = computeEffectiveSmartBoq(project);
+  const afterRec = computeReconciledBoq(project);
+
+  assert.equal(afterSmart.rows.some((r) => r.itemType === 'ceiling_fan'), false);
+  assert.equal(afterSmart.rows.some((r) => r.itemType === 'panel_light'), false);
+  assert.equal(afterRec.rows.some((r) => r.itemType === 'ceiling_fan'), false);
+  assert.equal(afterRec.rows.some((r) => r.itemType === 'panel_light'), false);
+
+  // Floor summaries must also exclude deleted rows
+  for (const fl of afterRec.floorBoqs) {
+    assert.equal(fl.rows.some((r) => r.itemType === 'ceiling_fan'), false);
+    assert.equal(fl.rows.some((r) => r.itemType === 'panel_light'), false);
+  }
+
+  // Excel BOQ export must also exclude deleted rows
+  const excelSheets = buildExcelBoqSheets(project);
+  const sheet1Flat = excelSheets[0].rows.map((r) => r.join(' | ')).join('\n');
+  assert.equal(sheet1Flat.includes('Ceiling Fans'), false);
+
+  // Exact deltas on totals and GST
+  assert.equal(
+    afterSmart.totals.totalPoints,
+    before.totals.totalPoints - fanRow.quantity - lightRow.quantity
+  );
+  assert.equal(afterRec.totalComponentQty, afterSmart.totals.totalPoints);
+  assert.equal(
+    afterSmart.totals.subtotalInr,
+    Number((before.totals.subtotalInr - fanRow.estimatedCost - lightRow.estimatedCost).toFixed(2))
+  );
+  assert.equal(afterRec.itemsSubtotalConfigured, afterSmart.totals.subtotalInr);
+  assert.equal(afterRec.itemsGstConfigured, 0, 'Deleting all GST-bearing rows must drop GST to 0');
+  assert.equal(afterSmart.totals.configuredGstInr, 0);
+  assert.equal(afterSmart.totals.grandTotalInr, afterSmart.totals.subtotalInr);
+});
+
+test('9. Rate, label, category, manufacturer, wattageDelta overrides and addedBoqRows reconcile identically', () => {
+  const project = cloneSampleProject();
+  const baseSmart = computeEffectiveSmartBoq(project);
+  const fanRow = baseSmart.rows.find((r) => r.itemType === 'ceiling_fan')!;
+  assert.ok(fanRow);
+
+  project.summaryOverrides = {
+    boqEdits: {
+      [fanRow.key]: {
+        productName: 'BLDC Premium Ceiling Fan 1200mm',
+        category: 'Energy Efficient Fans',
+        manufacturerId: 'mfr-havells',
+        manufacturer: 'Havells',
+        quantityDelta: 2,
+        unitPrice: 3650.5,
+        wattageDelta: -100,
+      },
+    },
+    addedBoqRows: [
+      {
+        id: 'custom-cat-surge-1',
+        itemType: 'custom',
+        productId: 'prod-spd-001',
+        manufacturerId: 'mfr-schneider',
+        manufacturer: 'Schneider Electric',
+        brand: 'Schneider Electric',
+        productName: 'Type-2 Surge Protection Device',
+        category: 'Protection & DB',
+        unit: 'Nos',
+        quantity: 2,
+        unitPrice: 4200,
+        gstPercent: 18,
+        totalWattage: 0,
+        estimatedCost: 8400,
+      },
+    ],
+  };
+
+  const smart = computeEffectiveSmartBoq(project);
+  const reconciled = computeReconciledBoq(project);
+
+  // Overridden component row
+  const editedSmart = smart.rows.find((r) => r.key === fanRow.key)!;
+  const editedRec = reconciled.rows.find((r) => r.boqKey === fanRow.key)!;
+  assert.equal(editedSmart.productName, 'BLDC Premium Ceiling Fan 1200mm');
+  assert.equal(editedRec.productName, 'BLDC Premium Ceiling Fan 1200mm');
+  assert.equal(editedSmart.category, 'Energy Efficient Fans');
+  assert.equal(editedRec.productCategory, 'Energy Efficient Fans');
+  assert.equal(editedSmart.manufacturer, 'Havells');
+  assert.equal(editedRec.manufacturer, 'Havells');
+  assert.equal(editedSmart.manufacturerId, 'mfr-havells');
+  assert.equal(editedRec.manufacturerId, 'mfr-havells');
+  assert.equal(editedSmart.quantity, fanRow.quantity + 2);
+  assert.equal(editedRec.quantity, fanRow.quantity + 2);
+  assert.equal(editedSmart.unitPrice, 3650.5);
+  assert.equal(editedRec.unitPrice, 3650.5);
+  assert.equal(editedSmart.totalWattage, Math.max(0, fanRow.totalWattage - 100));
+  assert.equal(editedRec.totalLoadW, Math.max(0, fanRow.totalWattage - 100));
+  assert.equal(editedSmart.estimatedCost, Number(((fanRow.quantity + 2) * 3650.5).toFixed(2)));
+  assert.equal(editedRec.subtotal, editedSmart.estimatedCost);
+
+  // Added manual/catalogue row included in both smart & reconciled totals
+  const manualSmart = smart.rows.find((r) => r.key === 'custom-cat-surge-1')!;
+  const manualRec = reconciled.rows.find((r) => r.boqKey === 'custom-cat-surge-1')!;
+  assert.ok(manualSmart && manualRec);
+  assert.equal(manualSmart.isCustom, true);
+  assert.equal(manualRec.kind, 'manual');
+  assert.equal(manualSmart.quantity, 2);
+  assert.equal(manualRec.quantity, 2);
+  assert.equal(manualSmart.estimatedCost, 8400);
+  assert.equal(manualRec.subtotal, 8400);
+  assert.equal(manualSmart.gstAmount, 1512);
+  assert.equal(manualRec.gstAmount, 1512);
+  assert.equal(manualSmart.totalWithGst, 9912);
+  assert.equal(manualRec.total, 9912);
+
+  // Reconciled totalComponentQty includes manual row quantities
+  assert.equal(
+    reconciled.totalComponentQty,
+    smart.rows.reduce((sum, r) => sum + r.quantity, 0)
+  );
+  assert.equal(smart.totals.totalPoints, reconciled.totalComponentQty);
+  assert.equal(smart.totals.subtotalInr, reconciled.itemsSubtotalConfigured);
+  assert.equal(smart.totals.configuredGstInr, reconciled.itemsGstConfigured);
+  assert.equal(smart.totals.grandTotalInr, reconciled.itemsGrandTotalConfigured);
+});
+
+test('10. Electrical design changes update calculated quantities without destroying manual overrides', () => {
+  const project = cloneSampleProject();
+  const initial = computeEffectiveSmartBoq(project);
+  const fanRow = initial.rows.find((r) => r.itemType === 'ceiling_fan')!;
+  assert.ok(fanRow);
+  const initialFanCount = fanRow.quantity;
+
+  // User adds +2 spare fans and overrides unit price & name in BOQ
+  project.summaryOverrides = {
+    boqEdits: {
+      [fanRow.key]: {
+        productName: 'Designer Silent Fan',
+        quantityDelta: 2,
+        unitPrice: 4100,
+      },
+    },
+  };
+
+  const withOverrides = computeEffectiveSmartBoq(project);
+  const beforeDesignChange = withOverrides.rows.find((r) => r.key === fanRow.key)!;
+  assert.equal(beforeDesignChange.quantity, initialFanCount + 2);
+
+  // Designer adds 1 new ceiling fan point on canvas (matching same grouping attributes)
+  const templateFan = project.points.find((p) => p.itemType === 'ceiling_fan')!;
+  const addedPoint: ElectricalPoint = {
+    ...templateFan,
+    id: 'pt-fan-new-design-change',
+    x: templateFan.x + 1.2,
+    y: templateFan.y + 0.5,
+  };
+  const updatedProject: ProjectData = {
+    ...project,
+    points: [...project.points, addedPoint],
+  };
+
+  const afterAddSmart = computeEffectiveSmartBoq(updatedProject);
+  const afterAddRec = computeReconciledBoq(updatedProject);
+  const fanAfterAddSmart = afterAddSmart.rows.find((r) => r.key === fanRow.key)!;
+  const fanAfterAddRec = afterAddRec.rows.find((r) => r.boqKey === fanRow.key)!;
+
+  // Quantity increases by 1 from design change while +2 delta, rate ₹4,100, and label remain intact
+  assert.equal(fanAfterAddSmart.quantity, initialFanCount + 3);
+  assert.equal(fanAfterAddRec.quantity, initialFanCount + 3);
+  assert.equal(fanAfterAddSmart.live?.quantity, initialFanCount + 1);
+  assert.equal(fanAfterAddSmart.unitPrice, 4100);
+  assert.equal(fanAfterAddRec.unitPrice, 4100);
+  assert.equal(fanAfterAddSmart.productName, 'Designer Silent Fan');
+  assert.equal(fanAfterAddRec.productName, 'Designer Silent Fan');
+  assert.equal(fanAfterAddSmart.estimatedCost, Number(((initialFanCount + 3) * 4100).toFixed(2)));
+  assert.equal(fanAfterAddRec.subtotal, fanAfterAddSmart.estimatedCost);
+});
+
+test('11. Changing wireAllowancePct updates only procurement allowance and never alters installed wire length or component BOQ', () => {
+  const base = cloneSampleProject();
+  const routed = autoRouteUnwiredCables(base);
+  const proj10: ProjectData = {
+    ...base,
+    wires: routed.nextWires,
+    wireAllowancePct: 10,
+    summaryOverrides: {
+      boqEdits: {
+        ceiling_fan: { quantityDelta: 1, unitPrice: 3500 },
+      },
+    },
+  };
+  const proj25: ProjectData = {
+    ...proj10,
+    wireAllowancePct: 25,
+  };
+
+  const smart10 = computeEffectiveSmartBoq(proj10);
+  const smart25 = computeEffectiveSmartBoq(proj25);
+
+  assert.equal(smart10.wireAllowancePct, 10);
+  assert.equal(smart25.wireAllowancePct, 25);
+
+  // Installed wire length must be identical
+  assert.ok(smart10.wireConsumption.overallInstalledLengthM !== null && smart10.wireConsumption.overallInstalledLengthM > 0);
+  assert.equal(
+    smart25.wireConsumption.overallInstalledLengthM,
+    smart10.wireConsumption.overallInstalledLengthM
+  );
+  // Procurement allowance changes proportionally from 10% to 25%
+  assert.equal(
+    smart10.wireConsumption.overallProcurementAllowanceM,
+    Number((smart10.wireConsumption.overallInstalledLengthM! * 0.1).toFixed(2))
+  );
+  assert.equal(
+    smart25.wireConsumption.overallProcurementAllowanceM,
+    Number((smart25.wireConsumption.overallInstalledLengthM! * 0.25).toFixed(2))
+  );
+  // Cable length in reconciledBoq (allowancePercent defaults to 0) is also unaffected by project.wireAllowancePct
+  assert.equal(smart25.reconciledBoq.totalCableLengthM, smart10.reconciledBoq.totalCableLengthM);
+
+  // Component BOQ rows and totals must be 100% untouched
+  assert.deepEqual(smart25.rows, smart10.rows);
+  assert.deepEqual(smart25.totals, smart10.totals);
+});
+
+test('12. buildEffectiveBoqSnapshot() matches displayed Smart BOQ rows, totals, GST, and wire summary identically', () => {
+  const base = cloneSampleProject();
+  const routed = autoRouteUnwiredCables(base);
+  const project: ProjectData = {
+    ...base,
+    wires: routed.nextWires,
+    wireAllowancePct: 14,
+    points: base.points.map((p) =>
+      p.itemType === 'ceiling_fan' ? { ...p, gstPercent: 18 } : p
+    ),
+  };
+
+  const baseline = computeEffectiveSmartBoq(project);
+  const fanRow = baseline.rows.find((r) => r.itemType === 'ceiling_fan')!;
+  const socketRow = baseline.rows.find((r) => r.itemType === 'socket_16a')!;
+  assert.ok(fanRow && socketRow);
+
+  project.summaryOverrides = {
+    deletedBoqKeys: [socketRow.key],
+    boqEdits: {
+      [fanRow.key]: {
+        productName: 'Smart BLDC Fan',
+        manufacturer: 'Atomberg',
+        quantityDelta: 2,
+        unitPrice: 3900,
+      },
+    },
+    addedBoqRows: [
+      {
+        id: 'manual-earthing-1',
+        itemType: 'custom',
+        productName: 'Copper Plate Earthing Kit',
+        category: 'Earthing & Protection',
+        manufacturer: 'Generic / Standard',
+        unit: 'Set',
+        quantity: 1,
+        unitPrice: 6500,
+        gstPercent: 18,
+        totalWattage: 0,
+        estimatedCost: 6500,
+      },
+    ],
+  };
+
+  const smart = computeEffectiveSmartBoq(project);
+  const reconciled = computeReconciledBoq(project);
+  const snapshot = buildEffectiveBoqSnapshot(project);
+
+  // Snapshot is cleanly JSON-serializable without drift
+  const roundTripped = JSON.parse(JSON.stringify(snapshot));
+
+  assert.equal(roundTripped.wireAllowancePct, 14);
+  assert.equal(roundTripped.rows.length, smart.rows.length);
+  assert.deepEqual(roundTripped.totals, smart.totals);
+  assert.deepEqual(roundTripped.wireConsumption, smart.wireConsumption);
+
+  // Row-by-row parity across Smart BOQ, computeReconciledBoq, and Quotation Snapshot
+  const reconciledItemRows = reconciled.rows.filter(
+    (r) => r.kind === 'component' || r.kind === 'manual'
+  );
+  assert.equal(roundTripped.rows.length, reconciledItemRows.length);
+
+  for (let i = 0; i < roundTripped.rows.length; i++) {
+    const snapRow = roundTripped.rows[i];
+    const smartRow = smart.rows[i];
+    const recRow = reconciledItemRows[i];
+
+    assert.equal(snapRow.key, smartRow.key);
+    assert.equal(snapRow.key, recRow.boqKey);
+    assert.equal(snapRow.productName, smartRow.productName);
+    assert.equal(snapRow.productName, recRow.productName);
+    assert.equal(snapRow.category, smartRow.category);
+    assert.equal(snapRow.category, recRow.productCategory);
+    assert.equal(snapRow.quantity, smartRow.quantity);
+    assert.equal(snapRow.quantity, recRow.quantity);
+    assert.equal(snapRow.unitPrice, smartRow.unitPrice);
+    assert.equal(snapRow.unitPrice, recRow.unitPrice ?? 0);
+    assert.equal(snapRow.totalWattage, smartRow.totalWattage);
+    assert.equal(snapRow.totalWattage, recRow.totalLoadW);
+    assert.equal(snapRow.estimatedCost, smartRow.estimatedCost);
+    assert.equal(snapRow.estimatedCost, recRow.subtotal ?? 0);
+    assert.equal(snapRow.gstAmount, smartRow.gstAmount);
+    assert.equal(snapRow.gstAmount, recRow.gstAmount);
+    assert.equal(snapRow.totalWithGst, smartRow.totalWithGst);
+  }
+});
+

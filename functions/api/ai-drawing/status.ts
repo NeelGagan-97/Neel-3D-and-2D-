@@ -15,11 +15,26 @@ interface CfEnv {
   AI_DRAWING_PROVIDER?: string;
   AI_BACKEND_ORIGIN?: string;
   ALLOWED_CORS_ORIGINS?: string;
+  SUPABASE_URL?: string;
+  VITE_SUPABASE_URL?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  SUPABASE_ANON_KEY?: string;
+  VITE_SUPABASE_ANON_KEY?: string;
+  VITE_SUPABASE_PUBLISHABLE_KEY?: string;
+}
+
+export interface EdgeAuthResult {
+  ok: boolean;
+  status: number;
+  code: string;
+  error?: string;
 }
 
 interface CfPagesContext {
   request: Request;
   env: CfEnv;
+  /** Optional auth verifier override strictly for isolated unit tests. */
+  verifyEdgeAuth?: (request: Request, env: CfEnv) => Promise<EdgeAuthResult>;
 }
 
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
@@ -62,16 +77,12 @@ function buildCorsHeaders(request: Request, env: CfEnv): Record<string, string> 
   if (!origin) return headers;
 
   const allowList = (env.ALLOWED_CORS_ORIGINS || '').trim();
-  if (allowList === '*') {
-    headers['Access-Control-Allow-Origin'] = '*';
-    return headers;
-  }
   const reqOrigin = new URL(request.url).origin;
   const allowed = new Set(
     allowList
       .split(',')
       .map((s) => s.trim())
-      .filter(Boolean)
+      .filter((s) => Boolean(s) && s !== '*')
   );
   allowed.add(reqOrigin);
   if (allowed.has(origin)) {
@@ -79,6 +90,123 @@ function buildCorsHeaders(request: Request, env: CfEnv): Record<string, string> 
     headers['Vary'] = 'Origin';
   }
   return headers;
+}
+
+async function verifyApprovedEdgeUser(request: Request, env: CfEnv): Promise<EdgeAuthResult> {
+  const supabaseUrl = (env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const serviceRoleKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const anonKey = (
+    env.SUPABASE_ANON_KEY ||
+    env.VITE_SUPABASE_ANON_KEY ||
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+  const apiKey = serviceRoleKey || anonKey;
+
+  if (!supabaseUrl || !isSafeHttpsOrigin(supabaseUrl) || !apiKey) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AUTH_SERVICE_NOT_CONFIGURED',
+      error: 'Server-side Supabase authentication is not configured for AI Drawing status.',
+    };
+  }
+
+  const authHeader = (request.headers.get('Authorization') || '').trim();
+  const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error: 'Authentication bearer token is required.',
+    };
+  }
+
+  try {
+    const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!userRes.ok) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INVALID_SESSION',
+        error: 'Invalid or expired authentication session.',
+      };
+    }
+    const userJson = (await userRes.json()) as { id?: string };
+    const userId = typeof userJson?.id === 'string' ? userJson.id.trim() : '';
+    if (!userId) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INVALID_SESSION',
+        error: 'Invalid or expired authentication session.',
+      };
+    }
+
+    const profRes = await fetch(
+      `${supabaseUrl}/rest/v1/employee_profiles?select=auth_user_id,role,account_status&auth_user_id=eq.${encodeURIComponent(userId)}&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${serviceRoleKey ? serviceRoleKey : token}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (!profRes.ok) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'PROFILE_VERIFICATION_FAILED',
+        error: 'Unable to verify employee authorization profile.',
+      };
+    }
+    const rows = (await profRes.json()) as Array<{
+      auth_user_id?: string;
+      role?: string;
+      account_status?: string;
+    }>;
+    const profile = Array.isArray(rows) ? rows[0] : null;
+    if (!profile || profile.auth_user_id !== userId) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'PROFILE_MISSING',
+        error: 'Forbidden: No employee profile is linked to this account.',
+      };
+    }
+    const role = typeof profile.role === 'string' ? profile.role.trim().toUpperCase() : '';
+    const status =
+      typeof profile.account_status === 'string' ? profile.account_status.trim().toUpperCase() : '';
+    if (
+      (role !== 'SUPER_ADMIN' && role !== 'ADMIN' && role !== 'EMPLOYEE') ||
+      status !== 'APPROVED'
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'ACCOUNT_NOT_APPROVED',
+        error: 'Forbidden: An approved employee account is required.',
+      };
+    }
+    return { ok: true, status: 200, code: 'OK' };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AUTH_VERIFICATION_UNAVAILABLE',
+      error: 'Unable to verify authentication session with Supabase.',
+    };
+  }
 }
 
 function jsonResponse(
@@ -176,14 +304,36 @@ export async function onRequestOptions(context: CfPagesContext): Promise<Respons
 export async function onRequestGet(context: CfPagesContext): Promise<Response> {
   const { request, env } = context;
 
+  const authCheck = await (context.verifyEdgeAuth ?? verifyApprovedEdgeUser)(request, env);
+  if (!authCheck.ok) {
+    return jsonResponse(
+      {
+        ok: false,
+        configured: false,
+        provider: 'none',
+        model: DEFAULT_GEMINI_MODEL,
+        code: authCheck.code,
+        statusCode: authCheck.code,
+        error: authCheck.error ?? 'Unauthorized.',
+        message: authCheck.error ?? 'Unauthorized.',
+      },
+      authCheck.status,
+      request,
+      env
+    );
+  }
+
   // Optional secure proxy mode to an external Blue Space Express server
   const rawUpstream = (env.AI_BACKEND_ORIGIN || '').trim().replace(/\/+$/, '');
   if (rawUpstream && isSafeHttpsOrigin(rawUpstream)) {
     try {
       const reqUrl = new URL(request.url);
+      const authHeader = request.headers.get('Authorization');
+      const upstreamHeaders: Record<string, string> = { Accept: 'application/json' };
+      if (authHeader) upstreamHeaders.Authorization = authHeader;
       const upstreamRes = await fetch(`${rawUpstream}/api/ai-drawing/status${reqUrl.search}`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: upstreamHeaders,
       });
       const text = await upstreamRes.text();
       return new Response(text, {

@@ -788,8 +788,6 @@ async function buildAdminHeaders(): Promise<Record<string, string>> {
     } catch {
       // ignore session lookup failure
     }
-  } else {
-    headers['X-BlueSpace-Role'] = 'ADMIN';
   }
   return headers;
 }
@@ -986,8 +984,19 @@ export async function hydrateCentralCatalogue(force = false): Promise<{
     // 2. Fallback: Blue Space server central catalogue API (only when Supabase direct query did not succeed)
     if (backend !== 'supabase' && remoteProducts.length === 0 && typeof fetch === 'function') {
       try {
+        const centralHeaders: Record<string, string> = { Accept: 'application/json' };
+        if (client && isCatalogueSupabaseActive()) {
+          try {
+            const { data: sess } = await client.auth.getSession();
+            if (sess?.session?.access_token) {
+              centralHeaders.Authorization = `Bearer ${sess.session.access_token}`;
+            }
+          } catch {
+            // ignore session lookup failure
+          }
+        }
         const resp = await fetch('/api/catalogue/central', {
-          headers: { Accept: 'application/json' },
+          headers: centralHeaders,
         });
         const ct = resp.headers.get('content-type') || '';
         if (resp.ok && ct.includes('application/json')) {
@@ -1953,7 +1962,13 @@ export async function fetchCauveryImportStatus(): Promise<{
   error?: string;
 }> {
   try {
-    const resp = await fetch('/api/catalogue/import/cauvery/status');
+    const headers = await buildAdminHeaders();
+    const resp = await fetch('/api/catalogue/import/cauvery/status', {
+      headers: {
+        Accept: 'application/json',
+        ...(headers.Authorization ? { Authorization: headers.Authorization } : {}),
+      },
+    });
     const json = (await resp.json()) as {
       ok?: boolean;
       status?: CatalogueImportJobStatus;

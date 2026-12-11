@@ -517,6 +517,8 @@ export interface ProjectData {
   savedCameraViews?: SavedCameraView[];
   /** Live-reconciled user edits, deletions, and manual rows for Project Summary tables */
   summaryOverrides?: ProjectSummaryOverrides;
+  /** Separate wire procurement allowance percentage (0–50%, defaults to 10%) */
+  wireAllowancePct?: number;
   /** Optional provenance & 2D reference layers from AI Drawing to 2D importer */
   aiDrawingImport?: AiDrawingImportMeta;
   /** Legacy fields kept optional for backward compatibility */

@@ -3,6 +3,7 @@ import {
   AiDrawingAnalyzeResponse,
   AiDrawingProviderStatus,
 } from '../types/aiDrawing';
+import { buildAuthenticatedHeaders } from './apiAuthHeaders';
 
 export class AiDrawingApiError extends Error {
   code: string;
@@ -86,9 +87,10 @@ export async function fetchAiDrawingStatus(
   );
 
   try {
+    const headers = await buildAuthenticatedHeaders({ Accept: 'application/json' });
     const res = await fetch(url, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers,
       signal: reqSignal,
     });
 
@@ -175,12 +177,13 @@ export async function analyzeDrawingWithAi(
   );
 
   try {
+    const headers = await buildAuthenticatedHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    });
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
+      headers,
       body: JSON.stringify(payload),
       signal: reqSignal,
     });

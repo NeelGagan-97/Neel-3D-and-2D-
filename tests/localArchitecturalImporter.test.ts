@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createApp } from '../server';
 import {
   buildModelFromLocalConversion,
   computeBuildingFootprintBounds,
@@ -20,7 +23,7 @@ import { createDefaultDrawingLayers, loadSymbolMappings } from '../src/services/
 import { projectStorage } from '../src/services/projectStorage';
 
 const execFileAsync = promisify(execFile);
-const BASE_URL = 'http://127.0.0.1:3000';
+let BASE_URL = 'http://127.0.0.1:3000';
 
 /**
  * Generates real residential floor plan fixture files on disk using Python (Pillow, pillow-heif,
@@ -322,6 +325,19 @@ async function postLocalImporter(
 
 async function runTests() {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bs-local-imp-test-'));
+  const app = createApp({
+    verifyWorkspaceAuth: async () => ({
+      ok: true,
+      status: 200,
+      code: 'OK',
+      role: 'EMPLOYEE',
+      accountStatus: 'APPROVED',
+    }),
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  BASE_URL = `http://127.0.0.1:${port}`;
   try {
     console.log('1. Checking /api/local-importer/capabilities...');
     const capRes = await fetch(`${BASE_URL}/api/local-importer/capabilities`);
@@ -768,6 +784,7 @@ async function runTests() {
 
     console.log('\nALL LOCAL INTELLIGENT ARCHITECTURAL CONVERSION TESTS PASSED!');
   } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 }

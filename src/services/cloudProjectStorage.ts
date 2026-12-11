@@ -10,6 +10,7 @@ import {
   ProjectVersionRecord,
 } from '../types/design';
 import { projectStorage, STORAGE_KEY } from './projectStorage';
+import { resolveProjectWireAllowancePct } from '../utils/buildingWiring';
 
 export const PROJECT_ASSETS_BUCKET = 'project-assets';
 export const MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -234,6 +235,7 @@ export function computeProjectContentHash(project: ProjectData): string {
     circuitCableConfigs: project.circuitCableConfigs ?? null,
     savedCameraViews: project.savedCameraViews ?? [],
     summaryOverrides: project.summaryOverrides ?? null,
+    wireAllowancePct: resolveProjectWireAllowancePct(project),
     aiDrawingImport: project.aiDrawingImport
       ? {
           ...project.aiDrawingImport,
@@ -272,6 +274,7 @@ export function extractProjectMetadata(project: ProjectData): Record<string, unk
     units: project.site?.units ?? 'm',
     hasAiDrawingImport: Boolean(project.aiDrawingImport),
     hasSummaryOverrides: Boolean(project.summaryOverrides),
+    wireAllowancePct: resolveProjectWireAllowancePct(project),
   };
 }
 
@@ -831,7 +834,11 @@ export async function hydrateProjectOverlayFromStorage(
   options?: CloudStorageDriverOptions
 ): Promise<ProjectData> {
   const overlay = project.aiDrawingImport?.referenceOverlay;
-  if (!overlay?.storagePath || overlay.dataUrl) {
+  if (!overlay?.storagePath) {
+    return project;
+  }
+  // Keep inline data: URLs as-is, but hydrate missing URLs and refresh cached signed https:// URLs
+  if (overlay.dataUrl && !/^https?:\/\//i.test(overlay.dataUrl)) {
     return project;
   }
   const signed = await getAttachmentSignedUrl(overlay.storagePath, 3600, options);
@@ -935,7 +942,7 @@ async function createVersionSnapshotRow(
   userId: string,
   changeSummary: string
 ): Promise<void> {
-  await sb
+  const { error } = await sb
     .from('project_versions')
     .upsert(
       {
@@ -947,8 +954,14 @@ async function createVersionSnapshotRow(
         metadata: row.metadata ?? {},
         created_by: userId,
       },
-      { onConflict: 'project_id,version_number' }
+      { onConflict: 'project_id,version_number', ignoreDuplicates: true }
     );
+
+  if (error) {
+    throw new Error(
+      `Failed to save project version snapshot v${row.version}: ${error.message}`
+    );
+  }
 }
 
 export async function upsertCloudProject(
@@ -1268,14 +1281,17 @@ export async function duplicateCloudProject(
   userId: string,
   sourceProject: ProjectData,
   newName?: string,
-  options?: CloudStorageDriverOptions
+  options?: CloudStorageDriverOptions & { clientProjectId?: string; refCode?: string }
 ): Promise<UpsertCloudProjectResult> {
   const copyName = (newName || `${sourceProject.name} (Copy)`).trim();
   const baseClean = stripTransientCloudFields(sourceProject);
+  const targetClientId = options?.clientProjectId?.trim() || generateId('proj');
+  const targetRefCode =
+    options?.refCode?.trim() || `BS-${String(Math.floor(1000 + Math.random() * 9000))}`;
   const duplicated: ProjectData = {
     ...JSON.parse(JSON.stringify(baseClean)),
-    id: generateId('proj'),
-    refCode: `BS-${String(Math.floor(1000 + Math.random() * 9000))}`,
+    id: targetClientId,
+    refCode: targetRefCode,
     name: copyName,
     status: 'Saved',
     updatedAt: new Date().toISOString(),

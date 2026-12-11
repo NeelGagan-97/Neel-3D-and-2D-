@@ -1,9 +1,18 @@
 import { ELECTRICAL_LIBRARY_BY_ID, GENERIC_COMPANY_LABEL } from '../data/electricalLibrary';
-import { buildPointBoqKey, CATALOG_MAP, M_TO_FT, siteToMeters } from '../data/presets';
 import {
+  buildPointBoqKey,
+  CATALOG_MAP,
+  ELECTRICAL_CATALOG,
+  M_TO_FT,
+  siteToMeters,
+} from '../data/presets';
+import {
+  BoqRow,
+  BoqRowOverride,
   BuildingType,
   CableMaterial,
   CircuitId,
+  ElectricalItemType,
   ElectricalPoint,
   ElectricalWire,
   FloorKind,
@@ -2350,8 +2359,42 @@ export function autoRouteUnwiredCables(project: ProjectData): {
 }
 
 export const DEFAULT_INSTALLATION_ALLOWANCE_PCT = 10;
+export const MIN_WIRE_ALLOWANCE_PCT = 0;
+export const MAX_WIRE_ALLOWANCE_PCT = 50;
 export const WIRE_TERMINATION_DEVICE_M = 0.15;
 export const WIRE_TERMINATION_DB_M = 0.3;
+
+export function clampWireAllowancePct(
+  value: unknown,
+  fallback: number = DEFAULT_INSTALLATION_ALLOWANCE_PCT
+): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim() !== ''
+        ? Number(value)
+        : NaN;
+  if (!Number.isFinite(parsed)) {
+    return Math.max(MIN_WIRE_ALLOWANCE_PCT, Math.min(MAX_WIRE_ALLOWANCE_PCT, fallback));
+  }
+  return Math.max(
+    MIN_WIRE_ALLOWANCE_PCT,
+    Math.min(MAX_WIRE_ALLOWANCE_PCT, Number(parsed.toFixed(2)))
+  );
+}
+
+export function resolveProjectWireAllowancePct(
+  project: Pick<ProjectData, 'wireAllowancePct'> | null | undefined,
+  explicitOverridePct?: number
+): number {
+  if (typeof explicitOverridePct === 'number' && Number.isFinite(explicitOverridePct)) {
+    return clampWireAllowancePct(explicitOverridePct);
+  }
+  if (typeof project?.wireAllowancePct === 'number' && Number.isFinite(project.wireAllowancePct)) {
+    return clampWireAllowancePct(project.wireAllowancePct);
+  }
+  return DEFAULT_INSTALLATION_ALLOWANCE_PCT;
+}
 
 export interface WireLengthBreakdown {
   /** Calibrated horizontal routed length along XY waypoints in meters. */
@@ -3833,11 +3876,20 @@ export type BoqPriceSource = 'catalogue' | 'project' | 'override' | 'missing';
 export interface ReconciledBoqRow {
   kind: 'component' | 'cable' | 'manual';
   productCategory: string;
+  /** Canonical BOQ row key (matches buildPointBoqKey for component rows, or addedBoqRows id for manual rows) */
+  boqKey?: string;
+  itemType?: ElectricalItemType | 'custom';
+  libraryItemId?: string;
+  productId?: string;
+  manufacturerId?: string | null;
   manufacturer: string;
   brand: string;
   productName: string;
   model: string;
   specification: string;
+  variantId?: string | null;
+  variantSku?: string;
+  variantLabel?: string;
   ratedLoadW: number;
   totalLoadW: number;
   circuits: string;
@@ -3854,6 +3906,21 @@ export interface ReconciledBoqRow {
   total: number | null;
   priceCapturedAt?: string;
   notes: string;
+  linkedPointIds?: string[];
+  hasManualOverride?: boolean;
+  quantityDelta?: number;
+  wattageDelta?: number;
+  /** Raw live design values before summaryOverrides (component rows only) */
+  liveSnapshot?: {
+    productName: string;
+    category: string;
+    quantity: number;
+    unitPrice: number;
+    totalWattage: number;
+    estimatedCost: number;
+    manufacturerId?: string | null;
+    manufacturer?: string;
+  };
 }
 
 export interface ReconciledBoqCategorySubtotal {
@@ -3892,11 +3959,143 @@ export interface ReconciledBoqResult {
   totalComponentQty: number;
   totalCableLengthM: number;
   totalLoadWatts: number;
+  /** Exact subtotal/GST/grand total for Smart BOQ items (component + manual rows) */
+  itemsSubtotalConfigured: number;
+  itemsGstConfigured: number;
+  itemsGrandTotalConfigured: number;
+  /** Exact subtotal/GST/grand total for priced cable schedule rows (0 when cables are unpriced) */
+  cableSubtotalConfigured: number;
+  cableGstConfigured: number;
+  cableGrandTotalConfigured: number;
   subtotalConfigured: number;
   totalGstConfigured: number;
   grandTotalConfigured: number;
   unpricedRowCount: number;
   overrideRowCount: number;
+}
+
+export interface EffectiveSmartBoqRow extends BoqRow {
+  key: string;
+  unitPrice: number;
+  priceSource: BoqPriceSource;
+  gstAmount: number | null;
+  totalWithGst: number;
+  isCustom: boolean;
+  hasManualOverride: boolean;
+  quantityDelta: number;
+  wattageDelta: number;
+  live?: BoqRow;
+}
+
+export interface EffectiveSmartBoqTotals {
+  totalPoints: number;
+  totalWatts: number;
+  totalKw: number;
+  estimatedAmps: number;
+  subtotalInr: number;
+  configuredGstInr: number;
+  grandTotalInr: number;
+  cableSubtotalInr: number;
+  cableGstInr: number;
+  consolidatedSubtotalInr: number;
+  consolidatedGstInr: number;
+  consolidatedGrandTotalInr: number;
+}
+
+export interface EffectiveSmartBoqResult {
+  rows: EffectiveSmartBoqRow[];
+  totals: EffectiveSmartBoqTotals;
+  reconciledBoq: ReconciledBoqResult;
+  wireConsumption: WireConsumptionSummary;
+  wireAllowancePct: number;
+}
+
+export interface EffectiveBoqSnapshotRow {
+  key: string;
+  kind: 'component' | 'manual';
+  productName: string;
+  category: string;
+  manufacturer: string;
+  manufacturerId?: string | null;
+  brand?: string;
+  modelNumber?: string;
+  specification?: string;
+  unit: string;
+  quantity: number;
+  unitPrice: number;
+  totalWattage: number;
+  estimatedCost: number;
+  gstPercent: number | null;
+  gstAmount: number | null;
+  totalWithGst: number;
+  priceSource: BoqPriceSource;
+  isCustom: boolean;
+  hasManualOverride: boolean;
+}
+
+export interface EffectiveBoqSnapshot {
+  projectName: string;
+  projectRefCode: string;
+  wireAllowancePct: number;
+  rows: EffectiveBoqSnapshotRow[];
+  cableRows: Array<{
+    productName: string;
+    category: string;
+    manufacturer: string;
+    cableSize: string;
+    unit: string;
+    quantity: number;
+    unitPrice: number | null;
+    subtotal: number | null;
+    gstPercent: number | null;
+    gstAmount: number | null;
+    total: number | null;
+  }>;
+  wireConsumption: WireConsumptionSummary;
+  totals: EffectiveSmartBoqTotals;
+}
+
+function isPlainItemTypeBoqPoint(
+  pt: Pick<ElectricalPoint, 'productId' | 'libraryItemId' | 'manufacturerId' | 'manufacturer' | 'variantSku'>
+): boolean {
+  return (
+    !pt.productId &&
+    !pt.libraryItemId &&
+    !pt.manufacturerId &&
+    !(pt.manufacturer && pt.manufacturer.trim()) &&
+    !pt.variantSku
+  );
+}
+
+function isBoqKeyDeleted(
+  boqRowKey: string,
+  pt: Pick<
+    ElectricalPoint,
+    'itemType' | 'productId' | 'libraryItemId' | 'manufacturerId' | 'manufacturer' | 'variantSku'
+  >,
+  deletedKeys: Set<string>
+): boolean {
+  if (deletedKeys.has(boqRowKey)) return true;
+  if (isPlainItemTypeBoqPoint(pt) && deletedKeys.has(pt.itemType)) return true;
+  return false;
+}
+
+function findBoqRowOverride(
+  boqRowKey: string,
+  pt: Pick<
+    ElectricalPoint,
+    'itemType' | 'productId' | 'libraryItemId' | 'manufacturerId' | 'manufacturer' | 'variantSku'
+  >,
+  boqEdits?: Record<string, BoqRowOverride>
+): BoqRowOverride | undefined {
+  if (!boqEdits) return undefined;
+  if (Object.prototype.hasOwnProperty.call(boqEdits, boqRowKey)) {
+    return boqEdits[boqRowKey];
+  }
+  if (isPlainItemTypeBoqPoint(pt) && Object.prototype.hasOwnProperty.call(boqEdits, pt.itemType)) {
+    return boqEdits[pt.itemType];
+  }
+  return undefined;
 }
 
 function resolveBoqPointRate(
@@ -3918,7 +4117,11 @@ function resolveBoqPointRate(
       note: 'BOQ Price/Unit override',
     };
   }
-  if (typeof pt.manualPriceOverride === 'number' && Number.isFinite(pt.manualPriceOverride) && pt.manualPriceOverride >= 0) {
+  if (
+    typeof pt.manualPriceOverride === 'number' &&
+    Number.isFinite(pt.manualPriceOverride) &&
+    pt.manualPriceOverride >= 0
+  ) {
     return {
       price: Number(pt.manualPriceOverride.toFixed(2)),
       source: 'override',
@@ -3954,10 +4157,25 @@ function buildBoqRowsForSubset(
   points: ElectricalPoint[],
   wires: ElectricalWire[],
   project: ProjectData,
-  allowancePct: number
+  allowancePct: number,
+  applyProjectDeltas: boolean = true
 ): ReconciledBoqRow[] {
-  const grouped = new Map<string, ReconciledBoqRow & { circuitSet: Set<string> }>();
-  const boqEdits = project.summaryOverrides?.boqEdits;
+  const overrides = project.summaryOverrides ?? {};
+  const deletedKeys = new Set(overrides.deletedBoqKeys ?? []);
+  const boqEdits = overrides.boqEdits;
+
+  interface ComponentGroupAcc {
+    boqKey: string;
+    representativePt: ElectricalPoint;
+    liveQty: number;
+    liveTotalWattage: number;
+    liveEstimatedCost: number;
+    gstPercent: number | null;
+    circuitSet: Set<string>;
+    linkedPointIds: string[];
+  }
+
+  const grouped = new Map<string, ComponentGroupAcc>();
 
   points.forEach((pt) => {
     const effectivePtCost =
@@ -3967,111 +4185,228 @@ function buildBoqRowsForSubset(
         ? pt.manualPriceOverride
         : pt.unitCost;
     const boqRowKey = buildPointBoqKey(pt, Number(effectivePtCost.toFixed(2)));
-    const boqEdit = boqEdits?.[boqRowKey] ?? boqEdits?.[pt.itemType];
-    const { price, source, note } = resolveBoqPointRate(pt, boqEdit?.unitPrice);
-    const catMeta = CATALOG_MAP[pt.itemType];
-    const libItem = pt.libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[pt.libraryItemId] : undefined;
-    const category =
-      boqEdit?.category?.trim() ||
-      pt.libraryCategory ||
-      (libItem ? libItem.category : catMeta ? catMeta.boqCategory : pt.category);
-    const manufacturer =
-      boqEdit?.manufacturer?.trim() || pt.manufacturer?.trim() || GENERIC_COMPANY_LABEL;
-    const brand =
-      pt.brand?.trim() ||
-      (manufacturer !== GENERIC_COMPANY_LABEL ? manufacturer : GENERIC_COMPANY_LABEL);
-    const productName =
-      boqEdit?.productName?.trim() ||
-      (pt.productId
-        ? pt.name
-        : pt.librarySubcategory || (libItem ? libItem.name : catMeta?.productName ?? pt.name));
-    const model = boqEdit?.modelNumber?.trim() || pt.modelNumber?.trim() || 'Not specified';
-    const spec = boqEdit?.specification?.trim() || resolveBoqPointSpec(pt);
-    const unit = pt.unit?.trim() || libItem?.unit || 'Nos';
-    const mrp =
-      typeof pt.mrp === 'number' && Number.isFinite(pt.mrp) && pt.mrp > 0
-        ? Number(pt.mrp.toFixed(2))
-        : null;
-    const discountPercent =
-      typeof pt.discountPercent === 'number' &&
-      Number.isFinite(pt.discountPercent) &&
-      pt.discountPercent >= 0
-        ? Number(pt.discountPercent.toFixed(2))
-        : mrp !== null && price !== null && mrp > price
-          ? Number((((mrp - price) / mrp) * 100).toFixed(2))
-          : null;
-    const gstPct =
-      typeof pt.gstPercent === 'number' && Number.isFinite(pt.gstPercent) && pt.gstPercent >= 0
-        ? pt.gstPercent
-        : null;
+
+    if (isBoqKeyDeleted(boqRowKey, pt, deletedKeys)) {
+      return;
+    }
+
     const circuitLabel =
       pt.itemType === 'distribution_board' || pt.itemType === 'earthing_point'
         ? 'Main Distribution / PE'
         : pt.circuit || 'Unassigned';
+    const ptGst =
+      typeof pt.gstPercent === 'number' && Number.isFinite(pt.gstPercent) && pt.gstPercent >= 0
+        ? pt.gstPercent
+        : null;
 
-    const key = [
-      category,
-      pt.manufacturerId || manufacturer,
-      model,
-      productName,
-      pt.variantSku || '',
-      unit,
-      pt.wattage,
-      price ?? 'NA',
-      discountPercent ?? 'NA',
-      source,
-      gstPct ?? 'NA',
-    ].join('||');
-
-    const existing = grouped.get(key);
+    const existing = grouped.get(boqRowKey);
     if (existing) {
-      existing.quantity += 1;
-      existing.totalLoadW += pt.wattage;
+      existing.liveQty += 1;
+      existing.liveTotalWattage += pt.wattage;
+      existing.liveEstimatedCost = Number((existing.liveEstimatedCost + effectivePtCost).toFixed(2));
       existing.circuitSet.add(circuitLabel);
-      existing.circuits = Array.from(existing.circuitSet).join(', ');
-      if (existing.unitPrice !== null) {
-        const sub = Number((existing.unitPrice * existing.quantity).toFixed(2));
-        existing.subtotal = sub;
-        existing.gstAmount =
-          existing.gstPercent !== null ? Number(((sub * existing.gstPercent) / 100).toFixed(2)) : null;
-        existing.total = Number((sub + (existing.gstAmount ?? 0)).toFixed(2));
+      existing.linkedPointIds.push(pt.id);
+      if (existing.gstPercent === null && ptGst !== null) {
+        existing.gstPercent = ptGst;
       }
     } else {
-      const sub = price !== null ? Number(price.toFixed(2)) : null;
-      const gstAmt = sub !== null && gstPct !== null ? Number(((sub * gstPct) / 100).toFixed(2)) : null;
-      const total = sub !== null ? Number((sub + (gstAmt ?? 0)).toFixed(2)) : null;
-      const circuitSet = new Set<string>([circuitLabel]);
-      grouped.set(key, {
-        kind: 'component',
+      grouped.set(boqRowKey, {
+        boqKey: boqRowKey,
+        representativePt: pt,
+        liveQty: 1,
+        liveTotalWattage: pt.wattage,
+        liveEstimatedCost: Number(effectivePtCost.toFixed(2)),
+        gstPercent: ptGst,
+        circuitSet: new Set<string>([circuitLabel]),
+        linkedPointIds: [pt.id],
+      });
+    }
+  });
+
+  const catalogOrder: Array<ElectricalItemType | 'custom'> = ELECTRICAL_CATALOG.map(
+    (c) => c.itemType
+  );
+
+  const componentRows: ReconciledBoqRow[] = Array.from(grouped.values())
+    .sort(
+      (a, b) =>
+        catalogOrder.indexOf(a.representativePt.itemType) -
+        catalogOrder.indexOf(b.representativePt.itemType)
+    )
+    .map((grp) => {
+      const pt = grp.representativePt;
+      const boqEdit = findBoqRowOverride(grp.boqKey, pt, boqEdits);
+      const catMeta = CATALOG_MAP[pt.itemType];
+      const libItem = pt.libraryItemId ? ELECTRICAL_LIBRARY_BY_ID[pt.libraryItemId] : undefined;
+
+      const liveUnitPrice =
+        grp.liveQty > 0 ? Number((grp.liveEstimatedCost / grp.liveQty).toFixed(2)) : 0;
+      const quantityDelta =
+        applyProjectDeltas &&
+        typeof boqEdit?.quantityDelta === 'number' &&
+        Number.isFinite(boqEdit.quantityDelta)
+          ? boqEdit.quantityDelta
+          : 0;
+      const wattageDelta =
+        applyProjectDeltas &&
+        typeof boqEdit?.wattageDelta === 'number' &&
+        Number.isFinite(boqEdit.wattageDelta)
+          ? boqEdit.wattageDelta
+          : 0;
+
+      const effectiveQty = Math.max(0, grp.liveQty + quantityDelta);
+      const effectiveTotalLoadW = Math.max(0, grp.liveTotalWattage + wattageDelta);
+      const ratedLoadW =
+        grp.liveQty > 0 ? Math.round(grp.liveTotalWattage / grp.liveQty) : pt.wattage;
+
+      let price: number | null;
+      let source: BoqPriceSource;
+      let note: string;
+
+      if (
+        typeof boqEdit?.unitPrice === 'number' &&
+        Number.isFinite(boqEdit.unitPrice) &&
+        boqEdit.unitPrice >= 0
+      ) {
+        price = Number(boqEdit.unitPrice.toFixed(2));
+        source = 'override';
+        note = 'BOQ Price/Unit override';
+      } else if (
+        applyProjectDeltas &&
+        typeof boqEdit?.costDelta === 'number' &&
+        Number.isFinite(boqEdit.costDelta)
+      ) {
+        price =
+          effectiveQty > 0
+            ? Number((Math.max(0, grp.liveEstimatedCost + boqEdit.costDelta) / effectiveQty).toFixed(2))
+            : liveUnitPrice;
+        source = 'override';
+        note = 'BOQ cost override';
+      } else {
+        const rateInfo = resolveBoqPointRate(pt);
+        price = rateInfo.price;
+        source = rateInfo.source;
+        note = rateInfo.note;
+      }
+
+      const defaultCategory =
+        pt.libraryCategory || (libItem ? libItem.category : catMeta ? catMeta.boqCategory : pt.category);
+      const defaultProductName = pt.productId
+        ? pt.name
+        : pt.librarySubcategory || (libItem ? libItem.name : catMeta?.productName ?? pt.name);
+      const defaultManufacturer = pt.manufacturer?.trim() || GENERIC_COMPANY_LABEL;
+
+      const category =
+        boqEdit?.category !== undefined && boqEdit.category.trim() !== ''
+          ? boqEdit.category
+          : boqEdit?.category !== undefined
+            ? boqEdit.category
+            : defaultCategory;
+      const productName = boqEdit?.productName !== undefined ? boqEdit.productName : defaultProductName;
+      const manufacturerId =
+        boqEdit?.manufacturerId !== undefined ? boqEdit.manufacturerId : pt.manufacturerId;
+      const manufacturer =
+        boqEdit?.manufacturer !== undefined
+          ? boqEdit.manufacturer.trim() || GENERIC_COMPANY_LABEL
+          : defaultManufacturer;
+      const brand =
+        pt.brand?.trim() ||
+        (manufacturer !== GENERIC_COMPANY_LABEL ? manufacturer : GENERIC_COMPANY_LABEL);
+      const model = boqEdit?.modelNumber?.trim() || pt.modelNumber?.trim() || 'Not specified';
+      const spec = boqEdit?.specification?.trim() || resolveBoqPointSpec(pt);
+      const unit = pt.unit?.trim() || libItem?.unit || 'Nos';
+
+      const rawMrp = boqEdit?.mrp !== undefined ? boqEdit.mrp : pt.mrp;
+      const mrp =
+        typeof rawMrp === 'number' && Number.isFinite(rawMrp) && rawMrp > 0
+          ? Number(rawMrp.toFixed(2))
+          : null;
+      const rawDiscount =
+        boqEdit?.discountPercent !== undefined ? boqEdit.discountPercent : pt.discountPercent;
+      const discountPercent =
+        typeof rawDiscount === 'number' && Number.isFinite(rawDiscount) && rawDiscount >= 0
+          ? Number(rawDiscount.toFixed(2))
+          : mrp !== null && price !== null && mrp > price
+            ? Number((((mrp - price) / mrp) * 100).toFixed(2))
+            : null;
+      const rawGst = boqEdit?.gstPercent !== undefined ? boqEdit.gstPercent : grp.gstPercent;
+      const gstPct =
+        typeof rawGst === 'number' && Number.isFinite(rawGst) && rawGst >= 0 ? rawGst : null;
+
+      const subtotal = price !== null ? Number((effectiveQty * price).toFixed(2)) : null;
+      const gstAmt =
+        subtotal !== null && gstPct !== null
+          ? Number(((subtotal * gstPct) / 100).toFixed(2))
+          : null;
+      const total = subtotal !== null ? Number((subtotal + (gstAmt ?? 0)).toFixed(2)) : null;
+
+      const noteParts: string[] = [
+        discountPercent !== null && discountPercent > 0
+          ? `${note} (${discountPercent}% off MRP)`
+          : note,
+      ];
+      if (quantityDelta !== 0) {
+        noteParts.push(
+          `Qty override (${grp.liveQty} ${quantityDelta > 0 ? '+' : ''}${quantityDelta} = ${effectiveQty})`
+        );
+      }
+
+      return {
+        kind: 'component' as const,
+        boqKey: grp.boqKey,
+        itemType: pt.itemType,
+        ...(pt.libraryItemId ? { libraryItemId: pt.libraryItemId } : {}),
+        ...(boqEdit?.productId ?? pt.productId ? { productId: boqEdit?.productId ?? pt.productId } : {}),
+        ...(manufacturerId !== undefined ? { manufacturerId } : {}),
         productCategory: category,
         manufacturer,
         brand,
         productName,
         model,
         specification: spec,
-        ratedLoadW: pt.wattage,
-        totalLoadW: pt.wattage,
-        circuits: circuitLabel,
+        ...(boqEdit?.variantId !== undefined
+          ? { variantId: boqEdit.variantId }
+          : pt.variantId !== undefined
+            ? { variantId: pt.variantId }
+            : {}),
+        ...(boqEdit?.variantSku ?? pt.variantSku
+          ? { variantSku: boqEdit?.variantSku ?? pt.variantSku }
+          : {}),
+        ...(boqEdit?.variantLabel ?? pt.variantLabel
+          ? { variantLabel: boqEdit?.variantLabel ?? pt.variantLabel }
+          : {}),
+        ratedLoadW,
+        totalLoadW: effectiveTotalLoadW,
+        circuits: Array.from(grp.circuitSet).join(', '),
         cableSize: '—',
         unit,
-        quantity: 1,
+        quantity: effectiveQty,
         mrp,
         discountPercent,
         unitPrice: price,
         priceSource: source,
         gstPercent: gstPct,
-        subtotal: sub,
+        subtotal,
         gstAmount: gstAmt,
         total,
-        priceCapturedAt: pt.priceCapturedAt,
-        notes:
-          discountPercent !== null && discountPercent > 0
-            ? `${note} (${discountPercent}% off MRP)`
-            : note,
-        circuitSet,
-      });
-    }
-  });
+        priceCapturedAt: boqEdit?.priceCapturedAt ?? pt.priceCapturedAt,
+        notes: noteParts.join(' · '),
+        linkedPointIds: grp.linkedPointIds,
+        hasManualOverride: Boolean(boqEdit),
+        quantityDelta,
+        wattageDelta,
+        liveSnapshot: {
+          productName: defaultProductName,
+          category: defaultCategory,
+          quantity: grp.liveQty,
+          unitPrice: liveUnitPrice,
+          totalWattage: grp.liveTotalWattage,
+          estimatedCost: grp.liveEstimatedCost,
+          manufacturerId: pt.manufacturerId,
+          manufacturer: pt.manufacturer,
+        },
+      };
+    });
 
   // Group routed cables strictly from actual computed wire lengths (> 0m only when valid routes exist)
   const wireGroups = new Map<
@@ -4182,15 +4517,19 @@ function buildBoqRowsForSubset(
     }
   });
 
-  const rows: ReconciledBoqRow[] = Array.from(grouped.values()).map(({ circuitSet: _cs, ...rest }) => rest);
+  const rows: ReconciledBoqRow[] = [...componentRows];
 
   wireGroups.forEach((wg) => {
     const rawM = Number(wg.rawLengthM.toFixed(2));
     const qtyM = Number((rawM * (1 + allowancePct / 100)).toFixed(2));
     const sub = wg.unitPrice !== null ? Number((wg.unitPrice * qtyM).toFixed(2)) : null;
-    const gstAmt = sub !== null && wg.gstPercent !== null ? Number(((sub * wg.gstPercent) / 100).toFixed(2)) : null;
+    const gstAmt =
+      sub !== null && wg.gstPercent !== null
+        ? Number(((sub * wg.gstPercent) / 100).toFixed(2))
+        : null;
     const total = sub !== null ? Number((sub + (gstAmt ?? 0)).toFixed(2)) : null;
-    const priceSource: BoqPriceSource = wg.unitPrice !== null ? (wg.manufacturer !== 'Not specified' ? 'catalogue' : 'project') : 'missing';
+    const priceSource: BoqPriceSource =
+      wg.unitPrice !== null ? (wg.manufacturer !== 'Not specified' ? 'catalogue' : 'project') : 'missing';
 
     rows.push({
       kind: 'cable',
@@ -4228,10 +4567,11 @@ function buildBoqRowsForSubset(
 }
 
 /**
- * Single authoritative BOQ reconciliation engine shared by Excel BOQ Export (all sheets)
- * and PDF Summary & BOQ Sheet (S-01).
- * Guarantees 100% reconciliation of quantities, loads, cable lengths, unit rates, GST,
- * floor-wise subtotals, and consolidated grand totals — never inventing missing prices.
+ * Single authoritative BOQ reconciliation engine shared by Smart BOQ UI,
+ * Contractor Quotation Snapshots, Excel BOQ Export (all sheets), and PDF Summary & BOQ Sheet (S-01).
+ * Guarantees 100% reconciliation of quantities, manual overrides (quantityDelta, wattageDelta,
+ * deletedBoqKeys, addedBoqRows, rate/label/category/manufacturer overrides), loads, cable lengths,
+ * GST, floor-wise subtotals, and consolidated grand totals — never inventing missing prices.
  */
 export function computeReconciledBoq(
   project: ProjectData,
@@ -4242,19 +4582,21 @@ export function computeReconciledBoq(
   const floorNums = new Set(floors.map((f) => f.floor));
   const wires = project.wires ?? [];
 
-  const rows = buildBoqRowsForSubset(project.points, wires, project, allowancePercent);
+  const rows = buildBoqRowsForSubset(project.points, wires, project, allowancePercent, true);
 
   // Include explicit user-added custom / central-catalogue BOQ rows from Project Summary if present
-  (project.summaryOverrides?.addedBoqRows ?? []).forEach((row) => {
+  (project.summaryOverrides?.addedBoqRows ?? []).forEach((row, idx) => {
+    const qty = Math.max(0, Number(row.quantity) || 0);
+    const totalLoadW = Math.max(0, Number(row.totalWattage) || 0);
     const unitRate =
       typeof row.unitPrice === 'number' && Number.isFinite(row.unitPrice) && row.unitPrice >= 0
         ? Number(row.unitPrice.toFixed(2))
-        : row.quantity > 0 && row.estimatedCost > 0
-          ? Number((row.estimatedCost / row.quantity).toFixed(2))
+        : qty > 0 && row.estimatedCost > 0
+          ? Number((row.estimatedCost / qty).toFixed(2))
           : null;
     const computedCost =
       unitRate !== null
-        ? Number((row.quantity * unitRate).toFixed(2))
+        ? Number((qty * unitRate).toFixed(2))
         : row.estimatedCost > 0
           ? Number(row.estimatedCost.toFixed(2))
           : null;
@@ -4281,8 +4623,14 @@ export function computeReconciledBoq(
           ? Number((((mrp - unitRate) / mrp) * 100).toFixed(2))
           : null;
 
+    const rowKey = row.id ?? `custom-boq-${idx}`;
     rows.push({
       kind: 'manual',
+      boqKey: rowKey,
+      itemType: row.itemType,
+      ...(row.libraryItemId ? { libraryItemId: row.libraryItemId } : {}),
+      ...(row.productId ? { productId: row.productId } : {}),
+      ...(row.manufacturerId !== undefined ? { manufacturerId: row.manufacturerId } : {}),
       productCategory: row.category || 'Custom',
       manufacturer: row.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
       brand: row.brand?.trim() || row.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
@@ -4290,13 +4638,16 @@ export function computeReconciledBoq(
       model: row.modelNumber?.trim() || 'Not specified',
       specification:
         row.specification?.trim() ||
-        (row.totalWattage > 0 ? `${row.totalWattage}W total` : 'User-added BOQ row'),
-      ratedLoadW: row.quantity > 0 ? Math.round(row.totalWattage / row.quantity) : 0,
-      totalLoadW: row.totalWattage,
+        (totalLoadW > 0 ? `${totalLoadW}W total` : 'User-added BOQ row'),
+      ...(row.variantId !== undefined ? { variantId: row.variantId } : {}),
+      ...(row.variantSku ? { variantSku: row.variantSku } : {}),
+      ...(row.variantLabel ? { variantLabel: row.variantLabel } : {}),
+      ratedLoadW: qty > 0 ? Math.round(totalLoadW / qty) : 0,
+      totalLoadW,
       circuits: 'Manual',
       cableSize: '—',
       unit: row.unit?.trim() || 'Nos',
-      quantity: row.quantity,
+      quantity: qty,
       mrp,
       discountPercent,
       unitPrice: unitRate,
@@ -4312,6 +4663,9 @@ export function computeReconciledBoq(
           ? `Central catalogue BOQ item (${discountPercent}% off MRP)`
           : 'Central catalogue BOQ item'
         : 'Manual override row',
+      hasManualOverride: true,
+      quantityDelta: 0,
+      wattageDelta: 0,
     });
   });
 
@@ -4350,13 +4704,20 @@ export function computeReconciledBoq(
     flWires: ElectricalWire[],
     isOrphaned?: boolean
   ): ReconciledFloorBoq => {
-    const flRows = buildBoqRowsForSubset(pts, flWires, project, allowancePercent);
+    // Floor subsets honor deletedBoqKeys and rate/label overrides without duplicating project-wide quantityDelta across floors
+    const flRows = buildBoqRowsForSubset(pts, flWires, project, allowancePercent, false);
     let sub = 0;
     let gst = 0;
     let grand = 0;
     let unpriced = 0;
     let cableM = 0;
+    let compQty = 0;
+    let loadW = 0;
     flRows.forEach((r) => {
+      if (r.kind === 'component') {
+        compQty += r.quantity;
+        loadW += r.totalLoadW;
+      }
       if (r.kind === 'cable') cableM += r.quantity;
       if (r.subtotal !== null && r.total !== null) {
         sub += r.subtotal;
@@ -4372,9 +4733,9 @@ export function computeReconciledBoq(
       elevationM,
       isOrphaned,
       rows: flRows,
-      componentQty: pts.length,
+      componentQty: compQty,
       cableLengthM: Number(cableM.toFixed(2)),
-      loadWatts: pts.reduce((s, p) => s + p.wattage, 0),
+      loadWatts: loadW,
       subtotalConfigured: Number(sub.toFixed(2)),
       gstConfigured: Number(gst.toFixed(2)),
       grandTotalConfigured: Number(grand.toFixed(2)),
@@ -4399,9 +4760,12 @@ export function computeReconciledBoq(
       ? summarizeSubset(-999, 'Unconfigured Floor (Error)', 0, orphanPts, orphanWires, true)
       : null;
 
-  let subtotalConfigured = 0;
-  let totalGstConfigured = 0;
-  let grandTotalConfigured = 0;
+  let itemsSubtotalConfigured = 0;
+  let itemsGstConfigured = 0;
+  let itemsGrandTotalConfigured = 0;
+  let cableSubtotalConfigured = 0;
+  let cableGstConfigured = 0;
+  let cableGrandTotalConfigured = 0;
   let unpricedRowCount = 0;
   let overrideRowCount = 0;
   let totalComponentQty = 0;
@@ -4409,18 +4773,37 @@ export function computeReconciledBoq(
   let totalLoadWatts = 0;
 
   rows.forEach((r) => {
-    if (r.kind === 'component') totalComponentQty += r.quantity;
-    if (r.kind === 'cable') totalCableLengthM += r.quantity;
+    if (r.kind === 'component' || r.kind === 'manual') {
+      totalComponentQty += r.quantity;
+    }
+    if (r.kind === 'cable') {
+      totalCableLengthM += r.quantity;
+    }
     totalLoadWatts += r.totalLoadW;
-    if (r.priceSource === 'override') overrideRowCount += 1;
+    if (r.priceSource === 'override' || r.hasManualOverride) {
+      overrideRowCount += 1;
+    }
     if (r.subtotal !== null && r.total !== null) {
-      subtotalConfigured += r.subtotal;
-      totalGstConfigured += r.gstAmount ?? 0;
-      grandTotalConfigured += r.total;
+      if (r.kind === 'cable') {
+        cableSubtotalConfigured += r.subtotal;
+        cableGstConfigured += r.gstAmount ?? 0;
+        cableGrandTotalConfigured += r.total;
+      } else {
+        itemsSubtotalConfigured += r.subtotal;
+        itemsGstConfigured += r.gstAmount ?? 0;
+        itemsGrandTotalConfigured += r.total;
+      }
     } else {
       unpricedRowCount += 1;
     }
   });
+
+  const roundedItemsSub = Number(itemsSubtotalConfigured.toFixed(2));
+  const roundedItemsGst = Number(itemsGstConfigured.toFixed(2));
+  const roundedItemsGrand = Number(itemsGrandTotalConfigured.toFixed(2));
+  const roundedCableSub = Number(cableSubtotalConfigured.toFixed(2));
+  const roundedCableGst = Number(cableGstConfigured.toFixed(2));
+  const roundedCableGrand = Number(cableGrandTotalConfigured.toFixed(2));
 
   return {
     allowancePercent,
@@ -4431,11 +4814,193 @@ export function computeReconciledBoq(
     totalComponentQty,
     totalCableLengthM: Number(totalCableLengthM.toFixed(2)),
     totalLoadWatts,
-    subtotalConfigured: Number(subtotalConfigured.toFixed(2)),
-    totalGstConfigured: Number(totalGstConfigured.toFixed(2)),
-    grandTotalConfigured: Number(grandTotalConfigured.toFixed(2)),
+    itemsSubtotalConfigured: roundedItemsSub,
+    itemsGstConfigured: roundedItemsGst,
+    itemsGrandTotalConfigured: roundedItemsGrand,
+    cableSubtotalConfigured: roundedCableSub,
+    cableGstConfigured: roundedCableGst,
+    cableGrandTotalConfigured: roundedCableGrand,
+    subtotalConfigured: Number((roundedItemsSub + roundedCableSub).toFixed(2)),
+    totalGstConfigured: Number((roundedItemsGst + roundedCableGst).toFixed(2)),
+    grandTotalConfigured: Number((roundedItemsGrand + roundedCableGrand).toFixed(2)),
     unpricedRowCount,
     overrideRowCount,
+  };
+}
+
+/**
+ * Single unified Smart BOQ projection built directly on top of computeReconciledBoq()
+ * and computeWireConsumptionSummary(). Used by ProjectSummaryPage.tsx and
+ * buildEffectiveBoqSnapshot() so displayed rows, totals, GST, exports, and
+ * contractor quotation snapshots always match identically.
+ */
+export function computeEffectiveSmartBoq(
+  project: ProjectData,
+  options?: { wireProcurementAllowancePct?: number }
+): EffectiveSmartBoqResult {
+  const wireAllowancePct = resolveProjectWireAllowancePct(
+    project,
+    options?.wireProcurementAllowancePct
+  );
+  const reconciledBoq = computeReconciledBoq(project);
+  const wireConsumption = computeWireConsumptionSummary(project, {
+    procurementAllowancePct: wireAllowancePct,
+  });
+
+  const itemRows: EffectiveSmartBoqRow[] = reconciledBoq.rows
+    .filter((r) => r.kind === 'component' || r.kind === 'manual')
+    .map((r, idx) => {
+      const key = r.boqKey ?? `${r.kind}-${idx}`;
+      const unitPrice = r.unitPrice ?? 0;
+      const estimatedCost = r.subtotal ?? 0;
+      const gstAmount = r.gstAmount ?? null;
+      const totalWithGst = r.total ?? estimatedCost;
+      const isCustom = r.kind === 'manual';
+      const displayManufacturer =
+        r.manufacturer && r.manufacturer !== GENERIC_COMPANY_LABEL ? r.manufacturer : undefined;
+      const live: BoqRow | undefined =
+        !isCustom && r.liveSnapshot
+          ? {
+              id: key,
+              itemType: r.itemType ?? 'custom',
+              productName: r.liveSnapshot.productName,
+              category: r.liveSnapshot.category,
+              quantity: r.liveSnapshot.quantity,
+              unit: r.unit,
+              unitPrice: r.liveSnapshot.unitPrice,
+              totalWattage: r.liveSnapshot.totalWattage,
+              estimatedCost: r.liveSnapshot.estimatedCost,
+              ...(r.linkedPointIds ? { linkedPointIds: r.linkedPointIds } : {}),
+              ...(r.libraryItemId ? { libraryItemId: r.libraryItemId } : {}),
+              ...(r.productId ? { productId: r.productId } : {}),
+              ...(r.liveSnapshot.manufacturerId !== undefined
+                ? { manufacturerId: r.liveSnapshot.manufacturerId }
+                : {}),
+              ...(r.liveSnapshot.manufacturer
+                ? { manufacturer: r.liveSnapshot.manufacturer }
+                : {}),
+            }
+          : undefined;
+
+      return {
+        id: key,
+        key,
+        itemType: r.itemType ?? 'custom',
+        ...(r.libraryItemId ? { libraryItemId: r.libraryItemId } : {}),
+        ...(r.productId ? { productId: r.productId } : {}),
+        ...(r.manufacturerId !== undefined ? { manufacturerId: r.manufacturerId } : {}),
+        ...(displayManufacturer ? { manufacturer: displayManufacturer } : {}),
+        ...(r.brand && r.brand !== GENERIC_COMPANY_LABEL ? { brand: r.brand } : {}),
+        ...(r.model && r.model !== 'Not specified' ? { modelNumber: r.model } : {}),
+        ...(r.specification ? { specification: r.specification } : {}),
+        ...(r.variantId !== undefined ? { variantId: r.variantId } : {}),
+        ...(r.variantSku ? { variantSku: r.variantSku } : {}),
+        ...(r.variantLabel ? { variantLabel: r.variantLabel } : {}),
+        ...(r.linkedPointIds ? { linkedPointIds: r.linkedPointIds } : {}),
+        productName: r.productName,
+        category: r.productCategory,
+        unit: r.unit,
+        quantity: r.quantity,
+        unitPrice,
+        mrp: r.mrp ?? null,
+        discountPercent: r.discountPercent ?? null,
+        gstPercent: r.gstPercent,
+        priceCapturedAt: r.priceCapturedAt,
+        totalWattage: r.totalLoadW,
+        estimatedCost,
+        priceSource: r.priceSource,
+        gstAmount,
+        totalWithGst,
+        isCustom,
+        hasManualOverride: Boolean(r.hasManualOverride),
+        quantityDelta: r.quantityDelta ?? 0,
+        wattageDelta: r.wattageDelta ?? 0,
+        ...(live ? { live } : {}),
+      };
+    });
+
+  const totalWatts = reconciledBoq.totalLoadWatts;
+  const totals: EffectiveSmartBoqTotals = {
+    totalPoints: reconciledBoq.totalComponentQty,
+    totalWatts,
+    totalKw: Number((totalWatts / 1000).toFixed(2)),
+    estimatedAmps: Number((totalWatts / 230).toFixed(1)),
+    subtotalInr: reconciledBoq.itemsSubtotalConfigured,
+    configuredGstInr: reconciledBoq.itemsGstConfigured,
+    grandTotalInr: reconciledBoq.itemsGrandTotalConfigured,
+    cableSubtotalInr: reconciledBoq.cableSubtotalConfigured,
+    cableGstInr: reconciledBoq.cableGstConfigured,
+    consolidatedSubtotalInr: reconciledBoq.subtotalConfigured,
+    consolidatedGstInr: reconciledBoq.totalGstConfigured,
+    consolidatedGrandTotalInr: reconciledBoq.grandTotalConfigured,
+  };
+
+  return {
+    rows: itemRows,
+    totals,
+    reconciledBoq,
+    wireConsumption,
+    wireAllowancePct,
+  };
+}
+
+/**
+ * Builds an immutable, JSON-serializable BOQ & Wire Consumption snapshot directly
+ * from computeEffectiveSmartBoq() for Contractor Quotation persistence.
+ * Guarantees zero recalculation drift between the Smart BOQ screen and saved quotations.
+ */
+export function buildEffectiveBoqSnapshot(
+  project: ProjectData,
+  options?: { wireProcurementAllowancePct?: number }
+): EffectiveBoqSnapshot {
+  const smartBoq = computeEffectiveSmartBoq(project, options);
+  const rows: EffectiveBoqSnapshotRow[] = smartBoq.rows.map((row) => ({
+    key: row.key,
+    kind: row.isCustom ? 'manual' : 'component',
+    productName: row.productName,
+    category: row.category,
+    manufacturer: row.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
+    ...(row.manufacturerId !== undefined ? { manufacturerId: row.manufacturerId } : {}),
+    ...(row.brand ? { brand: row.brand } : {}),
+    ...(row.modelNumber ? { modelNumber: row.modelNumber } : {}),
+    ...(row.specification ? { specification: row.specification } : {}),
+    unit: row.unit || 'Nos',
+    quantity: row.quantity,
+    unitPrice: row.unitPrice,
+    totalWattage: row.totalWattage,
+    estimatedCost: row.estimatedCost,
+    gstPercent: row.gstPercent ?? null,
+    gstAmount: row.gstAmount,
+    totalWithGst: row.totalWithGst,
+    priceSource: row.priceSource,
+    isCustom: row.isCustom,
+    hasManualOverride: row.hasManualOverride,
+  }));
+
+  const cableRows = smartBoq.reconciledBoq.rows
+    .filter((r) => r.kind === 'cable')
+    .map((r) => ({
+      productName: r.productName,
+      category: r.productCategory,
+      manufacturer: r.manufacturer,
+      cableSize: r.cableSize,
+      unit: r.unit,
+      quantity: r.quantity,
+      unitPrice: r.unitPrice,
+      subtotal: r.subtotal,
+      gstPercent: r.gstPercent,
+      gstAmount: r.gstAmount,
+      total: r.total,
+    }));
+
+  return {
+    projectName: project.name,
+    projectRefCode: project.refCode,
+    wireAllowancePct: smartBoq.wireAllowancePct,
+    rows,
+    cableRows,
+    wireConsumption: smartBoq.wireConsumption,
+    totals: smartBoq.totals,
   };
 }
 
@@ -4487,14 +5052,9 @@ export function computeWireConsumptionSummary(
   project: ProjectData,
   options?: { procurementAllowancePct?: number }
 ): WireConsumptionSummary {
-  const allowancePct = Math.max(
-    0,
-    Math.min(
-      50,
-      Number.isFinite(options?.procurementAllowancePct)
-        ? (options!.procurementAllowancePct as number)
-        : DEFAULT_INSTALLATION_ALLOWANCE_PCT
-    )
+  const allowancePct = resolveProjectWireAllowancePct(
+    project,
+    options?.procurementAllowancePct
   );
 
   const rawWires = project.wires ?? [];

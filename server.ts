@@ -9,7 +9,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type, type Part } from '@google/genai';
-import { createClient } from '@supabase/supabase-js';
 import { generateValidatedProjectDxf } from './src/utils/dxfExporter';
 import type { ProjectData } from './src/types/design';
 import type { CatalogueCategory, ProductCatalogueItem } from './src/types/catalogue';
@@ -40,6 +39,10 @@ import {
   handleSuperAdminSetEmployeeRole,
   verifyStrictSupabaseAdminRequest,
 } from './src/server/adminEmployeeManagement';
+import {
+  verifyWorkspaceRequest,
+  type WorkspaceAuthVerifier,
+} from './src/server/workspaceAuth';
 
 const execFileAsync = promisify(execFile);
 
@@ -512,16 +515,12 @@ function applyAiDrawingCorsHeaders(req: Request, res: Response): void {
 
   if (!origin) return;
 
-  if (allowListRaw === '*') {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    return;
-  }
-
+  // Never emit wildcard Access-Control-Allow-Origin: * on authenticated endpoints.
   const allowedOrigins = new Set(
     allowListRaw
       .split(',')
       .map((s) => s.trim())
-      .filter(Boolean)
+      .filter((s) => Boolean(s) && s !== '*')
   );
   if (appUrlOrigin) allowedOrigins.add(appUrlOrigin);
 
@@ -1008,10 +1007,44 @@ function buildAnalysisPrompt(
     .join('\n');
 }
 
-export function createApp() {
+export interface CreateAppOptions {
+  /**
+   * Optional verifier override strictly for isolated unit tests of non-auth logic.
+   * Production always uses the authoritative fail-closed `verifyWorkspaceRequest`.
+   */
+  verifyWorkspaceAuth?: WorkspaceAuthVerifier;
+}
+
+export function createApp(options?: CreateAppOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '38mb' }));
+
+  const checkWorkspaceAuth: WorkspaceAuthVerifier =
+    options?.verifyWorkspaceAuth ?? verifyWorkspaceRequest;
+
+  async function requireApprovedWorkspace(req: Request, res: Response): Promise<boolean> {
+    const auth = await checkWorkspaceAuth(req, 'approved_employee');
+    if (!auth.ok) {
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code,
+        error: auth.error ?? 'Unauthorized.',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  async function verifyAdminRequest(req: Request): Promise<{ ok: boolean; status: number; code: string; error?: string }> {
+    const auth = await checkWorkspaceAuth(req, 'approved_admin');
+    return {
+      ok: auth.ok,
+      status: auth.status,
+      code: auth.code,
+      error: auth.error,
+    };
+  }
 
   app.use('/api/ai-drawing', (req: Request, res: Response, next) => {
     applyAiDrawingCorsHeaders(req, res);
@@ -1023,6 +1056,7 @@ export function createApp() {
   });
 
   app.get('/api/ai-drawing/status', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     const resolved = resolveAiDrawingProvider();
     const shouldVerify = req.query.verify === 'true' || req.query.verify === '1';
 
@@ -1064,6 +1098,7 @@ export function createApp() {
   });
 
   app.post('/api/ai-drawing/analyze', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     try {
       const body = req.body as Record<string, unknown> | undefined;
       if (!body || typeof body !== 'object') {
@@ -1390,7 +1425,8 @@ export function createApp() {
     next();
   });
 
-  app.get('/api/local-importer/capabilities', async (_req: Request, res: Response) => {
+  app.get('/api/local-importer/capabilities', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     try {
       const { stdout } = await execFileAsync('python3', [LOCAL_CONVERTER_SCRIPT, 'capabilities'], {
         timeout: 10_000,
@@ -1501,12 +1537,14 @@ export function createApp() {
     }
   }
 
-  app.post('/api/local-importer/inspect', (req: Request, res: Response) => {
-    void handleLocalImporterRequest('inspect', req, res);
+  app.post('/api/local-importer/inspect', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
+    await handleLocalImporterRequest('inspect', req, res);
   });
 
-  app.post('/api/local-importer/convert', (req: Request, res: Response) => {
-    void handleLocalImporterRequest('convert', req, res);
+  app.post('/api/local-importer/convert', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
+    await handleLocalImporterRequest('convert', req, res);
   });
 
   // Catch oversized JSON body errors cleanly as JSON instead of HTML stack trace
@@ -1562,7 +1600,8 @@ export function createApp() {
     return { project: p as ProjectData, activeFloor };
   }
 
-  app.get('/api/cad/capabilities', async (_req: Request, res: Response) => {
+  app.get('/api/cad/capabilities', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     const dwg = await resolveNativeDwgEngine();
     res.json({
       ok: true,
@@ -1576,7 +1615,8 @@ export function createApp() {
     });
   });
 
-  app.post('/api/cad/export-dxf', (req: Request, res: Response) => {
+  app.post('/api/cad/export-dxf', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     const parsed = validateIncomingProjectPayload(req.body);
     if (!parsed) {
       res.status(400).json({
@@ -1613,6 +1653,7 @@ export function createApp() {
   });
 
   app.post('/api/cad/export-dwg', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     const dwg = await resolveNativeDwgEngine();
     if (!dwg.ready || !dwg.binaryPath || !dwg.mode) {
       res.status(501).json({
@@ -1700,70 +1741,8 @@ export function createApp() {
   // --------------------------------------------------------------------------
   // CENTRAL ELECTRICAL PRODUCT CATALOGUE & RESUMABLE IMPORTER API
   // --------------------------------------------------------------------------
-  async function verifyAdminRequest(req: Request): Promise<{ ok: boolean; status: number; error?: string }> {
-    const sbUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-    const sbServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-    const sbAnonKey = (
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.VITE_SUPABASE_ANON_KEY ||
-      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-      ''
-    ).trim();
-
-    if (sbUrl && (sbServiceKey || sbAnonKey)) {
-      const authHeader = String(req.headers.authorization || '').trim();
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      if (!token) {
-        return { ok: false, status: 401, error: 'Authentication bearer token is required.' };
-      }
-      const useServiceKey = Boolean(sbServiceKey);
-      const sb = createClient(sbUrl, useServiceKey ? sbServiceKey : sbAnonKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-        ...(!useServiceKey
-          ? {
-              global: {
-                headers: {
-                  Authorization: `Bearer ${token}`,
-                },
-              },
-            }
-          : {}),
-      });
-      const { data: userData, error: userErr } = await sb.auth.getUser(token);
-      if (userErr || !userData?.user?.id) {
-        return { ok: false, status: 401, error: 'Invalid or expired authentication session.' };
-      }
-      const { data: profile, error: profErr } = await sb
-        .from('employee_profiles')
-        .select('role, account_status')
-        .eq('auth_user_id', userData.user.id)
-        .maybeSingle();
-
-      const role = typeof profile?.role === 'string' ? profile.role.trim().toUpperCase() : '';
-      if (
-        profErr ||
-        !profile ||
-        (role !== 'SUPER_ADMIN' && role !== 'ADMIN') ||
-        profile.account_status !== 'APPROVED'
-      ) {
-        return {
-          ok: false,
-          status: 403,
-          error: 'Forbidden: Approved administrator privileges are required.',
-        };
-      }
-      return { ok: true, status: 200 };
-    }
-
-    // Preview / non-Supabase local mode: require explicit admin intent header
-    const roleHeader = String(req.headers['x-bluespace-role'] || '').trim().toUpperCase();
-    if (roleHeader !== 'ADMIN' && roleHeader !== 'SUPER_ADMIN') {
-      return { ok: false, status: 403, error: 'Administrator privileges are required.' };
-    }
-    return { ok: true, status: 200 };
-  }
-
-  app.get('/api/catalogue/central', async (_req: Request, res: Response) => {
+  app.get('/api/catalogue/central', async (req: Request, res: Response) => {
+    if (!(await requireApprovedWorkspace(req, res))) return;
     try {
       const data = await getCentralCatalogueData();
       res.json({ ok: true, ...data });
@@ -1775,7 +1754,12 @@ export function createApp() {
     }
   });
 
-  app.get('/api/catalogue/diagnostics', async (_req: Request, res: Response) => {
+  app.get('/api/catalogue/diagnostics', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
+      return;
+    }
     try {
       const diagnostics = await getCatalogueSupabaseDiagnostics();
       res.status(200).json({ ok: true, diagnostics });
@@ -1787,14 +1771,19 @@ export function createApp() {
     }
   });
 
-  app.get('/api/catalogue/migration-status', (_req: Request, res: Response) => {
+  app.get('/api/catalogue/migration-status', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
+      return;
+    }
     res.status(200).json({ ok: true, migration: getCatalogueMigrationStatus() });
   });
 
   app.post('/api/catalogue/migrate-to-supabase', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     try {
@@ -1839,7 +1828,7 @@ export function createApp() {
   app.post('/api/catalogue/images/upload', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
@@ -1863,7 +1852,7 @@ export function createApp() {
   app.post('/api/catalogue/products', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     const body = req.body as Partial<ProductCatalogueItem>;
@@ -1928,7 +1917,7 @@ export function createApp() {
   app.delete('/api/catalogue/products/:id', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     try {
@@ -1945,7 +1934,7 @@ export function createApp() {
   app.post('/api/catalogue/manufacturers', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -1980,7 +1969,7 @@ export function createApp() {
   app.delete('/api/catalogue/manufacturers/:slug', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     try {
@@ -1994,7 +1983,12 @@ export function createApp() {
     }
   });
 
-  app.get('/api/catalogue/import/cauvery/status', async (_req: Request, res: Response) => {
+  app.get('/api/catalogue/import/cauvery/status', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
+      return;
+    }
     try {
       const status = await getCauveryImportStatus();
       res.json({
@@ -2013,7 +2007,7 @@ export function createApp() {
   app.post('/api/catalogue/import/cauvery/start', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     const resume = Boolean(req.body?.resume);
@@ -2027,7 +2021,7 @@ export function createApp() {
   app.post('/api/catalogue/import/cauvery/pause', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     requestPauseCauveryImport();
@@ -2038,7 +2032,12 @@ export function createApp() {
   // --------------------------------------------------------------------------
   // AUTOMATIC CLOUD PROJECT STORAGE PROVISIONING & STATUS API
   // --------------------------------------------------------------------------
-  app.get('/api/projects/cloud-status', async (_req: Request, res: Response) => {
+  app.get('/api/projects/cloud-status', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
+      return;
+    }
     try {
       const status = await getCloudProjectStorageStatus();
       res.status(200).json({ ok: true, status });
@@ -2053,7 +2052,7 @@ export function createApp() {
   app.post('/api/projects/provision', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({ ok: false, code: auth.code, error: auth.error });
       return;
     }
     try {

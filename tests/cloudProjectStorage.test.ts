@@ -10,10 +10,13 @@ import {
   getCloudProjectEnvDiagnostics,
 } from '../src/server/supabaseProjectProvisioner';
 import {
+  computeProjectContentHash,
   deleteProjectAttachment,
   duplicateCloudProject,
+  enqueuePendingSyncOp,
   flushPendingSyncQueue,
   getAttachmentSignedUrl,
+  hydrateProjectOverlayFromStorage,
   listCloudProjects,
   listProjectAttachments,
   listProjectVersions,
@@ -33,8 +36,23 @@ import {
   validateAttachmentInput,
   validateProjectStoragePath,
 } from '../src/services/cloudProjectStorage';
-import { STORAGE_KEY } from '../src/services/projectStorage';
+import { projectStorage, STORAGE_KEY } from '../src/services/projectStorage';
 import type { ProjectData } from '../src/types/design';
+import { computeProjectMetrics } from '../src/data/presets';
+import {
+  clampWireAllowancePct,
+  computeWireConsumptionSummary,
+  DEFAULT_INSTALLATION_ALLOWANCE_PCT,
+  resolveProjectWireAllowancePct,
+} from '../src/utils/buildingWiring';
+import { buildExcelBoqSheets } from '../src/utils/excelBoqExporter';
+import {
+  hasUnsavedLocalChanges,
+  materializeFallbackProjectForEdit,
+  mergeHydratedCloudProjects,
+  mergeProjectSyncMeta,
+  reconcileRemoteUpsert,
+} from '../src/utils/workspaceSync';
 
 // ============================================================================
 // IN-MEMORY RLS-ENFORCING SUPABASE CLIENT DOUBLE (POSTGREST + STORAGE + REALTIME)
@@ -769,3 +787,322 @@ test('Supabase Storage attachments validate file safety, upload, create signed U
   const listAfterDel = await listProjectAttachments(cloudId, opts);
   assert.equal(listAfterDel.attachments.length, 0);
 });
+
+// ============================================================================
+// 9. PHASE 6 PRIORITY 1 — CROSS-MODULE SYNC & DATA-LOSS PREVENTION
+// ============================================================================
+test('Priority 1: Pending local edits are preserved across Realtime upserts, visibility hydration, and tab reload', async () => {
+  const backend = new InMemorySupabaseBackend();
+  const userId = 'user-p1-sync';
+  const client = backend.createClientFor(userId);
+  const storage = new MemoryStorage();
+  const opts = { client, storage, retryBaseDelayMs: 0 };
+
+  const created = await upsertCloudProject(
+    userId,
+    makeSampleProject({ id: 'proj-p1-1', name: 'Villa Alpha', description: 'v1 synced' }),
+    {},
+    opts
+  );
+  assert.equal(created.ok, true);
+  const syncedV1 = created.project!;
+  const syncedHashes = new Map<string, string>([
+    [syncedV1.id, computeProjectContentHash(syncedV1)],
+  ]);
+
+  // Simulate user editing locally within the 1.5s debounce window (not yet synced)
+  const localPending: ProjectData = {
+    ...syncedV1,
+    description: 'Unsaved local electrical edit',
+    syncStatus: 'pending',
+    updatedAt: new Date().toISOString(),
+  };
+  assert.equal(hasUnsavedLocalChanges(localPending, syncedHashes), true);
+
+  // 1. Stale Realtime echo of v1 must be ignored (must NOT overwrite localPending)
+  const staleDecision = reconcileRemoteUpsert([localPending], syncedV1, syncedHashes);
+  assert.equal(staleDecision.action, 'ignore');
+
+  // 2. Newer Realtime v2 from another device must raise a conflict instead of overwriting localPending
+  const remoteV2: ProjectData = {
+    ...syncedV1,
+    description: 'Remote Device B edit v2',
+    cloudVersion: 2,
+    syncStatus: 'synced',
+  };
+  const conflictDecision = reconcileRemoteUpsert([localPending], remoteV2, syncedHashes);
+  assert.equal(conflictDecision.action, 'conflict');
+  if (conflictDecision.action === 'conflict') {
+    assert.equal(conflictDecision.conflict.localVersion, 1);
+    assert.equal(conflictDecision.conflict.remoteVersion, 2);
+    assert.equal(conflictDecision.conflict.localProject.description, 'Unsaved local electrical edit');
+  }
+
+  // 3. Visibility-change / reconnect hydration must preserve localPending (and surface conflict if cloud advanced)
+  const mergeSameVer = mergeHydratedCloudProjects([localPending], [syncedV1], [], syncedHashes);
+  assert.equal(mergeSameVer.activeProjects[0].description, 'Unsaved local electrical edit');
+  assert.equal(mergeSameVer.activeProjects[0].syncStatus, 'pending');
+  assert.equal(mergeSameVer.conflicts.length, 0);
+
+  const mergeNewerVer = mergeHydratedCloudProjects([localPending], [remoteV2], [], syncedHashes);
+  assert.equal(mergeNewerVer.activeProjects[0].description, 'Unsaved local electrical edit');
+  assert.equal(mergeNewerVer.activeProjects[0].syncStatus, 'conflict');
+  assert.equal(mergeNewerVer.conflicts.length, 1);
+
+  // 4. Before-unload durable queueing replays pending edits cleanly on next reload
+  enqueuePendingSyncOp(
+    userId,
+    {
+      kind: 'upsert',
+      clientProjectId: localPending.id,
+      cloudId: localPending.cloudId,
+      expectedVersion: localPending.cloudVersion,
+      projectSnapshot: localPending,
+      changeSummary: 'Auto-saved before tab close',
+    },
+    opts
+  );
+  const flushed = await flushPendingSyncQueue(userId, opts);
+  assert.equal(flushed.succeeded, 1);
+  assert.equal(flushed.remaining, 0);
+
+  const reloaded = await listCloudProjects(userId, {}, opts);
+  assert.equal(reloaded.activeProjects[0].cloudVersion, 2);
+  assert.equal(reloaded.activeProjects[0].description, 'Unsaved local electrical edit');
+});
+
+test('Priority 1: duplicateCloudProject honors caller clientProjectId & refCode (no ID divergence)', async () => {
+  const backend = new InMemorySupabaseBackend();
+  const userId = 'user-p1-dup';
+  const client = backend.createClientFor(userId);
+  const storage = new MemoryStorage();
+  const opts = { client, storage, retryBaseDelayMs: 0 };
+
+  const created = await upsertCloudProject(
+    userId,
+    makeSampleProject({ id: 'proj-src-1', name: 'Source Plan' }),
+    {},
+    opts
+  );
+  const callerClientId = 'proj-dup-exact-local-id';
+  const callerRefCode = 'N3D-2026-099';
+
+  const dup = await duplicateCloudProject(userId, created.project!, 'Source Plan (Copy)', {
+    ...opts,
+    clientProjectId: callerClientId,
+    refCode: callerRefCode,
+  });
+  assert.equal(dup.ok, true);
+  assert.equal(dup.project?.id, callerClientId);
+  assert.equal(dup.project?.refCode, callerRefCode);
+
+  const listed = await listCloudProjects(userId, {}, opts);
+  const found = listed.activeProjects.find((p) => p.cloudId === dup.project!.cloudId);
+  assert.equal(found?.id, callerClientId);
+  assert.equal(found?.refCode, callerRefCode);
+});
+
+test('Priority 1: hydrateProjectOverlayFromStorage hydrates empty URLs and refreshes cached signed URLs; mergeProjectSyncMeta keeps newer edits', async () => {
+  const backend = new InMemorySupabaseBackend();
+  const userId = 'user-p1-overlay';
+  const client = backend.createClientFor(userId);
+  const storage = new MemoryStorage();
+  const opts = { client, storage, retryBaseDelayMs: 0 };
+
+  const storagePath = `${userId}/cloud-1/att-1-overlay.png`;
+  backend.storageObjects.set(storagePath, {
+    bucket: 'project-assets',
+    contentType: 'image/png',
+    size: 128,
+  });
+  const baseWithExpiredSignedUrl = makeSampleProject({
+    id: 'proj-overlay-1',
+    aiDrawingImport: {
+      importedAt: new Date().toISOString(),
+      sourceFileName: 'plan.png',
+      sourceMimeType: 'image/png',
+      sourcePage: 1,
+      sourceKind: 'raster-image',
+      drawingType: 'Architectural Floor Plan',
+      measurementUnit: 'm',
+      scaleLabel: '1:100',
+      calibrated: true,
+      calibrationNote: 'Test calibration',
+      drawingWidthMeters: 12,
+      drawingHeightMeters: 10,
+      providerModel: 'test',
+      symbolMappingsUsed: [],
+      countsSummary: {
+        walls: 4,
+        rooms: 1,
+        openings: 1,
+        columns: 0,
+        staircases: 0,
+        electricalPoints: 0,
+        wires: 0,
+        dimensions: 0,
+        textAnnotations: 0,
+        excludedUncertainOrRejected: 0,
+      },
+      referenceOverlay: {
+        dataUrl: 'https://expired.example.test/old-signed-url',
+        storageBucket: 'project-assets',
+        storagePath,
+        opacity: 0.5,
+        visible: true,
+        widthPx: 800,
+        heightPx: 600,
+        widthMeters: 12,
+        heightMeters: 10,
+      },
+      layers: [],
+    },
+  });
+
+  const hydrated = await hydrateProjectOverlayFromStorage(baseWithExpiredSignedUrl, opts);
+  assert.match(hydrated.aiDrawingImport!.referenceOverlay!.dataUrl, /project-assets/);
+  assert.notEqual(
+    hydrated.aiDrawingImport!.referenceOverlay!.dataUrl,
+    'https://expired.example.test/old-signed-url'
+  );
+
+  // mergeProjectSyncMeta preserves newer local edits made while save was in flight
+  const syncedV1 = makeSampleProject({
+    id: 'proj-meta-1',
+    description: 'v1 text',
+    cloudId: 'cloud-meta-1',
+    cloudVersion: 1,
+    syncStatus: 'synced',
+  });
+  const localNewer = { ...syncedV1, description: 'v1 + extra keystrokes', syncStatus: 'pending' as const };
+  const merged = mergeProjectSyncMeta(localNewer, syncedV1, computeProjectContentHash(syncedV1));
+  assert.equal(merged.description, 'v1 + extra keystrokes');
+  assert.equal(merged.cloudId, 'cloud-meta-1');
+  assert.equal(merged.syncStatus, 'pending');
+});
+
+test('Priority 1: materializeFallbackProjectForEdit creates a fresh user-owned project for empty workspaces', () => {
+  const ownerId = 'emp-new-user-123';
+  const materialized = materializeFallbackProjectForEdit(INITIAL_PROJECTS[0], ownerId);
+  assert.notEqual(materialized.id, INITIAL_PROJECTS[0].id);
+  assert.match(materialized.id, /^proj-/);
+  assert.equal(materialized.ownerUserId, ownerId);
+  assert.equal(materialized.cloudId, undefined);
+  assert.equal(materialized.syncStatus, 'pending');
+});
+
+test('Priority 2 Stage A: wireAllowancePct persists across cloud save, reload, duplication, and does not alter BOQ quantities or overrides', async () => {
+  const backend = new InMemorySupabaseBackend();
+  const userId = 'user-p2-allowance';
+  const clientA = backend.createClientFor(userId);
+  const clientB = backend.createClientFor(userId);
+  const optsA = { client: clientA, storage: new MemoryStorage(), retryBaseDelayMs: 0 };
+  const optsB = { client: clientB, storage: new MemoryStorage(), retryBaseDelayMs: 0 };
+
+  // Legacy project without wireAllowancePct defaults safely to 10%
+  const baseProject = makeSampleProject({
+    id: 'proj-p2-allow',
+    wireAllowancePct: undefined,
+    summaryOverrides: {
+      boqEdits: {
+        ceiling_fan: { quantityDelta: 2, unitPrice: 3100 },
+      },
+      addedBoqRows: [
+        {
+          id: 'custom-boq-p2',
+          itemType: 'custom',
+          productName: 'Surge Protector SPD',
+          category: 'Distribution Boards',
+          unit: 'Nos',
+          quantity: 1,
+          unitPrice: 4500,
+          totalWattage: 0,
+          estimatedCost: 4500,
+        },
+      ],
+    },
+  });
+  assert.equal(resolveProjectWireAllowancePct(baseProject), DEFAULT_INSTALLATION_ALLOWANCE_PCT);
+  assert.equal(clampWireAllowancePct(-15), 0);
+  assert.equal(clampWireAllowancePct(85), 50);
+
+  const hashDefault = computeProjectContentHash(baseProject);
+  const metricsBefore = computeProjectMetrics(baseProject);
+  const wireBefore = computeWireConsumptionSummary(baseProject);
+  assert.equal(wireBefore.procurementAllowancePct, 10);
+
+  // Update wireAllowancePct to 18%
+  const updatedLocal: ProjectData = {
+    ...baseProject,
+    wireAllowancePct: 18,
+  };
+  const hashUpdated = computeProjectContentHash(updatedLocal);
+  assert.notEqual(hashUpdated, hashDefault, 'wireAllowancePct change must update content hash');
+
+  // Verify wire allowance does not alter installed length, calculated BOQ quantities, or overrides
+  const metricsAfter = computeProjectMetrics(updatedLocal);
+  const wireAfter = computeWireConsumptionSummary(updatedLocal);
+  assert.equal(wireAfter.procurementAllowancePct, 18);
+  assert.equal(wireAfter.overallInstalledLengthM, wireBefore.overallInstalledLengthM);
+  assert.deepEqual(metricsAfter.boqRows, metricsBefore.boqRows);
+  assert.deepEqual(updatedLocal.summaryOverrides, baseProject.summaryOverrides);
+
+  // Save in Session A and reload in independent Session B
+  const saved = await upsertCloudProject(userId, updatedLocal, { createVersionSnapshot: true }, optsA);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.project?.wireAllowancePct, 18);
+
+  const listedB = await listCloudProjects(userId, {}, optsB);
+  assert.equal(listedB.ok, true);
+  const reloadedB = listedB.activeProjects.find((p) => p.id === 'proj-p2-allow');
+  assert.ok(reloadedB);
+  assert.equal(reloadedB!.wireAllowancePct, 18);
+  assert.equal(reloadedB!.summaryOverrides?.boqEdits?.ceiling_fan?.quantityDelta, 2);
+  assert.equal(reloadedB!.summaryOverrides?.addedBoqRows?.length, 1);
+
+  // Duplicate preserves wireAllowancePct
+  const dup = await duplicateCloudProject(userId, reloadedB!, 'Allowance Copy', {
+    ...optsB,
+    clientProjectId: 'proj-p2-allow-copy',
+  });
+  assert.equal(dup.ok, true);
+  assert.equal(dup.project?.wireAllowancePct, 18);
+});
+
+test('Priority 2 Stage A: Excel BOQ exporter and JSON/.bluespace export-import honor wireAllowancePct', () => {
+  const project = makeSampleProject({
+    id: 'proj-p2-export',
+    wireAllowancePct: 22,
+  });
+
+  // Excel BOQ sheets automatically pick up project.wireAllowancePct without explicit options
+  const sheets = buildExcelBoqSheets(project);
+  const sheet1Text = sheets[0].rows.map((r) => r.join(' | ')).join('\n');
+  assert.match(sheet1Text, /Procurement Allowance \(22% — Separate, m\)/);
+  assert.match(sheet1Text, /PROCUREMENT ALLOWANCE \(22% — SEPARATE\)/);
+
+  // Explicit option overrides project value when provided
+  const sheetsOverride = buildExcelBoqSheets(project, { wireProcurementAllowancePct: 15 });
+  const sheet1OverrideText = sheetsOverride[0].rows.map((r) => r.join(' | ')).join('\n');
+  assert.match(sheet1OverrideText, /Procurement Allowance \(15% — Separate, m\)/);
+
+  // Standard JSON export/import preserves wireAllowancePct
+  const exportedJson = projectStorage.exportProjectJson(project);
+  const importedFromJson = projectStorage.parseImportedJson(exportedJson);
+  assert.ok(importedFromJson);
+  assert.equal(importedFromJson!.wireAllowancePct, 22);
+
+  // Native .bluespace export/import preserves wireAllowancePct
+  const exportedNative = projectStorage.exportNativeBluespace(project);
+  const importedFromNative = projectStorage.parseNativeProjectFile(exportedNative);
+  assert.ok(importedFromNative);
+  assert.equal(importedFromNative!.project.wireAllowancePct, 22);
+
+  // Out-of-bounds wireAllowancePct in imported JSON is safely clamped to 0–50
+  const tamperedJson = JSON.stringify({ ...JSON.parse(exportedJson), wireAllowancePct: 120 });
+  const clampedImport = projectStorage.parseImportedJson(tamperedJson);
+  assert.ok(clampedImport);
+  assert.equal(clampedImport!.wireAllowancePct, 50);
+});
+
+

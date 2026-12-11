@@ -2,6 +2,7 @@ import { INITIAL_PROJECTS } from '../data/presets';
 import { ProjectData } from '../types/design';
 import {
   autoRouteUnwiredCables,
+  clampWireAllowancePct,
   migrateProjectFloorSchema,
 } from '../utils/buildingWiring';
 
@@ -49,6 +50,10 @@ function normalizeProject(p: ProjectData): ProjectData {
         ? p.circuitCableConfigs
         : undefined,
     savedCameraViews: Array.isArray(p.savedCameraViews) ? p.savedCameraViews : undefined,
+    wireAllowancePct:
+      typeof p.wireAllowancePct === 'number' && Number.isFinite(p.wireAllowancePct)
+        ? clampWireAllowancePct(p.wireAllowancePct)
+        : undefined,
     aiDrawingImport:
       p.aiDrawingImport && typeof p.aiDrawingImport === 'object' ? p.aiDrawingImport : undefined,
   };
@@ -130,6 +135,9 @@ export const projectStorage: ProjectRepository = {
         : {}),
       ...(project.summaryOverrides !== undefined
         ? { summaryOverrides: project.summaryOverrides }
+        : {}),
+      ...(typeof project.wireAllowancePct === 'number' && Number.isFinite(project.wireAllowancePct)
+        ? { wireAllowancePct: clampWireAllowancePct(project.wireAllowancePct) }
         : {}),
       ...(project.aiDrawingImport !== undefined
         ? { aiDrawingImport: project.aiDrawingImport }
@@ -269,6 +277,9 @@ export const projectStorage: ProjectRepository = {
           : {}),
         ...(data.summaryOverrides && typeof data.summaryOverrides === 'object'
           ? { summaryOverrides: data.summaryOverrides }
+          : {}),
+        ...(typeof data.wireAllowancePct === 'number' && Number.isFinite(data.wireAllowancePct)
+          ? { wireAllowancePct: clampWireAllowancePct(data.wireAllowancePct) }
           : {}),
         ...(data.aiDrawingImport && typeof data.aiDrawingImport === 'object'
           ? { aiDrawingImport: data.aiDrawingImport }

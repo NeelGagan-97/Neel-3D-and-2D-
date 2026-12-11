@@ -306,20 +306,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Skip profile fetch during password recovery.
         const shouldReloadProfile =
           !isRecoveryModeRef.current &&
-          (loadedUserIdRef.current !== nextSession.user.id ||
-            (event === 'TOKEN_REFRESHED' && Boolean(profileErrorRef.current)));
+          (loadedUserIdRef.current !== nextSession.user.id || event === 'TOKEN_REFRESHED');
         if (shouldReloadProfile) {
           // When handleSignIn is actively running, let handleSignIn complete its authoritative profile query
           if (!signingInRef.current) {
-            setProfileLoading(true);
-            const uid = nextSession.user.id;
             const forceReload = event === 'TOKEN_REFRESHED';
+            if (!forceReload) {
+              setProfileLoading(true);
+            }
+            const uid = nextSession.user.id;
             const meta = nextSession.user.user_metadata as Record<string, unknown> | undefined;
-            const shouldEnsure = Boolean(
-              (typeof meta?.full_name === 'string' && meta.full_name.trim()) ||
-                (typeof meta?.employee_id === 'string' && meta.employee_id.trim()) ||
-                (typeof meta?.username === 'string' && meta.username.trim())
-            );
+            const shouldEnsure =
+              !forceReload &&
+              Boolean(
+                (typeof meta?.full_name === 'string' && meta.full_name.trim()) ||
+                  (typeof meta?.employee_id === 'string' && meta.employee_id.trim()) ||
+                  (typeof meta?.username === 'string' && meta.username.trim())
+              );
             window.setTimeout(() => {
               if (isMounted) void loadProfileForUser(uid, forceReload, shouldEnsure);
             }, 0);
@@ -654,6 +657,208 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       listener.subscription.unsubscribe();
     };
   }, [loadProfileForUser]);
+
+  // Reliable access revocation: react immediately when an employee is suspended, rejected,
+  // demoted, or deleted via Realtime profile changes plus visibility/focus/periodic revalidation.
+  useEffect(() => {
+    const client = supabase;
+    const activeUserId = user?.id ?? null;
+    if (!client || !activeUserId || !session?.access_token || isRecoveryMode) {
+      return;
+    }
+
+    let cancelled = false;
+    let lastCheckAt = 0;
+    let checking = false;
+    const MIN_RECHECK_INTERVAL_MS = 10_000;
+    const PERIODIC_RECHECK_INTERVAL_MS = 45_000;
+
+    const applyRevocationNoticeIfNeeded = (
+      previous: EmployeeProfile | null,
+      next: EmployeeProfile | null
+    ) => {
+      const wasApproved = previous?.account_status === 'APPROVED';
+      if (!next && wasApproved) {
+        setSessionNotice(
+          'Your employee profile was removed by an administrator. Workspace access has been revoked.'
+        );
+        return;
+      }
+      if (next && wasApproved && next.account_status !== 'APPROVED') {
+        if (next.account_status === 'SUSPENDED') {
+          setSessionNotice(
+            'Your employee account has been suspended by an administrator. Workspace access has been revoked.'
+          );
+        } else if (next.account_status === 'REJECTED') {
+          setSessionNotice(
+            'Your employee account access was revoked by an administrator.'
+          );
+        } else {
+          setSessionNotice(
+            'Your employee account is no longer approved for workspace access.'
+          );
+        }
+      }
+    };
+
+    const forceSignOutRevokedAccount = async (notice: string) => {
+      if (cancelled) return;
+      manualSignOutRef.current = true;
+      hadActiveSessionRef.current = false;
+      loadedUserIdRef.current = null;
+      inFlightProfileRef.current = null;
+      profileRef.current = null;
+      try {
+        await withTimeout(client.auth.signOut({ scope: 'local' }), 4_000, 'Local sign out');
+      } catch {
+        // Ignore sign-out errors when account was already deleted server-side
+      }
+      if (cancelled) return;
+      setSession(null);
+      setUser(null);
+      setProfile(null);
+      setProfileError(null);
+      setProfileErrorKind(null);
+      setProfileLoading(false);
+      setSessionNotice(notice);
+    };
+
+    const revalidateLiveAccess = async (force = false) => {
+      if (cancelled || checking || isRecoveryModeRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastCheckAt < MIN_RECHECK_INTERVAL_MS) return;
+      checking = true;
+      lastCheckAt = now;
+      try {
+        // 1. Authoritative Auth check against Supabase server (detects deleted users / revoked JWTs)
+        const { data: userCheck, error: userCheckError } = await withTimeout(
+          client.auth.getUser(),
+          AUTH_TIMEOUT_MS,
+          'Live session verification'
+        );
+        if (cancelled) return;
+        const authStatus = (userCheckError as { status?: number } | null)?.status;
+        const authMsg = (userCheckError?.message ?? '').toLowerCase();
+        const isHardRevokedAuth =
+          Boolean(userCheckError) &&
+          (authStatus === 401 ||
+            authStatus === 403 ||
+            authStatus === 404 ||
+            authMsg.includes('user from sub claim in jwt does not exist') ||
+            authMsg.includes('invalid jwt') ||
+            authMsg.includes('jwt expired') ||
+            authMsg.includes('session_not_found'));
+
+        if (isHardRevokedAuth || (!userCheckError && !userCheck?.user)) {
+          await forceSignOutRevokedAccount(
+            'Your account session is no longer valid or was removed by an administrator. Please sign in again.'
+          );
+          return;
+        }
+
+        // 2. Authoritative live employee_profiles check (detects SUSPENDED / REJECTED / role demotion / deleted profile)
+        const profRes = await fetchEmployeeProfile(activeUserId);
+        if (cancelled) return;
+        if (profRes.ok) {
+          const nextProfile =
+            profRes.data && profRes.data.auth_user_id === activeUserId ? profRes.data : null;
+          const prevProfile = profileRef.current;
+          applyRevocationNoticeIfNeeded(prevProfile, nextProfile);
+          loadedUserIdRef.current = activeUserId;
+          profileRef.current = nextProfile;
+          profileErrorRef.current = null;
+          setProfile(nextProfile);
+          setProfileError(null);
+          setProfileErrorKind(null);
+        }
+      } catch {
+        // Transient offline/timeout error: preserve current UI state; backend/RLS remains authoritative
+      } finally {
+        checking = false;
+      }
+    };
+
+    // Subscribe to Realtime changes on the caller's own employee_profiles row
+    let channel: ReturnType<typeof client.channel> | null = null;
+    try {
+      client.realtime.setAuth(session.access_token);
+      channel = client
+        .channel(`bluespace-auth-profile-${activeUserId}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'employee_profiles',
+            filter: `auth_user_id=eq.${activeUserId}`,
+          },
+          (payload) => {
+            if (cancelled) return;
+            if (payload.eventType === 'DELETE') {
+              const prevProfile = profileRef.current;
+              applyRevocationNoticeIfNeeded(prevProfile, null);
+              profileRef.current = null;
+              setProfile(null);
+              void revalidateLiveAccess(true);
+              return;
+            }
+            const nextRow = payload.new as Partial<EmployeeProfile> | null;
+            if (nextRow && nextRow.auth_user_id === activeUserId) {
+              const prevProfile = profileRef.current;
+              const merged = {
+                ...(prevProfile ?? {}),
+                ...nextRow,
+              } as EmployeeProfile;
+              applyRevocationNoticeIfNeeded(prevProfile, merged);
+              loadedUserIdRef.current = activeUserId;
+              profileRef.current = merged;
+              profileErrorRef.current = null;
+              setProfile(merged);
+              setProfileError(null);
+              setProfileErrorKind(null);
+            } else {
+              void revalidateLiveAccess(true);
+            }
+          }
+        )
+        .subscribe();
+    } catch {
+      // Realtime optional fallback: visibility, focus, and periodic checks remain active
+    }
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void revalidateLiveAccess(false);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+    }
+
+    const intervalId = globalThis.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void revalidateLiveAccess(false);
+      }
+    }, PERIODIC_RECHECK_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      globalThis.clearInterval(intervalId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+      }
+      if (channel) {
+        void client.removeChannel(channel);
+      }
+    };
+  }, [user?.id, session?.access_token, isRecoveryMode]);
 
   const handleSignIn = useCallback(
     async (email: string, password: string): Promise<AuthActionResult<LoginResult>> => {
