@@ -1768,7 +1768,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                         </td>
                         <td className="px-gutter-sm py-2">
                           <input
-                            type="number"
+                            type="text" inputMode="decimal"
                             min={0}
                             step={1}
                             aria-label={`Quantity for ${row.productName}`}
@@ -1784,7 +1784,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                           <div className="flex items-center justify-end gap-1">
                             <span className="font-mono text-mono-sm text-on-surface-variant">₹</span>
                             <input
-                              type="number"
+                              type="text" inputMode="decimal"
                               min={0}
                               step={50}
                               aria-label={`Price per unit for ${row.productName}`}
@@ -1801,7 +1801,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                           <div className="flex items-center justify-end gap-1">
                             <span className="font-mono text-mono-sm text-on-surface-variant">₹</span>
                             <input
-                              type="number"
+                              type="text" inputMode="decimal"
                               min={0}
                               step={0.5}
                               aria-label={`Installation per unit for ${row.productName}`}
@@ -1817,7 +1817,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                         <td className="px-gutter-sm py-2">
                           <div className="flex items-center justify-end gap-1">
                             <input
-                              type="number"
+                              type="text" inputMode="decimal"
                               min={0}
                               step={10}
                               aria-label={`Wattage for ${row.productName}`}
