@@ -502,7 +502,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         }
       />
 
-      <main className="flex-1 max-w-[1600px] w-full mx-auto px-gutter-md sm:px-gutter-lg lg:px-gutter-xl py-gutter-2xl flex flex-col gap-gutter-xl">
+      <main className="flex-1 max-w-[1800px] w-full mx-auto px-gutter-md sm:px-gutter-lg lg:px-gutter-xl py-gutter-2xl flex flex-col gap-gutter-xl">
         {/* Top Header */}
         <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-gutter-lg pb-gutter-lg border-b border-outline-variant">
           <div className="flex flex-col gap-gutter-xs">
@@ -751,7 +751,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {/* Employee Management Table */}
         <section className="bg-surface-container border border-outline-variant rounded-lg overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1560px] text-left border-collapse">
+            <table className="w-full min-w-[1800px] table-fixed text-left border-collapse">
               <thead>
                 <tr className="border-b border-outline-variant bg-surface-container-low font-label text-label-sm text-on-surface-variant">
                   <th className="py-2.5 px-3 whitespace-nowrap">Full Name</th>
@@ -762,8 +762,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   <th className="py-2.5 px-2.5 whitespace-nowrap">Registered</th>
                   <th className="py-2.5 px-2.5 whitespace-nowrap">Email Status</th>
                   <th className="py-2.5 px-2.5 whitespace-nowrap">Account Status</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap min-w-[150px]">Role</th>
-                  <th className="py-2.5 px-3 text-center whitespace-nowrap min-w-[320px] sticky right-0 z-10 bg-surface-container-low border-l border-outline-variant/60">
+                  <th className="py-2.5 px-3 whitespace-nowrap w-[180px] min-w-[180px]">Role</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap w-[440px] min-w-[440px] sticky right-0 z-10 bg-surface-container-low border-l border-outline-variant/60">
                     Actions
                   </th>
                 </tr>
@@ -862,9 +862,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         >
                           {emp.account_status}
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-mono-sm whitespace-nowrap min-w-[150px]">
+                        <td className="py-2.5 px-3 font-mono text-mono-sm whitespace-nowrap w-[180px] min-w-[180px]">
                           <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm font-semibold ${roleBadgeClass(
+                            className={`inline-flex w-max max-w-full shrink-0 items-center gap-1 px-2 py-0.5 rounded-sm font-semibold whitespace-nowrap ${roleBadgeClass(
                               emp.role
                             )}`}
                           >
@@ -879,7 +879,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                             <span>{emp.role}</span>
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap min-w-[320px] sticky right-0 z-10 bg-surface-container group-hover:bg-surface-container-high border-l border-outline-variant/60">
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap w-[440px] min-w-[440px] sticky right-0 z-10 bg-surface-container group-hover:bg-surface-container-high border-l border-outline-variant/60">
                           <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
                             <button
                               type="button"
