@@ -87,7 +87,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         className={`${
           compact
             ? 'px-gutter-lg py-gutter-sm min-h-14'
-            : 'max-w-7xl mx-auto px-gutter-lg lg:px-gutter-xl py-gutter-sm min-h-16'
+            : 'w-full px-gutter-lg lg:px-gutter-xl py-gutter-sm min-h-16'
         } flex flex-wrap items-center justify-between gap-gutter-sm`}
       >
         <button
