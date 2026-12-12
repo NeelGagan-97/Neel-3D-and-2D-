@@ -751,7 +751,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         {/* Employee Management Table */}
         <section className="bg-surface-container border border-outline-variant rounded-lg overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
+            <table className="w-full min-w-[1560px] text-left border-collapse">
               <thead>
                 <tr className="border-b border-outline-variant bg-surface-container-low font-label text-label-sm text-on-surface-variant">
                   <th className="py-2.5 px-3 whitespace-nowrap">Full Name</th>
@@ -762,8 +762,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   <th className="py-2.5 px-2.5 whitespace-nowrap">Registered</th>
                   <th className="py-2.5 px-2.5 whitespace-nowrap">Email Status</th>
                   <th className="py-2.5 px-2.5 whitespace-nowrap">Account Status</th>
-                  <th className="py-2.5 px-2.5 whitespace-nowrap">Role</th>
-                  <th className="py-2.5 px-3 text-center whitespace-nowrap sticky right-0 z-10 bg-surface-container-low border-l border-outline-variant/60">
+                  <th className="py-2.5 px-3 whitespace-nowrap min-w-[150px]">Role</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap min-w-[320px] sticky right-0 z-10 bg-surface-container-low border-l border-outline-variant/60">
                     Actions
                   </th>
                 </tr>
@@ -806,7 +806,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       verifiedUserId
                     );
                     const protectedLabel = isSuperAdminRow
-                      ? 'Protected Super Admin'
+                      ? 'Protected'
                       : isSelf
                         ? 'Your Account'
                         : 'Protected Admin';
@@ -846,7 +846,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         <td className="py-2.5 px-2.5 font-mono text-xs tabular-nums text-on-surface-variant whitespace-nowrap">
                           {formatDateTime(emp.created_at)}
                         </td>
-                        <td className="py-2.5 px-2.5 font-mono text-mono-sm whitespace-nowrap">
+                        <td className="py-2.5 px-3 font-mono text-mono-sm whitespace-nowrap min-w-[150px]">
                           {emp.email_confirmed_at === undefined ? (
                             <span className="text-on-surface-variant">—</span>
                           ) : emp.email_confirmed_at ? (
@@ -879,7 +879,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                             <span>{emp.role}</span>
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap sticky right-0 z-10 bg-surface-container group-hover:bg-surface-container-high border-l border-outline-variant/60">
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap min-w-[320px] sticky right-0 z-10 bg-surface-container group-hover:bg-surface-container-high border-l border-outline-variant/60">
                           <div className="inline-flex items-center justify-end gap-1.5 flex-nowrap">
                             <button
                               type="button"
@@ -903,7 +903,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                     lock
                                   </span>
                                 )}
-                                <span>{protectedLabel}</span>
+                                <span title={isSuperAdminRow ? "Protected Super Admin account" : protectedLabel} aria-label={isSuperAdminRow ? "Protected Super Admin account" : protectedLabel}>{protectedLabel}</span>
                               </span>
                             ) : (
                               <>
