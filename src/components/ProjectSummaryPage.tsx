@@ -65,6 +65,8 @@ interface MergedRoomRow extends RoomBreakdownRow {
   live?: RoomBreakdownRow;
 }
 
+const DEFAULT_INSTALLATION_PER_UNIT = 1;
+
 interface MergedBoqRow extends BoqRow {
   key: string;
   unitPrice: number;
@@ -265,7 +267,12 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   const boqTotals = useMemo(() => {
     const totalPoints = boqRows.reduce((s, r) => s + (Number(r.quantity) || 0), 0);
     const totalWatts = boqRows.reduce((s, r) => s + (Number(r.totalWattage) || 0), 0);
-    const totalCost = boqRows.reduce((s, r) => s + (Number(r.estimatedCost) || 0), 0);
+    const materialCost = boqRows.reduce((s, r) => s + (Number(r.estimatedCost) || 0), 0);
+    const installationCost = boqRows.reduce(
+      (sum, row) => sum + (Number(row.quantity) || 0) * DEFAULT_INSTALLATION_PER_UNIT,
+      0
+    );
+    const totalCost = Number((materialCost + installationCost).toFixed(2));
     const totalKw = Number((totalWatts / 1000).toFixed(2));
     const estimatedAmps = Number((totalWatts / 230).toFixed(1));
     return { totalPoints, totalWatts, totalCost, totalKw, estimatedAmps };
@@ -767,6 +774,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
         'Company',
         'Quantity',
         'Price/Unit (INR)',
+        'Installation/Unit (INR)',
         'Total Wattage (W)',
         'Estimated Cost (INR)',
       ])
@@ -779,6 +787,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           b.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
           b.quantity,
           b.unitPrice,
+          DEFAULT_INSTALLATION_PER_UNIT,
           b.totalWattage,
           b.estimatedCost,
         ])
@@ -1264,7 +1273,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
               <tbody className="divide-y divide-outline-variant">
                 {roomRows.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="px-gutter-lg py-gutter-xl text-center font-body text-body-md text-on-surface-variant">
+                    <td colSpan={9} className="px-gutter-lg py-gutter-xl text-center font-body text-body-md text-on-surface-variant">
                       No rooms or electrical library items placed in 2D/3D yet. Add rooms in Design Studio or pick from <span className="text-primary font-label">+ From Room Library</span> above.
                     </td>
                   </tr>
@@ -1600,6 +1609,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                   <th scope="col" className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface-variant">Company</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Quantity</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Price/Unit (₹)</th>
+                  <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Installation/Unit (₹)</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-right">Wattage (W)</th>
                   <th scope="col" className="pl-gutter-lg pr-1 py-gutter-md font-label text-label-md text-on-surface-variant text-right translate-x-2">Estimated Cost (₹)</th>
                   <th scope="col" className="px-gutter-sm py-gutter-md font-label text-label-md text-on-surface-variant text-center w-12 no-print">
@@ -1779,6 +1789,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                             />
                           </div>
                         </td>
+                        <td className="px-gutter-sm py-2 font-mono text-mono-md text-on-surface text-right tabular-nums whitespace-nowrap">
+                          {formatINR(DEFAULT_INSTALLATION_PER_UNIT)}
+                        </td>
                         <td className="px-gutter-sm py-2">
                           <div className="flex items-center justify-end gap-1">
                             <input
@@ -1833,6 +1846,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                   <td className="px-gutter-sm py-gutter-md font-mono text-mono-sm text-on-surface-variant text-right">
                     —
                   </td>
+                  <td className="px-gutter-sm py-gutter-md font-mono text-mono-sm text-on-surface-variant text-right">
+                    {formatINR(DEFAULT_INSTALLATION_PER_UNIT)}
+                  </td>
                   <td className="px-gutter-sm py-gutter-md font-mono text-mono-md text-secondary text-right tabular-nums">
                     {effectiveTotalKw.toFixed(2)} kW
                   </td>
@@ -1844,7 +1860,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                 {reconciledBoq.totalGstConfigured > 0 && (
                   <>
                     <tr className="border-t border-outline-variant bg-surface-container-low">
-                      <td colSpan={6} className="px-gutter-md py-gutter-sm font-label text-label-sm text-on-surface-variant">
+                      <td colSpan={7} className="px-gutter-md py-gutter-sm font-label text-label-sm text-on-surface-variant">
                         Configured GST Total
                       </td>
                       <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-on-surface-variant text-right tabular-nums">
@@ -1853,7 +1869,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                       <td className="no-print" />
                     </tr>
                     <tr className="border-t border-outline bg-surface-container-high">
-                      <td colSpan={6} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface">
+                      <td colSpan={7} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface">
                         Grand Total (Incl. Configured GST)
                       </td>
                       <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-primary text-right tabular-nums">
