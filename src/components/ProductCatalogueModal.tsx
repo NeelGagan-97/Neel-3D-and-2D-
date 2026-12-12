@@ -116,6 +116,19 @@ const EMPTY_MANUFACTURER_FORM: ManufacturerFormState = {
 
 const PAGE_SIZE = 24;
 
+// Remove the promotional Cauvery Powers assurance copy from catalogue card descriptions.
+const cleanCatalogueSpecification = (value?: string | null): string => {
+  if (!value) return '';
+  return value
+    .replace(
+      /Cauvery\\s+Powers\\s+Assurance\\s*:?\\s*✔?\\s*Competitive\\s+Prices\\.?\\s*👍?\\s*100%\\s*Genuine,?\\s*Brand\\s+New\\s+Products\\.?/gi,
+      ''
+    )
+    .replace(/\\s{2,}/g, ' ')
+    .replace(/^\\s*[-|,:;]+\\s*|\\s*[-|,:;]+\\s*$/g, '')
+    .trim();
+};
+
 export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   open,
   onClose,
@@ -1140,6 +1153,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                       const safeDatasheetUrl = sanitizeSafeUrl(item.datasheetUrl);
                       const safeManufacturerUrl = sanitizeSafeUrl(item.manufacturerUrl);
                       const hasVariants = (rawItem.variants?.length ?? 0) > 1;
+                      const cleanSpecification = cleanCatalogueSpecification(item.specification);
 
                       return (
                         <div
@@ -1221,9 +1235,9 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                               </label>
                             )}
 
-                            {item.specification && (
+                            {cleanSpecification && (
                               <p className="text-[11px] text-on-surface-variant leading-relaxed line-clamp-2">
-                                {item.specification}
+                                {cleanSpecification}
                               </p>
                             )}
 
