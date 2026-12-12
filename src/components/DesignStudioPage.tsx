@@ -316,6 +316,23 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   const [pendingDeleteFloor, setPendingDeleteFloor] = useState<number | null>(null);
 
   useEffect(() => {
+    const openCableCatalogue = () => setCatalogueOpen(true);
+    window.addEventListener('bluespace:open-cable-catalogue', openCableCatalogue);
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('openCatalogue') === 'cables') {
+      setCatalogueOpen(true);
+      params.delete('openCatalogue');
+      const query = params.toString();
+      window.history.replaceState(
+        window.history.state,
+        '',
+        `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`
+      );
+    }
+    return () => window.removeEventListener('bluespace:open-cable-catalogue', openCableCatalogue);
+  }, []);
+
+  useEffect(() => {
     setCanvasContextMenu(null);
     setOpenToolbarDropdown(null);
   }, [viewMode, activeFloor, project.id]);
@@ -8152,6 +8169,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
       {/* MULTI-BRAND ELECTRICAL PRODUCT CATALOGUE MODAL */}
       <ProductCatalogueModal
         open={catalogueOpen}
+        initialCategory="Cables & Wires"
         onClose={() => {
           setCatalogueOpen(false);
           setCatalogueVersion((v) => v + 1);
