@@ -9,11 +9,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type, type Part } from '@google/genai';
-import { createClient } from '@supabase/supabase-js';
 import { generateValidatedProjectDxf } from './src/utils/dxfExporter';
 import type { ProjectData } from './src/types/design';
 import type { CatalogueCategory, ProductCatalogueItem } from './src/types/catalogue';
 import {
+  batchUpsertCentralProducts,
   deleteCentralManufacturer,
   deleteCentralProduct,
   ensureCatalogueMigratedToSupabaseOnStartup,
@@ -30,6 +30,7 @@ import {
   upsertCentralManufacturer,
   upsertCentralProduct,
 } from './src/server/cauveryCatalogueImporter';
+import { verifyCatalogueApiRequest } from './src/server/cataloguePermissions';
 import {
   ensureCloudProjectStorageProvisioned,
   getCloudProjectStorageStatus,
@@ -37,6 +38,7 @@ import {
 import {
   handleAdminDeleteEmployee,
   handleAdminUpdateEmployee,
+  handleSuperAdminSetEmployeeRole,
   verifyStrictSupabaseAdminRequest,
 } from './src/server/adminEmployeeManagement';
 
@@ -1699,53 +1701,20 @@ export function createApp() {
   // --------------------------------------------------------------------------
   // CENTRAL ELECTRICAL PRODUCT CATALOGUE & RESUMABLE IMPORTER API
   // --------------------------------------------------------------------------
-  async function verifyAdminRequest(req: Request): Promise<{ ok: boolean; status: number; error?: string }> {
-    const sbUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-    const sbServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-    const sbAnonKey = (
-      process.env.VITE_SUPABASE_ANON_KEY ||
-      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-      ''
-    ).trim();
-
-    if (sbUrl && (sbServiceKey || sbAnonKey)) {
-      const authHeader = String(req.headers.authorization || '').trim();
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      if (!token) {
-        return { ok: false, status: 401, error: 'Authentication bearer token is required.' };
-      }
-      const sb = createClient(sbUrl, sbServiceKey || sbAnonKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-      const { data: userData, error: userErr } = await sb.auth.getUser(token);
-      if (userErr || !userData?.user?.id) {
-        return { ok: false, status: 401, error: 'Invalid or expired authentication session.' };
-      }
-      const { data: profile, error: profErr } = await sb
-        .from('employee_profiles')
-        .select('role, account_status')
-        .eq('auth_user_id', userData.user.id)
-        .maybeSingle();
-
-      if (profErr || !profile || profile.role !== 'ADMIN' || profile.account_status !== 'APPROVED') {
-        return {
-          ok: false,
-          status: 403,
-          error: 'Forbidden: Approved administrator privileges are required.',
-        };
-      }
-      return { ok: true, status: 200 };
-    }
-
-    // Preview / non-Supabase local mode: require explicit admin intent header
-    const roleHeader = String(req.headers['x-bluespace-role'] || '').trim().toUpperCase();
-    if (roleHeader !== 'ADMIN') {
-      return { ok: false, status: 403, error: 'Administrator privileges are required.' };
-    }
-    return { ok: true, status: 200 };
+  async function verifyAdminRequest(req: Request) {
+    return verifyCatalogueApiRequest(req, 'approved_admin');
   }
 
-  app.get('/api/catalogue/central', async (_req: Request, res: Response) => {
+  async function verifyApprovedUserRequest(req: Request) {
+    return verifyCatalogueApiRequest(req, 'approved_user');
+  }
+
+  app.get('/api/catalogue/central', async (req: Request, res: Response) => {
+    const auth = await verifyApprovedUserRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
     try {
       const data = await getCentralCatalogueData();
       res.json({ ok: true, ...data });
@@ -1757,7 +1726,12 @@ export function createApp() {
     }
   });
 
-  app.get('/api/catalogue/diagnostics', async (_req: Request, res: Response) => {
+  app.get('/api/catalogue/diagnostics', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
     try {
       const diagnostics = await getCatalogueSupabaseDiagnostics();
       res.status(200).json({ ok: true, diagnostics });
@@ -1769,7 +1743,12 @@ export function createApp() {
     }
   });
 
-  app.get('/api/catalogue/migration-status', (_req: Request, res: Response) => {
+  app.get('/api/catalogue/migration-status', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
     res.status(200).json({ ok: true, migration: getCatalogueMigrationStatus() });
   });
 
@@ -1907,6 +1886,86 @@ export function createApp() {
     }
   });
 
+  app.post('/api/catalogue/products/batch', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
+    const rawItems = Array.isArray(req.body?.items) ? (req.body.items as Array<Partial<ProductCatalogueItem>>) : null;
+    if (!rawItems || rawItems.length === 0) {
+      res.status(400).json({ ok: false, error: 'A non-empty items array is required.' });
+      return;
+    }
+    if (rawItems.length > 5_000) {
+      res.status(400).json({ ok: false, error: 'Batch import cannot exceed 5,000 products per request.' });
+      return;
+    }
+    const normalized: Array<Omit<ProductCatalogueItem, 'id' | 'updatedAt'> & { id?: string }> = [];
+    for (const body of rawItems) {
+      const productName = typeof body?.productName === 'string' ? body.productName.trim() : '';
+      if (!productName || !body?.category) {
+        res.status(400).json({
+          ok: false,
+          error: 'Every imported product must include productName and category.',
+        });
+        return;
+      }
+      normalized.push({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        sourceKey: typeof body.sourceKey === 'string' ? body.sourceKey : undefined,
+        sourceUrl: typeof body.sourceUrl === 'string' ? body.sourceUrl : null,
+        sourceCategory: typeof body.sourceCategory === 'string' ? body.sourceCategory : null,
+        category: body.category as CatalogueCategory,
+        subcategory: typeof body.subcategory === 'string' ? body.subcategory.trim() || null : null,
+        manufacturer: String(body.manufacturer || 'Unspecified').trim(),
+        brand: String(body.brand || body.manufacturer || 'Unspecified').trim(),
+        productName,
+        modelNumber: String(body.modelNumber || 'Not specified').trim(),
+        sku: typeof body.sku === 'string' ? body.sku.trim() || null : null,
+        specification: String(body.specification || '').trim(),
+        technicalSpecs:
+          body.technicalSpecs && typeof body.technicalSpecs === 'object' ? body.technicalSpecs : undefined,
+        variants: Array.isArray(body.variants) ? body.variants : undefined,
+        rating: String(body.rating || '').trim(),
+        wattageW: typeof body.wattageW === 'number' && Number.isFinite(body.wattageW) ? body.wattageW : null,
+        cableSizeSqMm:
+          typeof body.cableSizeSqMm === 'number' && Number.isFinite(body.cableSizeSqMm)
+            ? body.cableSizeSqMm
+            : null,
+        dimensions: String(body.dimensions || '').trim(),
+        unit: String(body.unit || 'Nos').trim(),
+        mrp: typeof body.mrp === 'number' && Number.isFinite(body.mrp) ? body.mrp : null,
+        unitPrice:
+          typeof body.unitPrice === 'number' && Number.isFinite(body.unitPrice) ? body.unitPrice : null,
+        discountPercent:
+          typeof body.discountPercent === 'number' && Number.isFinite(body.discountPercent)
+            ? body.discountPercent
+            : null,
+        gstPercent:
+          typeof body.gstPercent === 'number' && Number.isFinite(body.gstPercent) ? body.gstPercent : null,
+        gstDetails: body.gstDetails ?? null,
+        imageStoragePath: typeof body.imageStoragePath === 'string' ? body.imageStoragePath : null,
+        imageUrl: typeof body.imageUrl === 'string' ? body.imageUrl : null,
+        galleryImages: Array.isArray(body.galleryImages) ? body.galleryImages : undefined,
+        datasheetUrl: typeof body.datasheetUrl === 'string' ? body.datasheetUrl : null,
+        manufacturerUrl: typeof body.manufacturerUrl === 'string' ? body.manufacturerUrl : null,
+        mappedItemType: body.mappedItemType,
+        source: body.source === 'csv-import' || body.source === 'cauvery-import' ? body.source : 'csv-import',
+        isActive: true,
+      });
+    }
+    try {
+      const saved = await batchUpsertCentralProducts(normalized);
+      res.status(200).json({ ok: true, products: saved, importedCount: saved.length });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to import catalogue products.',
+      });
+    }
+  });
+
   app.delete('/api/catalogue/products/:id', async (req: Request, res: Response) => {
     const auth = await verifyAdminRequest(req);
     if (!auth.ok) {
@@ -1976,7 +2035,12 @@ export function createApp() {
     }
   });
 
-  app.get('/api/catalogue/import/cauvery/status', async (_req: Request, res: Response) => {
+  app.get('/api/catalogue/import/cauvery/status', async (req: Request, res: Response) => {
+    const auth = await verifyAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
     try {
       const status = await getCauveryImportStatus();
       res.json({
@@ -2020,7 +2084,16 @@ export function createApp() {
   // --------------------------------------------------------------------------
   // AUTOMATIC CLOUD PROJECT STORAGE PROVISIONING & STATUS API
   // --------------------------------------------------------------------------
-  app.get('/api/projects/cloud-status', async (_req: Request, res: Response) => {
+  app.get('/api/projects/cloud-status', async (req: Request, res: Response) => {
+    const auth = await verifyStrictSupabaseAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code ?? 'UNAUTHORIZED',
+        error: auth.error ?? 'Forbidden: Approved administrator privileges are required.',
+      });
+      return;
+    }
     try {
       const status = await getCloudProjectStorageStatus();
       res.status(200).json({ ok: true, status });
@@ -2033,9 +2106,21 @@ export function createApp() {
   });
 
   app.post('/api/projects/provision', async (req: Request, res: Response) => {
-    const auth = await verifyAdminRequest(req);
+    const auth = await verifyStrictSupabaseAdminRequest(req);
     if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code ?? 'UNAUTHORIZED',
+        error: auth.error ?? 'Unauthorized.',
+      });
+      return;
+    }
+    if (!auth.isSuperAdmin) {
+      res.status(403).json({
+        ok: false,
+        code: 'SUPER_ADMIN_REQUIRED',
+        error: 'Forbidden: Only the approved Super Admin can run cloud project storage provisioning.',
+      });
       return;
     }
     try {
@@ -2054,7 +2139,7 @@ export function createApp() {
   // --------------------------------------------------------------------------
   app.patch('/api/admin/employees/:profileId', async (req: Request, res: Response) => {
     const auth = await verifyStrictSupabaseAdminRequest(req);
-    if (!auth.ok || !auth.sb || !auth.adminAuthUserId) {
+    if (!auth.ok || !auth.sb || !auth.adminAuthUserId || !auth.adminRole) {
       res.status(auth.status).json({
         ok: false,
         code: auth.code ?? 'UNAUTHORIZED',
@@ -2068,7 +2153,8 @@ export function createApp() {
         auth.sb,
         auth.adminAuthUserId,
         String(req.params.profileId || ''),
-        req.body
+        req.body,
+        auth.adminRole
       );
       if (!result.ok || !result.data) {
         res.status(result.status).json({
@@ -2094,9 +2180,61 @@ export function createApp() {
     }
   });
 
+  app.patch('/api/admin/employees/:profileId/role', async (req: Request, res: Response) => {
+    const auth = await verifyStrictSupabaseAdminRequest(req);
+    if (!auth.ok || !auth.sb || !auth.adminAuthUserId || !auth.adminRole) {
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code ?? 'UNAUTHORIZED',
+        error: auth.error ?? 'Unauthorized.',
+      });
+      return;
+    }
+
+    if (!auth.isSuperAdmin) {
+      res.status(403).json({
+        ok: false,
+        code: 'SUPER_ADMIN_REQUIRED',
+        error: 'Forbidden: Only the approved Super Admin can change user roles.',
+      });
+      return;
+    }
+
+    try {
+      const result = await handleSuperAdminSetEmployeeRole(
+        auth.sb,
+        auth.adminAuthUserId,
+        auth.adminRole,
+        String(req.params.profileId || ''),
+        req.body
+      );
+      if (!result.ok || !result.data) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code ?? 'ROLE_UPDATE_FAILED',
+          error: result.error ?? 'Failed to update user role.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        profile: result.data.profile,
+        previousRole: result.data.previousRole,
+        roleChanged: result.data.roleChanged,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        error: err instanceof Error ? err.message : 'Failed to update user role.',
+      });
+    }
+  });
+
   app.delete('/api/admin/employees/:profileId', async (req: Request, res: Response) => {
     const auth = await verifyStrictSupabaseAdminRequest(req);
-    if (!auth.ok || !auth.sb || !auth.adminAuthUserId) {
+    if (!auth.ok || !auth.sb || !auth.adminAuthUserId || !auth.adminRole) {
       res.status(auth.status).json({
         ok: false,
         code: auth.code ?? 'UNAUTHORIZED',
@@ -2109,7 +2247,8 @@ export function createApp() {
       const result = await handleAdminDeleteEmployee(
         auth.sb,
         auth.adminAuthUserId,
-        String(req.params.profileId || '')
+        String(req.params.profileId || ''),
+        auth.adminRole
       );
       if (!result.ok || !result.data) {
         res.status(result.status).json({

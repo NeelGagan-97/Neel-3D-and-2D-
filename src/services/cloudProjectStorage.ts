@@ -49,6 +49,14 @@ const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
   '.dxf',
 ]);
 
+export interface ProjectOwnerSummary {
+  authUserId: string;
+  fullName: string;
+  email: string;
+  employeeId: string;
+  role: string;
+}
+
 export interface CloudStorageDriverOptions {
   /** Optional custom Supabase client (used in unit/integration tests and server utilities) */
   client?: SupabaseClient;
@@ -60,6 +68,8 @@ export interface CloudStorageDriverOptions {
   retryBaseDelayMs?: number;
   /** Optional max retry attempts for transient failures (defaults to 3) */
   maxRetries?: number;
+  /** Only enabled for verified approved SUPER_ADMIN to receive cross-user Realtime updates */
+  allOwnersForSuperAdmin?: boolean;
 }
 
 export type PendingSyncOpKind = 'upsert' | 'rename' | 'soft-delete' | 'restore';
@@ -192,6 +202,80 @@ function getClient(options?: CloudStorageDriverOptions): SupabaseClient | null {
   if (options?.client) return options.client;
   if (!isSupabaseConfigured || !supabase) return null;
   return supabase;
+}
+
+/**
+ * Resolves the authoritative authenticated Supabase user ID from the active session.
+ * Never trusts a client-supplied userId when the Supabase client exposes auth APIs.
+ * Falls back to `fallbackUserId` only for legacy minimal unit-test doubles that omit `auth`.
+ */
+async function resolveVerifiedActorUserId(
+  sb: SupabaseClient,
+  fallbackUserId?: string
+): Promise<{ ok: true; userId: string } | { ok: false; error: string }> {
+  const authApi = (sb as unknown as {
+    auth?: {
+      getUser?: () => Promise<{ data?: { user?: { id?: string } | null }; error?: { message?: string } | null }>;
+      getSession?: () => Promise<{
+        data?: { session?: { user?: { id?: string } | null } | null };
+        error?: { message?: string } | null;
+      }>;
+    };
+  }).auth;
+
+  if (authApi && (typeof authApi.getUser === 'function' || typeof authApi.getSession === 'function')) {
+    try {
+      if (typeof authApi.getUser === 'function') {
+        const { data, error } = await authApi.getUser();
+        if (!error && data?.user?.id) {
+          return { ok: true, userId: data.user.id };
+        }
+      }
+      if (typeof authApi.getSession === 'function') {
+        const { data, error } = await authApi.getSession();
+        if (!error && data?.session?.user?.id) {
+          return { ok: true, userId: data.session.user.id };
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        error: 'Unable to verify your authentication session. Please sign in again.',
+      };
+    }
+    return {
+      ok: false,
+      error: 'Authentication required. Please sign in with an approved Blue Space account.',
+    };
+  }
+
+  const trimmed = typeof fallbackUserId === 'string' ? fallbackUserId.trim() : '';
+  if (!trimmed) {
+    return { ok: false, error: 'Authentication required.' };
+  }
+  return { ok: true, userId: trimmed };
+}
+
+function isPermissionOrAuthError(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  if (code === '42501' || code === 'PGRST301') return true;
+  const msg = String(
+    err && typeof err === 'object' && 'message' in err ? (err as { message?: unknown }).message : err ?? ''
+  ).toLowerCase();
+  return (
+    msg.includes('42501') ||
+    msg.includes('permission denied') ||
+    msg.includes('row-level security') ||
+    msg.includes('rls') ||
+    msg.includes('forbidden') ||
+    msg.includes('unauthorized') ||
+    msg.includes('authentication required') ||
+    msg.includes('access denied') ||
+    msg.includes('do not have permission') ||
+    msg.includes('not found or you do not have permission') ||
+    msg.includes('jwt')
+  );
 }
 
 export function isDeviceOnline(options?: CloudStorageDriverOptions): boolean {
@@ -633,6 +717,11 @@ export async function uploadProjectAttachment(
     return { ok: false, error: 'You are currently offline. Reconnect to upload cloud attachments.' };
   }
 
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) {
+    return { ok: false, error: actor.error };
+  }
+
   const rawName = input.fileName || ('name' in file && typeof file.name === 'string' ? file.name : 'attachment.bin');
   const rawMime = input.mimeType || file.type || 'application/octet-stream';
   const validation = validateAttachmentInput(rawName, rawMime, file.size);
@@ -640,9 +729,37 @@ export async function uploadProjectAttachment(
     return { ok: false, error: validation.error };
   }
 
+  // Always resolve authoritative project ownership from Supabase RLS before uploading to Storage
+  // so attachments remain owned by the parent project's owner (including when SUPER_ADMIN uploads)
+  // and unauthorized cross-user uploads fail closed before creating any Storage object.
+  let authoritativeOwnerId: string;
+  try {
+    const { data: parentRow, error: parentErr } = await sb
+      .from('user_projects')
+      .select('id, owner_user_id')
+      .eq('id', cloudProjectId)
+      .maybeSingle();
+    if (parentErr) {
+      return { ok: false, error: parentErr.message };
+    }
+    const resolvedParent = parentRow as { id?: string; owner_user_id?: string } | null;
+    if (!resolvedParent?.id || !resolvedParent.owner_user_id) {
+      return {
+        ok: false,
+        error: 'Project not found or you do not have permission to attach files to it.',
+      };
+    }
+    authoritativeOwnerId = resolvedParent.owner_user_id;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to verify project ownership for upload.',
+    };
+  }
+
   const attachmentId = generateId('att');
-  const storagePath = `${userId}/${cloudProjectId}/${attachmentId}-${validation.safeFileName}`;
-  if (!validateProjectStoragePath(storagePath, userId)) {
+  const storagePath = `${authoritativeOwnerId}/${cloudProjectId}/${attachmentId}-${validation.safeFileName}`;
+  if (!validateProjectStoragePath(storagePath, authoritativeOwnerId)) {
     return { ok: false, error: 'Invalid storage object path.' };
   }
 
@@ -668,7 +785,7 @@ export async function uploadProjectAttachment(
       .from('project_attachments')
       .insert({
         project_id: cloudProjectId,
-        owner_user_id: userId,
+        owner_user_id: authoritativeOwnerId,
         kind,
         file_name: validation.safeFileName,
         mime_type: validation.normalizedMime,
@@ -703,6 +820,8 @@ export async function listProjectAttachments(
 ): Promise<{ ok: boolean; attachments: ProjectAttachmentRecord[]; error?: string }> {
   const sb = getClient(options);
   if (!sb) return { ok: false, attachments: [], error: 'Supabase not configured.' };
+  const actor = await resolveVerifiedActorUserId(sb, 'verified-by-rls');
+  if (!actor.ok) return { ok: false, attachments: [], error: actor.error };
   try {
     const { data, error } = await sb
       .from('project_attachments')
@@ -734,6 +853,8 @@ export async function getAttachmentSignedUrl(
 ): Promise<{ ok: boolean; signedUrl?: string; error?: string }> {
   const sb = getClient(options);
   if (!sb) return { ok: false, error: 'Supabase not configured.' };
+  const actor = await resolveVerifiedActorUserId(sb, 'verified-by-rls');
+  if (!actor.ok) return { ok: false, error: actor.error };
   if (!validateProjectStoragePath(storagePath)) {
     return { ok: false, error: 'Invalid storage path.' };
   }
@@ -759,17 +880,30 @@ export async function deleteProjectAttachment(
 ): Promise<{ ok: boolean; error?: string }> {
   const sb = getClient(options);
   if (!sb) return { ok: false, error: 'Supabase not configured.' };
+  const actor = await resolveVerifiedActorUserId(sb, 'verified-by-rls');
+  if (!actor.ok) return { ok: false, error: actor.error };
   if (!validateProjectStoragePath(attachment.storagePath)) {
     return { ok: false, error: 'Invalid attachment storage path.' };
   }
   try {
-    const { error: dbErr } = await sb
+    const { data: deletedRows, error: dbErr } = await sb
       .from('project_attachments')
       .delete()
-      .eq('id', attachment.id);
+      .eq('id', attachment.id)
+      .select('id, storage_path');
     if (dbErr) return { ok: false, error: dbErr.message };
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      return {
+        ok: false,
+        error: 'Attachment not found or you do not have permission to delete it.',
+      };
+    }
 
-    await sb.storage.from(PROJECT_ASSETS_BUCKET).remove([attachment.storagePath]).catch(() => {});
+    const removedPath =
+      typeof (deletedRows[0] as { storage_path?: unknown })?.storage_path === 'string'
+        ? (deletedRows[0] as { storage_path: string }).storage_path
+        : attachment.storagePath;
+    await sb.storage.from(PROJECT_ASSETS_BUCKET).remove([removedPath]).catch(() => {});
     return { ok: true };
   } catch (err) {
     return {
@@ -780,7 +914,7 @@ export async function deleteProjectAttachment(
 }
 
 async function offloadHeavyOverlayToStorage(
-  userId: string,
+  projectOwnerUserId: string,
   cloudProjectId: string,
   project: ProjectData,
   options?: CloudStorageDriverOptions
@@ -797,7 +931,7 @@ async function offloadHeavyOverlayToStorage(
   if (!decoded) return project;
 
   const uploaded = await uploadProjectAttachment(
-    userId,
+    projectOwnerUserId,
     cloudProjectId,
     decoded.blob,
     {
@@ -851,9 +985,45 @@ export async function hydrateProjectOverlayFromStorage(
 // ============================================================================
 // CLOUD PROJECT CRUD, VERSIONING & OPTIMISTIC CONCURRENCY CONFLICT PROTECTION
 // ============================================================================
+export async function listProjectOwnerDirectory(
+  options?: CloudStorageDriverOptions
+): Promise<Record<string, ProjectOwnerSummary>> {
+  const sb = getClient(options);
+  if (!sb || typeof sb.rpc !== 'function') return {};
+  const actor = await resolveVerifiedActorUserId(sb, 'verified-by-rls');
+  if (!actor.ok) return {};
+  try {
+    const { data, error } = await sb.rpc('admin_list_employee_profiles');
+    if (error || !Array.isArray(data)) return {};
+    const directory: Record<string, ProjectOwnerSummary> = {};
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object') continue;
+      const row = raw as Record<string, unknown>;
+      const authUserId = typeof row.auth_user_id === 'string' ? row.auth_user_id : '';
+      if (!authUserId) continue;
+      directory[authUserId] = {
+        authUserId,
+        fullName: typeof row.full_name === 'string' && row.full_name.trim() ? row.full_name.trim() : 'Blue Space User',
+        email: typeof row.email === 'string' ? row.email.trim() : '',
+        employeeId: typeof row.employee_id === 'string' ? row.employee_id.trim() : '',
+        role: typeof row.role === 'string' ? row.role.trim() : 'EMPLOYEE',
+      };
+    }
+    return directory;
+  } catch {
+    return {};
+  }
+}
+
 export async function listCloudProjects(
   userId: string,
-  params: { includeDeleted?: boolean; allOwnersForAdmin?: boolean } = {},
+  params: {
+    includeDeleted?: boolean;
+    /** Requests cross-user project scope; enforced in PostgreSQL RLS strictly for approved SUPER_ADMIN */
+    allOwnersForSuperAdmin?: boolean;
+    /** Backward-compatible alias for allOwnersForSuperAdmin */
+    allOwnersForAdmin?: boolean;
+  } = {},
   options?: CloudStorageDriverOptions
 ): Promise<{
   ok: boolean;
@@ -862,6 +1032,8 @@ export async function listCloudProjects(
   error?: string;
 }> {
   const sb = getClient(options);
+  const includeAllOwners = Boolean(params.allOwnersForSuperAdmin || params.allOwnersForAdmin);
+
   if (!sb) {
     return {
       ok: false,
@@ -871,11 +1043,22 @@ export async function listCloudProjects(
     };
   }
 
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) {
+    return {
+      ok: false,
+      activeProjects: [],
+      deletedProjects: [],
+      error: actor.error,
+    };
+  }
+  const actorUserId = actor.userId;
+
   if (!isDeviceOnline(options)) {
     return {
       ok: false,
-      activeProjects: loadUserCachedProjects(userId, options),
-      deletedProjects: loadUserDeletedCachedProjects(userId, options),
+      activeProjects: includeAllOwners ? [] : loadUserCachedProjects(actorUserId, options),
+      deletedProjects: includeAllOwners ? [] : loadUserDeletedCachedProjects(actorUserId, options),
       error: 'Offline — showing cached projects.',
     };
   }
@@ -887,8 +1070,8 @@ export async function listCloudProjects(
         .select('*')
         .order('updated_at', { ascending: false });
 
-      if (!params.allOwnersForAdmin) {
-        query = query.eq('owner_user_id', userId);
+      if (!includeAllOwners) {
+        query = query.eq('owner_user_id', actorUserId);
       }
       if (!params.includeDeleted) {
         query = query.is('deleted_at', null);
@@ -899,11 +1082,35 @@ export async function listCloudProjects(
       return (Array.isArray(data) ? data : []) as DbProjectRow[];
     }, options);
 
+    const scopedRows = includeAllOwners
+      ? rows
+      : rows.filter((row) => row.owner_user_id === actorUserId);
+
+    // Prevent client_project_id collisions when SUPER_ADMIN views projects from multiple owners
+    const actorOwnedClientIds = new Set<string>();
+    if (includeAllOwners) {
+      for (const row of scopedRows) {
+        if (row.owner_user_id === actorUserId && row.client_project_id) {
+          actorOwnedClientIds.add(row.client_project_id);
+        }
+      }
+    }
+    const usedWorkspaceIds = new Set<string>();
+
     const activeProjects: ProjectData[] = [];
     const deletedProjects: ProjectData[] = [];
 
-    for (const row of rows) {
+    for (const row of scopedRows) {
       const mapped = mapDbRowToProject(row);
+      const isForeign = row.owner_user_id !== actorUserId;
+      if (
+        includeAllOwners &&
+        (usedWorkspaceIds.has(mapped.id) || (isForeign && actorOwnedClientIds.has(mapped.id)))
+      ) {
+        mapped.id = `${mapped.id}::${row.id}`;
+      }
+      usedWorkspaceIds.add(mapped.id);
+
       if (row.deleted_at) {
         deletedProjects.push(mapped);
       } else {
@@ -911,44 +1118,58 @@ export async function listCloudProjects(
       }
     }
 
-    if (!params.allOwnersForAdmin) {
-      saveUserCachedProjects(userId, activeProjects, options);
+    if (!includeAllOwners) {
+      saveUserCachedProjects(actorUserId, activeProjects, options);
       if (params.includeDeleted) {
-        saveUserDeletedCachedProjects(userId, deletedProjects, options);
+        saveUserDeletedCachedProjects(actorUserId, deletedProjects, options);
       }
     }
 
     return { ok: true, activeProjects, deletedProjects };
   } catch (err) {
+    const authOrPermErr = isPermissionOrAuthError(err);
     return {
       ok: false,
-      activeProjects: loadUserCachedProjects(userId, options),
-      deletedProjects: loadUserDeletedCachedProjects(userId, options),
+      activeProjects:
+        authOrPermErr || includeAllOwners ? [] : loadUserCachedProjects(actorUserId, options),
+      deletedProjects:
+        authOrPermErr || includeAllOwners
+          ? []
+          : loadUserDeletedCachedProjects(actorUserId, options),
       error: err instanceof Error ? err.message : 'Failed to load cloud projects.',
     };
   }
 }
 
+/**
+ * Inserts an immutable version snapshot row into `public.project_versions`.
+ * Strictly uses INSERT (never UPDATE or UPSERT) to comply with Migration 007's
+ * `REVOKE UPDATE ON TABLE public.project_versions FROM authenticated` policy.
+ */
 async function createVersionSnapshotRow(
   sb: SupabaseClient,
   row: DbProjectRow,
-  userId: string,
+  actorUserId: string,
   changeSummary: string
 ): Promise<void> {
-  await sb
-    .from('project_versions')
-    .upsert(
-      {
-        project_id: row.id,
-        owner_user_id: row.owner_user_id,
-        version_number: row.version,
-        change_summary: changeSummary,
-        project_data: row.project_data,
-        metadata: row.metadata ?? {},
-        created_by: userId,
-      },
-      { onConflict: 'project_id,version_number' }
-    );
+  const { error } = await sb.from('project_versions').insert({
+    project_id: row.id,
+    owner_user_id: row.owner_user_id,
+    version_number: row.version,
+    change_summary: changeSummary,
+    project_data: row.project_data,
+    metadata: row.metadata ?? {},
+    created_by: actorUserId,
+  });
+  if (error) {
+    const errCode = 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
+    const errMsg = String(error.message ?? '').toLowerCase();
+    // Ignore idempotent duplicate snapshot for the exact (project_id, version_number)
+    if (errCode === '23505' || errMsg.includes('duplicate key')) {
+      return;
+    }
+    throw new Error(error.message || 'Failed to record project version snapshot.');
+  }
 }
 
 export async function upsertCloudProject(
@@ -966,15 +1187,39 @@ export async function upsertCloudProject(
   const sb = getClient(options);
   const queueOnOffline = params.queueOnOffline !== false;
 
-  if (!sb || !isDeviceOnline(options)) {
+  if (!sb) {
     const offlineProject: ProjectData = {
       ...project,
       ownerUserId: project.ownerUserId ?? userId,
-      syncStatus: !sb ? 'local-only' : 'offline',
+      syncStatus: 'local-only',
     };
-    if (sb && queueOnOffline) {
+    return {
+      ok: false,
+      project: offlineProject,
+      queuedOffline: false,
+      error: 'Supabase is not configured; saved to local cache.',
+    };
+  }
+
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) {
+    return {
+      ok: false,
+      queuedOffline: false,
+      error: actor.error,
+    };
+  }
+  const actorUserId = actor.userId;
+
+  if (!isDeviceOnline(options)) {
+    const offlineProject: ProjectData = {
+      ...project,
+      ownerUserId: project.ownerUserId ?? actorUserId,
+      syncStatus: 'offline',
+    };
+    if (queueOnOffline) {
       enqueuePendingSyncOp(
-        userId,
+        actorUserId,
         {
           kind: 'upsert',
           clientProjectId: project.id,
@@ -990,16 +1235,16 @@ export async function upsertCloudProject(
     return {
       ok: false,
       project: offlineProject,
-      queuedOffline: Boolean(sb && queueOnOffline),
-      error: !sb
-        ? 'Supabase is not configured; saved to local cache.'
-        : 'Device is offline; queued for automatic cloud sync when online.',
+      queuedOffline: queueOnOffline,
+      error: 'Device is offline; queued for automatic cloud sync when online.',
     };
   }
 
   try {
     const result = await withExponentialBackoff(async (): Promise<UpsertCloudProjectResult> => {
-      // Check if project already exists in Supabase (by cloudId or owner + client_project_id)
+      // Check if project already exists in Supabase.
+      // When cloudId is present, fail closed if RLS denies access or row no longer exists —
+      // never silently fall through to INSERT a duplicate owned by the caller!
       let existingRow: DbProjectRow | null = null;
       if (project.cloudId) {
         const { data, error } = await sb
@@ -1009,12 +1254,17 @@ export async function upsertCloudProject(
           .maybeSingle();
         if (error) throw new Error(error.message);
         existingRow = (data as DbProjectRow | null) ?? null;
-      }
-      if (!existingRow) {
+        if (!existingRow) {
+          return {
+            ok: false,
+            error: 'Project not found or you do not have permission to modify it.',
+          };
+        }
+      } else {
         const { data, error } = await sb
           .from('user_projects')
           .select('*')
-          .eq('owner_user_id', userId)
+          .eq('owner_user_id', actorUserId)
           .eq('client_project_id', project.id)
           .maybeSingle();
         if (error) throw new Error(error.message);
@@ -1041,7 +1291,12 @@ export async function upsertCloudProject(
             remoteVersion: existingRow.version,
             localUpdatedAt: project.updatedAt,
             remoteUpdatedAt: existingRow.updated_at,
-            localProject: { ...project, cloudId: existingRow.id, syncStatus: 'conflict' },
+            localProject: {
+              ...project,
+              cloudId: existingRow.id,
+              ownerUserId: existingRow.owner_user_id,
+              syncStatus: 'conflict',
+            },
             remoteProject,
           },
           error: `Sync conflict detected: "${project.name}" was updated on another device (cloud v${existingRow.version} vs local v${expectedVersion}).`,
@@ -1059,20 +1314,20 @@ export async function upsertCloudProject(
         !params.createVersionSnapshot
       ) {
         const synced = mapDbRowToProject(existingRow);
-        clearPendingSyncOpsForProject(userId, project.id, options);
+        clearPendingSyncOpsForProject(actorUserId, project.id, options);
         return { ok: true, project: synced };
       }
 
       const metadata = extractProjectMetadata(project);
 
       if (!existingRow) {
-        // Insert new cloud project
+        // Insert new cloud project owned strictly by the verified authenticated user
         const cleanData = stripTransientCloudFields(project);
         const { data: inserted, error: insertErr } = await sb
           .from('user_projects')
           .insert({
             client_project_id: project.id,
-            owner_user_id: userId,
+            owner_user_id: actorUserId,
             name: project.name.trim() || 'Untitled Project',
             ref_code: project.refCode || '',
             project_type: project.projectType || 'Residential',
@@ -1083,7 +1338,7 @@ export async function upsertCloudProject(
             project_data: cleanData,
             version: 1,
             content_hash: contentHash,
-            last_modified_by: userId,
+            last_modified_by: actorUserId,
             deleted_at: null,
           })
           .select('*')
@@ -1095,9 +1350,9 @@ export async function upsertCloudProject(
 
         let insertedRow = inserted as DbProjectRow;
 
-        // Offload large base64 drawing underlay to Supabase Storage if present
+        // Offload large base64 drawing underlay to Supabase Storage under project owner's folder
         const offloaded = await offloadHeavyOverlayToStorage(
-          userId,
+          insertedRow.owner_user_id,
           insertedRow.id,
           project,
           options
@@ -1121,21 +1376,21 @@ export async function upsertCloudProject(
           }
         }
 
-        // Always create version 1 snapshot on initial creation
+        // Always create append-only version 1 snapshot on initial creation
         await createVersionSnapshotRow(
           sb,
           insertedRow,
-          userId,
+          actorUserId,
           params.changeSummary || 'Initial project creation'
         );
 
-        clearPendingSyncOpsForProject(userId, project.id, options);
+        clearPendingSyncOpsForProject(actorUserId, project.id, options);
         return { ok: true, project: mapDbRowToProject(insertedRow) };
       }
 
-      // Update existing cloud project with atomic optimistic version check
+      // Update existing cloud project while strictly preserving existingRow.owner_user_id
       const offloadedProject = await offloadHeavyOverlayToStorage(
-        userId,
+        existingRow.owner_user_id,
         existingRow.id,
         project,
         options
@@ -1155,7 +1410,7 @@ export async function upsertCloudProject(
           project_data: cleanData,
           version: nextVersion,
           content_hash: computeProjectContentHash(offloadedProject),
-          last_modified_by: userId,
+          last_modified_by: actorUserId,
           deleted_at: null,
         })
         .eq('id', existingRow.id);
@@ -1169,7 +1424,7 @@ export async function upsertCloudProject(
 
       const updatedRow = Array.isArray(updatedRows) ? (updatedRows[0] as DbProjectRow | undefined) : undefined;
       if (!updatedRow) {
-        // Race condition: another device incremented version mid-flight
+        // Race condition: another device incremented version mid-flight, or RLS blocked UPDATE
         const { data: latest } = await sb
           .from('user_projects')
           .select('*')
@@ -1177,21 +1432,29 @@ export async function upsertCloudProject(
           .maybeSingle();
         if (latest) {
           const latestRow = latest as DbProjectRow;
-          return {
-            ok: false,
-            conflict: {
-              clientProjectId: project.id,
-              cloudId: latestRow.id,
-              projectName: project.name,
-              localVersion: expectedVersion ?? existingRow.version,
-              remoteVersion: latestRow.version,
-              localUpdatedAt: project.updatedAt,
-              remoteUpdatedAt: latestRow.updated_at,
-              localProject: { ...project, cloudId: latestRow.id, syncStatus: 'conflict' },
-              remoteProject: mapDbRowToProject(latestRow),
-            },
-            error: `Sync conflict detected while saving "${project.name}".`,
-          };
+          if (latestRow.version > existingRow.version) {
+            return {
+              ok: false,
+              conflict: {
+                clientProjectId: project.id,
+                cloudId: latestRow.id,
+                projectName: project.name,
+                localVersion: expectedVersion ?? existingRow.version,
+                remoteVersion: latestRow.version,
+                localUpdatedAt: project.updatedAt,
+                remoteUpdatedAt: latestRow.updated_at,
+                localProject: {
+                  ...project,
+                  cloudId: latestRow.id,
+                  ownerUserId: latestRow.owner_user_id,
+                  syncStatus: 'conflict',
+                },
+                remoteProject: mapDbRowToProject(latestRow),
+              },
+              error: `Sync conflict detected while saving "${project.name}".`,
+            };
+          }
+          throw new Error('Permission denied: could not update project row.');
         }
         throw new Error('Could not confirm updated project row.');
       }
@@ -1200,21 +1463,27 @@ export async function upsertCloudProject(
         await createVersionSnapshotRow(
           sb,
           updatedRow,
-          userId,
+          actorUserId,
           params.changeSummary || `Saved revision v${nextVersion}`
         );
       }
 
-      clearPendingSyncOpsForProject(userId, project.id, options);
-      return { ok: true, project: mapDbRowToProject(updatedRow) };
+      clearPendingSyncOpsForProject(actorUserId, project.id, options);
+      const mappedUpdated = mapDbRowToProject(updatedRow);
+      // Preserve workspace disambiguated ID if caller edited a colliding foreign project
+      if (project.id.includes(`::${updatedRow.id}`)) {
+        mappedUpdated.id = project.id;
+      }
+      return { ok: true, project: mappedUpdated };
     }, options);
 
     return result;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Cloud save failed.';
-    if (queueOnOffline) {
+    const shouldQueue = queueOnOffline && !isPermissionOrAuthError(err);
+    if (shouldQueue) {
       enqueuePendingSyncOp(
-        userId,
+        actorUserId,
         {
           kind: 'upsert',
           clientProjectId: project.id,
@@ -1230,8 +1499,8 @@ export async function upsertCloudProject(
     }
     return {
       ok: false,
-      project: { ...project, syncStatus: 'pending' },
-      queuedOffline: queueOnOffline,
+      project: shouldQueue ? { ...project, syncStatus: 'pending' } : undefined,
+      queuedOffline: shouldQueue,
       error: errMsg,
     };
   }
@@ -1300,50 +1569,64 @@ export async function softDeleteCloudProject(
   const deletedAt = new Date().toISOString();
   const sb = getClient(options);
 
-  if (!sb || !isDeviceOnline(options)) {
-    if (sb) {
-      enqueuePendingSyncOp(
-        userId,
-        {
-          kind: 'soft-delete',
-          clientProjectId: project.id,
-          cloudId: project.cloudId,
-          projectSnapshot: { ...project, deletedAt },
-        },
-        options
-      );
-    }
-    return { ok: true, deletedAt, queuedOffline: Boolean(sb) };
+  if (!sb) {
+    return { ok: true, deletedAt, queuedOffline: false };
+  }
+
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) {
+    return { ok: false, queuedOffline: false, error: actor.error };
+  }
+  const actorUserId = actor.userId;
+
+  if (!isDeviceOnline(options)) {
+    enqueuePendingSyncOp(
+      actorUserId,
+      {
+        kind: 'soft-delete',
+        clientProjectId: project.id,
+        cloudId: project.cloudId,
+        projectSnapshot: { ...project, deletedAt },
+      },
+      options
+    );
+    return { ok: true, deletedAt, queuedOffline: true };
   }
 
   try {
     await withExponentialBackoff(async () => {
       let query = sb
         .from('user_projects')
-        .update({ deleted_at: deletedAt, last_modified_by: userId });
+        .update({ deleted_at: deletedAt, last_modified_by: actorUserId });
       query = project.cloudId
         ? query.eq('id', project.cloudId)
-        : query.eq('owner_user_id', userId).eq('client_project_id', project.id);
-      const { error } = await query;
+        : query.eq('owner_user_id', actorUserId).eq('client_project_id', project.id);
+      const { data: updatedRows, error } = await query.select('id');
       if (error) throw new Error(error.message);
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new Error('Project not found or you do not have permission to delete it.');
+      }
     }, options);
 
-    clearPendingSyncOpsForProject(userId, project.id, options);
+    clearPendingSyncOpsForProject(actorUserId, project.id, options);
     return { ok: true, deletedAt };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Failed to delete project in cloud.';
-    enqueuePendingSyncOp(
-      userId,
-      {
-        kind: 'soft-delete',
-        clientProjectId: project.id,
-        cloudId: project.cloudId,
-        projectSnapshot: { ...project, deletedAt },
-        lastError: errMsg,
-      },
-      options
-    );
-    return { ok: false, deletedAt, queuedOffline: true, error: errMsg };
+    const shouldQueue = !isPermissionOrAuthError(err);
+    if (shouldQueue) {
+      enqueuePendingSyncOp(
+        actorUserId,
+        {
+          kind: 'soft-delete',
+          clientProjectId: project.id,
+          cloudId: project.cloudId,
+          projectSnapshot: { ...project, deletedAt },
+          lastError: errMsg,
+        },
+        options
+      );
+    }
+    return { ok: false, deletedAt: shouldQueue ? deletedAt : undefined, queuedOffline: shouldQueue, error: errMsg };
   }
 }
 
@@ -1354,43 +1637,65 @@ export async function restoreCloudProject(
 ): Promise<{ ok: boolean; project?: ProjectData; queuedOffline?: boolean; error?: string }> {
   const sb = getClient(options);
 
-  if (!sb || !isDeviceOnline(options)) {
+  if (!sb) {
     const restoredLocal: ProjectData = {
       ...project,
       deletedAt: null,
       updatedAt: new Date().toISOString(),
-      syncStatus: sb ? 'offline' : 'local-only',
+      syncStatus: 'local-only',
     };
-    if (sb) {
-      enqueuePendingSyncOp(
-        userId,
-        {
-          kind: 'restore',
-          clientProjectId: project.id,
-          cloudId: project.cloudId,
-          projectSnapshot: restoredLocal,
-        },
-        options
-      );
-    }
-    return { ok: true, project: restoredLocal, queuedOffline: Boolean(sb) };
+    return { ok: true, project: restoredLocal, queuedOffline: false };
+  }
+
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) {
+    return { ok: false, queuedOffline: false, error: actor.error };
+  }
+  const actorUserId = actor.userId;
+
+  if (!isDeviceOnline(options)) {
+    const restoredLocal: ProjectData = {
+      ...project,
+      deletedAt: null,
+      updatedAt: new Date().toISOString(),
+      syncStatus: 'offline',
+    };
+    enqueuePendingSyncOp(
+      actorUserId,
+      {
+        kind: 'restore',
+        clientProjectId: project.id,
+        cloudId: project.cloudId,
+        projectSnapshot: restoredLocal,
+      },
+      options
+    );
+    return { ok: true, project: restoredLocal, queuedOffline: true };
   }
 
   try {
     const restoredRow = await withExponentialBackoff(async () => {
       let query = sb
         .from('user_projects')
-        .update({ deleted_at: null, last_modified_by: userId });
+        .update({ deleted_at: null, last_modified_by: actorUserId });
       query = project.cloudId
         ? query.eq('id', project.cloudId)
-        : query.eq('owner_user_id', userId).eq('client_project_id', project.id);
+        : query.eq('owner_user_id', actorUserId).eq('client_project_id', project.id);
       const { data, error } = await query.select('*').single();
-      if (error || !data) throw new Error(error?.message || 'Project could not be restored.');
+      if (error || !data) {
+        throw new Error(
+          error?.message || 'Project could not be restored or you do not have permission.'
+        );
+      }
       return data as DbProjectRow;
     }, options);
 
-    clearPendingSyncOpsForProject(userId, project.id, options);
-    return { ok: true, project: mapDbRowToProject(restoredRow) };
+    clearPendingSyncOpsForProject(actorUserId, project.id, options);
+    const mapped = mapDbRowToProject(restoredRow);
+    if (project.id.includes(`::${restoredRow.id}`)) {
+      mapped.id = project.id;
+    }
+    return { ok: true, project: mapped };
   } catch (err) {
     return {
       ok: false,
@@ -1406,28 +1711,54 @@ export async function permanentlyDeleteCloudProject(
 ): Promise<{ ok: boolean; error?: string }> {
   const sb = getClient(options);
   if (!sb) return { ok: true };
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) return { ok: false, error: actor.error };
+  const actorUserId = actor.userId;
+
   if (!isDeviceOnline(options)) {
     return { ok: false, error: 'Permanent deletion requires an active internet connection.' };
   }
 
   try {
-    // Delete associated storage objects first
+    // Verify project accessibility first and collect attachment storage paths before CASCADE delete
+    let storagePathsToRemove: string[] = [];
     if (project.cloudId) {
-      const { attachments } = await listProjectAttachments(project.cloudId, options);
-      const paths = attachments.map((a) => a.storagePath).filter((p) => validateProjectStoragePath(p));
-      if (paths.length > 0) {
-        await sb.storage.from(PROJECT_ASSETS_BUCKET).remove(paths).catch(() => {});
+      const { data: targetRow, error: checkErr } = await sb
+        .from('user_projects')
+        .select('id')
+        .eq('id', project.cloudId)
+        .maybeSingle();
+      if (checkErr) return { ok: false, error: checkErr.message };
+      if (!targetRow) {
+        return {
+          ok: false,
+          error: 'Project not found or you do not have permission to delete it.',
+        };
       }
+      const { attachments } = await listProjectAttachments(project.cloudId, options);
+      storagePathsToRemove = attachments
+        .map((a) => a.storagePath)
+        .filter((p) => validateProjectStoragePath(p));
     }
 
     let query = sb.from('user_projects').delete();
     query = project.cloudId
       ? query.eq('id', project.cloudId)
-      : query.eq('owner_user_id', userId).eq('client_project_id', project.id);
-    const { error } = await query;
+      : query.eq('owner_user_id', actorUserId).eq('client_project_id', project.id);
+    const { data: deletedRows, error } = await query.select('id');
     if (error) return { ok: false, error: error.message };
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      return {
+        ok: false,
+        error: 'Project not found or you do not have permission to delete it.',
+      };
+    }
 
-    clearPendingSyncOpsForProject(userId, project.id, options);
+    if (storagePathsToRemove.length > 0) {
+      await sb.storage.from(PROJECT_ASSETS_BUCKET).remove(storagePathsToRemove).catch(() => {});
+    }
+
+    clearPendingSyncOpsForProject(actorUserId, project.id, options);
     return { ok: true };
   } catch (err) {
     return {
@@ -1443,6 +1774,8 @@ export async function listProjectVersions(
 ): Promise<{ ok: boolean; versions: ProjectVersionRecord[]; error?: string }> {
   const sb = getClient(options);
   if (!sb) return { ok: false, versions: [], error: 'Supabase not configured.' };
+  const actor = await resolveVerifiedActorUserId(sb, 'verified-by-rls');
+  if (!actor.ok) return { ok: false, versions: [], error: actor.error };
   try {
     const { data, error } = await sb
       .from('project_versions')
@@ -1467,6 +1800,39 @@ export async function listProjectVersions(
   }
 }
 
+export async function deleteProjectVersion(
+  versionId: string,
+  options?: CloudStorageDriverOptions
+): Promise<{ ok: boolean; error?: string }> {
+  const sb = getClient(options);
+  if (!sb) return { ok: false, error: 'Supabase not configured.' };
+  const actor = await resolveVerifiedActorUserId(sb, 'verified-by-rls');
+  if (!actor.ok) return { ok: false, error: actor.error };
+  if (!isDeviceOnline(options)) {
+    return { ok: false, error: 'Deleting a version snapshot requires an active internet connection.' };
+  }
+  try {
+    const { data: deletedRows, error } = await sb
+      .from('project_versions')
+      .delete()
+      .eq('id', versionId)
+      .select('id');
+    if (error) return { ok: false, error: error.message };
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      return {
+        ok: false,
+        error: 'Version snapshot not found or you do not have permission to delete it.',
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to delete project version.',
+    };
+  }
+}
+
 export async function restoreProjectVersion(
   userId: string,
   currentProject: ProjectData,
@@ -1475,6 +1841,10 @@ export async function restoreProjectVersion(
 ): Promise<UpsertCloudProjectResult> {
   const sb = getClient(options);
   if (!sb) return { ok: false, error: 'Supabase not configured.' };
+  const actor = await resolveVerifiedActorUserId(sb, userId);
+  if (!actor.ok) return { ok: false, error: actor.error };
+  const actorUserId = actor.userId;
+
   try {
     const { data, error } = await sb
       .from('project_versions')
@@ -1482,27 +1852,39 @@ export async function restoreProjectVersion(
       .eq('id', versionId)
       .single();
     if (error || !data) {
-      return { ok: false, error: error?.message || 'Version snapshot not found.' };
+      return {
+        ok: false,
+        error: error?.message || 'Version snapshot not found or access denied.',
+      };
     }
     const ver = mapDbVersionRow(data as DbVersionRow);
+    if (currentProject.cloudId && ver.projectId !== currentProject.cloudId) {
+      return {
+        ok: false,
+        error: 'Selected version snapshot does not belong to this project.',
+      };
+    }
     if (!ver.projectData) {
       return { ok: false, error: 'Version snapshot contains no project data.' };
     }
+    // Strictly preserve original project ownership when restoring a version (including by SUPER_ADMIN)
+    const preservedOwnerId = ver.ownerUserId || currentProject.ownerUserId || actorUserId;
     const restored: ProjectData = {
       ...ver.projectData,
       id: currentProject.id,
-      cloudId: currentProject.cloudId,
-      ownerUserId: userId,
+      cloudId: currentProject.cloudId ?? ver.projectId,
+      ownerUserId: preservedOwnerId,
       cloudVersion: currentProject.cloudVersion,
       updatedAt: new Date().toISOString(),
     };
     return upsertCloudProject(
-      userId,
+      actorUserId,
       restored,
       {
         expectedVersion: currentProject.cloudVersion,
         changeSummary: `Restored from version v${ver.versionNumber}`,
         createVersionSnapshot: true,
+        queueOnOffline: false,
       },
       options
     );
@@ -1849,12 +2231,14 @@ export async function resolveProjectConflict(
       {
         ...conflict.localProject,
         cloudId: conflict.cloudId,
+        ownerUserId: conflict.remoteProject.ownerUserId ?? conflict.localProject.ownerUserId,
         cloudVersion: conflict.remoteVersion,
       },
       {
         forceOverwrite: true,
         changeSummary: `Conflict resolved: kept local version over cloud v${conflict.remoteVersion}`,
         createVersionSnapshot: true,
+        queueOnOffline: false,
       },
       options
     );
@@ -1900,16 +2284,30 @@ export function subscribeToUserProjectsRealtime(
     return () => {};
   }
 
+  const subscribeAllOwners = Boolean(options?.allOwnersForSuperAdmin);
+  const channelName = subscribeAllOwners
+    ? `bluespace-projects-superadmin-${userId}`
+    : `bluespace-projects-${userId}`;
+
+  const changeFilter: {
+    event: '*';
+    schema: 'public';
+    table: 'user_projects';
+    filter?: string;
+  } = {
+    event: '*',
+    schema: 'public',
+    table: 'user_projects',
+  };
+  if (!subscribeAllOwners) {
+    changeFilter.filter = `owner_user_id=eq.${userId}`;
+  }
+
   const channel = sb
-    .channel(`bluespace-projects-${userId}`)
+    .channel(channelName)
     .on(
       'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'user_projects',
-        filter: `owner_user_id=eq.${userId}`,
-      },
+      changeFilter,
       (payload: {
         eventType: string;
         new?: Record<string, unknown>;
@@ -1917,6 +2315,9 @@ export function subscribeToUserProjectsRealtime(
       }) => {
         if (payload.eventType === 'DELETE') {
           const oldRow = payload.old as Partial<DbProjectRow> | undefined;
+          if (!subscribeAllOwners && oldRow?.owner_user_id && oldRow.owner_user_id !== userId) {
+            return;
+          }
           if (oldRow?.id) {
             callbacks.onHardDelete(oldRow.id, oldRow.client_project_id);
           }
@@ -1924,6 +2325,9 @@ export function subscribeToUserProjectsRealtime(
         }
         const newRow = payload.new as DbProjectRow | undefined;
         if (!newRow || !newRow.id) return;
+        if (!subscribeAllOwners && newRow.owner_user_id !== userId) {
+          return;
+        }
         const mapped = mapDbRowToProject(newRow);
         if (newRow.deleted_at) {
           callbacks.onSoftDelete(mapped);

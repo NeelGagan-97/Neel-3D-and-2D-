@@ -5,6 +5,7 @@ import {
   fetchCauveryImportStatus,
   getCentralStorageBackend,
   hydrateCentralCatalogue,
+  importCentralCatalogueProducts,
   inferMappedItemType,
   loadCatalogueManufacturers,
   loadCatalogueProducts,
@@ -13,7 +14,6 @@ import {
   removeCentralCatalogueProduct,
   removeCentralManufacturer,
   resolveProductWithVariant,
-  saveCatalogueProducts,
   saveCentralCatalogueProduct,
   saveCentralManufacturer,
   subscribeCentralCatalogue,
@@ -28,6 +28,12 @@ import {
 } from '../types/catalogue';
 import { CircuitId } from '../types/design';
 import { CIRCUITS, formatINR } from '../data/presets';
+import { useAuth } from '../context/AuthContext';
+import {
+  isApprovedAdmin,
+  isApprovedSuperAdmin,
+  isApprovedUser,
+} from '../utils/authValidation';
 import {
   sanitizeSafeCatalogueImageUrl,
   sanitizeSafeUrl,
@@ -37,7 +43,7 @@ import {
 interface ProductCatalogueModalProps {
   open: boolean;
   onClose: () => void;
-  isAdmin: boolean;
+  isAdmin?: boolean;
   activeCircuit?: CircuitId;
   onAddProductToProject: (product: ProductCatalogueItem) => void;
   onAssignCableToCircuit?: (product: ProductCatalogueItem, circuit: CircuitId) => void;
@@ -117,9 +123,34 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   onAddProductToProject,
   onAssignCableToCircuit,
 }) => {
-  const [products, setProducts] = useState<ProductCatalogueItem[]>(() => loadCatalogueProducts());
+  const {
+    isAuthenticated,
+    isApproved,
+    isAdmin: authIsAdmin,
+    isSuperAdmin: authIsSuperAdmin,
+    profile,
+    user,
+    verifyProfile,
+  } = useAuth();
+
+  const verifiedUserId = isAuthenticated && user ? user.id : null;
+  const canReadCatalogue =
+    isAuthenticated && isApproved && isApprovedUser(profile, verifiedUserId);
+  const canManageCatalogue =
+    canReadCatalogue &&
+    authIsAdmin &&
+    isApprovedAdmin(profile, verifiedUserId) &&
+    isAdmin !== false;
+  const isVerifiedSuperAdmin =
+    canManageCatalogue &&
+    authIsSuperAdmin &&
+    isApprovedSuperAdmin(profile, verifiedUserId);
+
+  const [products, setProducts] = useState<ProductCatalogueItem[]>(() =>
+    canReadCatalogue ? loadCatalogueProducts() : []
+  );
   const [manufacturers, setManufacturers] = useState<ManufacturerReference[]>(() =>
-    loadCatalogueManufacturers()
+    canReadCatalogue ? loadCatalogueManufacturers() : []
   );
   const [storageBackend, setStorageBackend] = useState<'supabase' | 'local-store'>(() =>
     getCentralStorageBackend()
@@ -140,13 +171,17 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const [editingMfgSlug, setEditingMfgSlug] = useState<string | null>(null);
   const [mfgForm, setMfgForm] = useState<ManufacturerFormState>(EMPTY_MANUFACTURER_FORM);
   const [showMfgForm, setShowMfgForm] = useState(false);
+  const [savingManufacturer, setSavingManufacturer] = useState(false);
+  const [deletingMfgSlug, setDeletingMfgSlug] = useState<string | null>(null);
 
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [targetCircuit, setTargetCircuit] = useState<CircuitId>(activeCircuit);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ProductFormState>(EMPTY_FORM);
   const [savingProduct, setSavingProduct] = useState(false);
+  const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [importingSpreadsheet, setImportingSpreadsheet] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -157,18 +192,53 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const importInputRef = useRef<HTMLInputElement>(null);
   const imageUploadInputRef = useRef<HTMLInputElement>(null);
 
+  // Re-verify actual Supabase employee_profiles role & approval status whenever modal opens
+  // so promotions/demotions or revocations take effect immediately without page reload.
+  useEffect(() => {
+    if (!open || !isAuthenticated) return;
+    void verifyProfile();
+  }, [open, isAuthenticated, verifyProfile]);
+
+  // Immediately revoke write views/forms if role is demoted to EMPLOYEE while modal is open
+  useEffect(() => {
+    if (canManageCatalogue) return;
+    if (tab === 'admin') {
+      setTab('browse');
+      setNotice({
+        kind: 'err',
+        text: 'Administrator permissions are not active for your account. Catalogue is in read-only mode.',
+      });
+    }
+    setShowMfgForm(false);
+    setEditingId(null);
+    setEditingMfgSlug(null);
+    setConfirmDeleteId(null);
+    setImportStatus(null);
+  }, [canManageCatalogue, tab]);
+
   // Hydrate central catalogue on open & subscribe to live store updates
   useEffect(() => {
     const unsub = subscribeCentralCatalogue(() => {
+      if (!canReadCatalogue) {
+        setProducts([]);
+        setManufacturers([]);
+        return;
+      }
       setProducts(loadCatalogueProducts());
       setManufacturers(loadCatalogueManufacturers());
       setStorageBackend(getCentralStorageBackend());
     });
     return unsub;
-  }, []);
+  }, [canReadCatalogue]);
 
   useEffect(() => {
     if (!open) return;
+    if (!canReadCatalogue) {
+      setProducts([]);
+      setManufacturers([]);
+      setImportStatus(null);
+      return;
+    }
     let active = true;
     setLoadingCentral(true);
     hydrateCentralCatalogue(true)
@@ -177,23 +247,28 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         setProducts(res.products);
         setManufacturers(res.manufacturers);
         setStorageBackend(res.storageBackend);
+        if (res.error) {
+          setNotice({ kind: 'err', text: res.error });
+        }
       })
       .finally(() => {
         if (active) setLoadingCentral(false);
       });
-    if (isAdmin) {
+    if (canManageCatalogue) {
       fetchCauveryImportStatus().then((res) => {
         if (active && res.ok && res.status) setImportStatus(res.status);
       });
+    } else {
+      setImportStatus(null);
     }
     return () => {
       active = false;
     };
-  }, [open, isAdmin]);
+  }, [open, canReadCatalogue, canManageCatalogue]);
 
   // Poll Cauvery import status while running
   useEffect(() => {
-    if (!open || !isAdmin || importStatus?.status !== 'running') return;
+    if (!open || !canManageCatalogue || importStatus?.status !== 'running') return;
     const timer = window.setInterval(async () => {
       const res = await fetchCauveryImportStatus();
       if (res.ok && res.status) {
@@ -204,7 +279,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [open, isAdmin, importStatus?.status]);
+  }, [open, canManageCatalogue, importStatus?.status]);
 
   useEffect(() => {
     setTargetCircuit(activeCircuit);
@@ -341,6 +416,13 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   };
 
   const startEdit = (item: ProductCatalogueItem) => {
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can edit catalogue products.',
+      });
+      return;
+    }
     setEditingId(item.id);
     setForm({
       category: item.category,
@@ -374,7 +456,14 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const handleImageFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !isAdmin) return;
+    if (!file) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can upload product images.',
+      });
+      return;
+    }
     setUploadingImage(true);
     try {
       const uploaded = await uploadCatalogueProductImage(file);
@@ -404,7 +493,13 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
 
   const handleSaveForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can save catalogue products.',
+      });
+      return;
+    }
     const name = form.productName.trim();
     if (!name) {
       setNotice({ kind: 'err', text: 'Product name is required.' });
@@ -519,24 +614,43 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   };
 
   const handleDeleteProduct = async (id: string) => {
-    if (!isAdmin) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can delete catalogue products.',
+      });
+      return;
+    }
+    setDeletingProductId(id);
     try {
-      await removeCentralCatalogueProduct(id);
-      setProducts(loadCatalogueProducts());
+      const res = await removeCentralCatalogueProduct(id);
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to delete product.');
+      }
+      setProducts(res.products);
       setCompareIds((prev) => prev.filter((x) => x !== id));
       setConfirmDeleteId(null);
       setNotice({ kind: 'ok', text: 'Removed product from central catalogue.' });
     } catch (err) {
+      setConfirmDeleteId(null);
       setNotice({
         kind: 'err',
         text: err instanceof Error ? err.message : 'Failed to delete product.',
       });
+    } finally {
+      setDeletingProductId(null);
     }
   };
 
   const handleSaveManufacturer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can manage manufacturers.',
+      });
+      return;
+    }
     const name = mfgForm.name.trim();
     if (!name) {
       setNotice({ kind: 'err', text: 'Manufacturer name is required.' });
@@ -549,6 +663,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         return;
       }
     }
+    setSavingManufacturer(true);
     try {
       const slug =
         editingMfgSlug ||
@@ -556,7 +671,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-+|-+$/g, '');
-      await saveCentralManufacturer({
+      const res = await saveCentralManufacturer({
         slug,
         name,
         websiteUrl: sanitizeSafeUrl(mfgForm.websiteUrl) ?? '',
@@ -565,7 +680,10 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
           mfgForm.primaryCategories.length > 0 ? mfgForm.primaryCategories : ['Switches'],
         source: 'admin-entry',
       });
-      setManufacturers(loadCatalogueManufacturers());
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to save manufacturer.');
+      }
+      setManufacturers(res.manufacturers);
       setEditingMfgSlug(null);
       setMfgForm(EMPTY_MANUFACTURER_FORM);
       setShowMfgForm(false);
@@ -575,25 +693,45 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         kind: 'err',
         text: err instanceof Error ? err.message : 'Failed to save manufacturer.',
       });
+    } finally {
+      setSavingManufacturer(false);
     }
   };
 
   const handleDeleteManufacturer = async (slug: string, name: string) => {
-    if (!isAdmin) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can delete manufacturers.',
+      });
+      return;
+    }
+    setDeletingMfgSlug(slug);
     try {
-      await removeCentralManufacturer(slug);
-      setManufacturers(loadCatalogueManufacturers());
+      const res = await removeCentralManufacturer(slug);
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to remove manufacturer.');
+      }
+      setManufacturers(res.manufacturers);
       setNotice({ kind: 'ok', text: `Removed manufacturer "${name}" from directory.` });
     } catch (err) {
       setNotice({
         kind: 'err',
         text: err instanceof Error ? err.message : 'Failed to remove manufacturer.',
       });
+    } finally {
+      setDeletingMfgSlug(null);
     }
   };
 
   const handleTriggerImport = async (resume: boolean) => {
-    if (!isAdmin) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can run catalogue imports.',
+      });
+      return;
+    }
     setBusyImportAction(true);
     try {
       const res = await triggerCauveryImport(resume);
@@ -618,11 +756,20 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   };
 
   const handlePauseImport = async () => {
-    if (!isAdmin) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can pause catalogue imports.',
+      });
+      return;
+    }
     setBusyImportAction(true);
     try {
       const res = await pauseCauveryImport();
-      if (res.ok && res.status) setImportStatus(res.status);
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to pause import.');
+      }
+      if (res.status) setImportStatus(res.status);
       setNotice({
         kind: 'ok',
         text: 'Pause requested — checkpoint saved after current page. You can resume anytime.',
@@ -640,7 +787,15 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const handleSpreadsheetImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !isAdmin) return;
+    if (!file) return;
+    if (!canManageCatalogue) {
+      setNotice({
+        kind: 'err',
+        text: 'Permission denied: Only Administrators and the Super Admin can import catalogue spreadsheets.',
+      });
+      return;
+    }
+    setImportingSpreadsheet(true);
     try {
       const buffer = await file.arrayBuffer();
       const res = await parseCatalogueSpreadsheet(buffer, {
@@ -655,12 +810,15 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         });
         return;
       }
-      const merged = [...res.items, ...products];
-      saveCatalogueProducts(merged);
-      setProducts(merged);
+      const persisted = await importCentralCatalogueProducts(res.items);
+      if (!persisted.ok) {
+        throw new Error(persisted.error || 'Failed to save imported catalogue products.');
+      }
+      setProducts(persisted.products);
+      setManufacturers(loadCatalogueManufacturers());
       setNotice({
         kind: 'ok',
-        text: `Imported ${res.items.length} catalogue product(s) from ${file.name}${
+        text: `Imported ${persisted.importedCount} catalogue product(s) from ${file.name}${
           res.errors.length > 0 ? ` (${res.errors.length} row warning(s))` : ''
         }.`,
       });
@@ -670,6 +828,8 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
         kind: 'err',
         text: err instanceof Error ? err.message : 'Failed to import uploaded spreadsheet.',
       });
+    } finally {
+      setImportingSpreadsheet(false);
     }
   };
 
@@ -686,14 +846,21 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
           <div>
             <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-secondary">
               BLUE SPACE CENTRAL ELECTRICAL CATALOGUE ·{' '}
-              {storageBackend === 'supabase' ? 'SUPABASE DB & STORAGE' : 'PERMANENT HOSTED STORE'}
+              {storageBackend === 'supabase' ? 'SUPABASE DB & STORAGE' : 'PERMANENT HOSTED STORE'} ·{' '}
+              {isVerifiedSuperAdmin
+                ? 'SUPER ADMIN · FULL ACCESS'
+                : canManageCatalogue
+                  ? 'ADMIN · FULL ACCESS'
+                  : canReadCatalogue
+                    ? 'EMPLOYEE · READ-ONLY'
+                    : 'ACCESS RESTRICTED'}
             </p>
             <h2 className="font-headline text-lg font-semibold text-on-surface mt-0.5">
               Electrical Product Catalogue &amp; Manufacturer Directory
             </h2>
           </div>
           <div className="flex items-center gap-2">
-            {isAdmin && (
+            {canManageCatalogue && (
               <>
                 <button
                   type="button"
@@ -705,11 +872,12 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={importingSpreadsheet}
                   onClick={() => importInputRef.current?.click()}
-                  className="px-2.5 py-1.5 text-[11px] font-label border border-secondary/40 bg-secondary/10 text-secondary hover:bg-secondary/20 transition-colors cursor-pointer flex items-center gap-1"
+                  className="px-2.5 py-1.5 text-[11px] font-label border border-secondary/40 bg-secondary/10 text-secondary hover:bg-secondary/20 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1"
                 >
                   <span className="material-symbols-outlined text-[15px]">upload_file</span>
-                  Import Excel / CSV
+                  {importingSpreadsheet ? 'Importing...' : 'Import Excel / CSV'}
                 </button>
                 <input
                   ref={importInputRef}
@@ -731,6 +899,19 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
           </div>
         </div>
 
+        {!canReadCatalogue ? (
+          <div className="p-8 text-center space-y-3 bg-surface">
+            <span className="material-symbols-outlined text-[40px] text-secondary">lock</span>
+            <h3 className="font-headline text-base text-on-surface">
+              Approved Account Required
+            </h3>
+            <p className="text-xs text-on-surface-variant max-w-md mx-auto leading-relaxed">
+              Sign in with an approved Blue Space employee or administrator account to access the
+              central electrical product catalogue and manufacturer directory.
+            </p>
+          </div>
+        ) : (
+        <>
         {/* Navigation Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-outline bg-surface">
           <div className="flex flex-wrap items-center gap-1">
@@ -746,7 +927,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                 icon: 'factory',
               },
               { id: 'compare', label: `Compare (${compareIds.length}/3)`, icon: 'compare_arrows' },
-              ...(isAdmin
+              ...(canManageCatalogue
                 ? [
                     {
                       id: 'admin',
@@ -919,11 +1100,11 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                   <p className="text-xs text-on-surface-variant max-w-2xl mx-auto leading-relaxed">
                     Blue Space never fabricates manufacturer model numbers, specifications, or
                     prices.{' '}
-                    {isAdmin
+                    {canManageCatalogue
                       ? 'Use Admin & Sync to run the resumable Cauvery Powers catalogue import, add verified SKUs manually, or upload an Excel / CSV price list.'
                       : 'Ask an administrator to sync the central electrical product catalogue.'}
                   </p>
-                  {isAdmin && !loadingCentral && (
+                  {canManageCatalogue && !loadingCentral && (
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                       <button
                         type="button"
@@ -1164,7 +1345,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                               {isCompared ? 'Compared' : 'Compare'}
                             </button>
 
-                            {isAdmin && (
+                            {canManageCatalogue && (
                               <>
                                 <button
                                   type="button"
@@ -1179,16 +1360,18 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                                 {confirmDeleteId === rawItem.id ? (
                                   <button
                                     type="button"
+                                    disabled={deletingProductId === rawItem.id}
                                     onClick={() => handleDeleteProduct(rawItem.id)}
-                                    className="px-2 py-1 text-[10px] font-mono bg-red-700 text-white cursor-pointer"
+                                    className="px-2 py-1 text-[10px] font-mono bg-red-700 text-white cursor-pointer disabled:opacity-50"
                                   >
-                                    Confirm
+                                    {deletingProductId === rawItem.id ? 'Deleting...' : 'Confirm'}
                                   </button>
                                 ) : (
                                   <button
                                     type="button"
+                                    disabled={deletingProductId === rawItem.id}
                                     onClick={() => setConfirmDeleteId(rawItem.id)}
-                                    className="p-1.5 border border-outline bg-surface-container text-on-surface-variant hover:text-red-400 cursor-pointer"
+                                    className="p-1.5 border border-outline bg-surface-container text-on-surface-variant hover:text-red-400 cursor-pointer disabled:opacity-50"
                                     title="Delete product"
                                   >
                                     <span className="material-symbols-outlined text-[14px]">
@@ -1252,7 +1435,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                     placeholder="Filter manufacturers..."
                     className="px-2.5 py-1.5 text-xs bg-surface-container border border-outline text-on-surface"
                   />
-                  {isAdmin && (
+                  {canManageCatalogue && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1268,7 +1451,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                 </div>
               </div>
 
-              {isAdmin && showMfgForm && (
+              {canManageCatalogue && showMfgForm && (
                 <form
                   onSubmit={handleSaveManufacturer}
                   className="border border-primary/60 bg-surface-container-low p-4 space-y-3 text-xs"
@@ -1318,9 +1501,10 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="submit"
-                      className="px-3.5 py-1.5 bg-primary text-on-primary font-label cursor-pointer"
+                      disabled={savingManufacturer}
+                      className="px-3.5 py-1.5 bg-primary text-on-primary font-label cursor-pointer disabled:opacity-50"
                     >
-                      Save Manufacturer
+                      {savingManufacturer ? 'Saving...' : 'Save Manufacturer'}
                     </button>
                     <button
                       type="button"
@@ -1396,7 +1580,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                           >
                             View Products ({m.liveCount})
                           </button>
-                          {isAdmin && (
+                          {canManageCatalogue && (
                             <>
                               <button
                                 type="button"
@@ -1419,8 +1603,9 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
                               {m.slug && (
                                 <button
                                   type="button"
+                                  disabled={deletingMfgSlug === m.slug}
                                   onClick={() => handleDeleteManufacturer(m.slug!, m.name)}
-                                  className="p-1 border border-outline text-on-surface-variant hover:text-red-400 cursor-pointer"
+                                  className="p-1 border border-outline text-on-surface-variant hover:text-red-400 cursor-pointer disabled:opacity-50"
                                   title="Delete manufacturer"
                                 >
                                   <span className="material-symbols-outlined text-[14px]">
@@ -1577,7 +1762,7 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
             </div>
           )}
 
-          {tab === 'admin' && isAdmin && (
+          {tab === 'admin' && canManageCatalogue && (
             <div className="space-y-6 max-w-4xl">
               {/* Resumable Cauvery Powers Catalogue Sync Panel */}
               <div className="border border-secondary/50 bg-surface p-4 space-y-3">
@@ -2040,6 +2225,8 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
             </div>
           )}
         </div>
+        </>
+        )}
       </div>
     </div>
   );

@@ -27,10 +27,12 @@ import {
   flushPendingSyncQueue,
   hydrateProjectOverlayFromStorage,
   listCloudProjects,
+  listProjectOwnerDirectory,
   loadUserCachedProjects,
   loadUserDeletedCachedProjects,
   migrateLocalProjectsToSupabase,
   permanentlyDeleteCloudProject,
+  ProjectOwnerSummary,
   renameCloudProject,
   resolveProjectConflict,
   restoreCloudProject,
@@ -50,7 +52,11 @@ import {
   SiteConfig,
   ViewMode,
 } from './types/design';
-import { evaluateRouteAccess, isApprovedUser } from './utils/authValidation';
+import {
+  evaluateRouteAccess,
+  isApprovedSuperAdmin,
+  isApprovedUser,
+} from './utils/authValidation';
 import {
   buildDefaultFloorConfigs,
   createDefaultDbAndEarthingPoints,
@@ -86,6 +92,7 @@ type WorkspaceAction =
   | { type: 'RESTORE_PROJECT'; projectId: string; restoredProject?: ProjectData }
   | { type: 'PERMANENT_DELETE_PROJECT'; projectId: string }
   | { type: 'HYDRATE_CLOUD_PROJECTS'; activeProjects: ProjectData[]; deletedProjects: ProjectData[] }
+  | { type: 'RESET_FOR_SIGNED_OUT' }
   | { type: 'UPDATE_PROJECT_SYNC_META'; project: ProjectData }
   | { type: 'REPLACE_PROJECT_FROM_CLOUD'; project: ProjectData }
   | {
@@ -340,13 +347,23 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
         deletedProjects: action.deletedProjects,
         activeProjectId: activeStillExists
           ? state.activeProjectId
-          : nextActive[0]?.id ?? state.activeProjectId,
+          : nextActive[0]?.id ?? '',
+      };
+    }
+    case 'RESET_FOR_SIGNED_OUT': {
+      return {
+        projects: [],
+        deletedProjects: [],
+        activeProjectId: '',
+        undoStack: [],
+        redoStack: [],
       };
     }
     case 'UPDATE_PROJECT_SYNC_META': {
       return {
         ...state,
         projects: state.projects.map((p) =>
+          (action.project.cloudId && p.cloudId === action.project.cloudId) ||
           p.id === action.project.id
             ? {
                 ...p,
@@ -361,20 +378,31 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
       };
     }
     case 'REPLACE_PROJECT_FROM_CLOUD': {
-      const exists = state.projects.some((p) => p.id === action.project.id);
+      const existing = state.projects.find(
+        (p) =>
+          (action.project.cloudId && p.cloudId === action.project.cloudId) ||
+          p.id === action.project.id
+      );
+      const nextProj = existing ? { ...action.project, id: existing.id } : action.project;
       return {
         ...state,
-        projects: exists
-          ? state.projects.map((p) => (p.id === action.project.id ? action.project : p))
-          : [action.project, ...state.projects],
-        deletedProjects: state.deletedProjects.filter((p) => p.id !== action.project.id),
+        projects: existing
+          ? state.projects.map((p) => (p.id === existing.id ? nextProj : p))
+          : [nextProj, ...state.projects],
+        deletedProjects: state.deletedProjects.filter(
+          (p) =>
+            p.id !== nextProj.id &&
+            (!action.project.cloudId || p.cloudId !== action.project.cloudId)
+        ),
       };
     }
     case 'APPLY_REMOTE_CHANGE': {
       if (action.change.kind === 'hard-delete') {
         const { cloudId, clientProjectId } = action.change;
         const match = (p: ProjectData) =>
-          (cloudId && p.cloudId === cloudId) || (clientProjectId && p.id === clientProjectId);
+          cloudId
+            ? p.cloudId === cloudId
+            : Boolean(clientProjectId && p.id === clientProjectId);
         const nextActive = state.projects.filter((p) => !match(p));
         const nextDeleted = state.deletedProjects.filter((p) => !match(p));
         const activeRemoved = !nextActive.some((p) => p.id === state.activeProjectId);
@@ -387,14 +415,16 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
       }
       if (action.change.kind === 'soft-delete') {
         const remote = action.change.project;
-        const nextActive = state.projects.filter(
-          (p) => p.id !== remote.id && (!remote.cloudId || p.cloudId !== remote.cloudId)
-        );
+        const match = (p: ProjectData) =>
+          remote.cloudId ? p.cloudId === remote.cloudId : p.id === remote.id;
+        const existingActive = state.projects.find(match);
+        const existingDeleted = state.deletedProjects.find(match);
+        const existingId = existingActive?.id ?? existingDeleted?.id;
+        const remoteAligned = existingId ? { ...remote, id: existingId } : remote;
+        const nextActive = state.projects.filter((p) => !match(p));
         const nextDeleted = [
-          remote,
-          ...state.deletedProjects.filter(
-            (p) => p.id !== remote.id && (!remote.cloudId || p.cloudId !== remote.cloudId)
-          ),
+          remoteAligned,
+          ...state.deletedProjects.filter((p) => !match(p)),
         ];
         const activeRemoved = !nextActive.some((p) => p.id === state.activeProjectId);
         return {
@@ -404,10 +434,13 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
           activeProjectId: activeRemoved ? nextActive[0]?.id ?? '' : state.activeProjectId,
         };
       }
-      // Remote upsert
+      // Remote upsert: match strictly by cloudId first so different owners sharing client_project_id never overwrite each other
       const remote = action.change.project;
-      const existing = state.projects.find(
-        (p) => p.id === remote.id || (remote.cloudId && p.cloudId === remote.cloudId)
+      const existing = state.projects.find((p) =>
+        remote.cloudId
+          ? p.cloudId === remote.cloudId ||
+            (!p.cloudId && p.id === remote.id && p.ownerUserId === remote.ownerUserId)
+          : p.id === remote.id
       );
       if (
         existing &&
@@ -417,13 +450,21 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
       ) {
         return state;
       }
+      const idCollidesWithOther =
+        !existing &&
+        Boolean(remote.cloudId) &&
+        state.projects.some((p) => p.id === remote.id && p.cloudId !== remote.cloudId);
+      const alignedRemote: ProjectData = existing
+        ? { ...remote, id: existing.id }
+        : idCollidesWithOther
+          ? { ...remote, id: `${remote.id}::${remote.cloudId}` }
+          : remote;
+
       const nextActive = existing
-        ? state.projects.map((p) =>
-            p.id === existing.id ? { ...remote, id: existing.id } : p
-          )
-        : [remote, ...state.projects];
-      const nextDeleted = state.deletedProjects.filter(
-        (p) => p.id !== remote.id && (!remote.cloudId || p.cloudId !== remote.cloudId)
+        ? state.projects.map((p) => (p.id === existing.id ? alignedRemote : p))
+        : [alignedRemote, ...state.projects];
+      const nextDeleted = state.deletedProjects.filter((p) =>
+        remote.cloudId ? p.cloudId !== remote.cloudId : p.id !== alignedRemote.id
       );
       return {
         ...state,
@@ -476,8 +517,13 @@ export default function App() {
     tab: 'attachments' | 'versions';
   } | null>(null);
 
+  const [projectOwners, setProjectOwners] = useState<Record<string, ProjectOwnerSummary>>({});
+
   const cloudUserId =
     isAuthenticated && user?.id && isApprovedUser(profile, user.id) ? user.id : null;
+  const canViewAllUserProjects = Boolean(
+    cloudUserId && isApprovedSuperAdmin(profile, cloudUserId)
+  );
   const cloudEnabled = Boolean(cloudUserId && isSupabaseConfigured);
 
   const lastSyncedHashRef = useRef<Map<string, string>>(new Map());
@@ -491,15 +537,35 @@ export default function App() {
     [projects, activeProjectId]
   );
 
-  // Save offline cache (per-user when signed in; legacy localStorage when not using Supabase)
+  // Save offline cache (strictly per-user own projects when signed in; never leak authenticated cloud data to guest localStorage)
   useEffect(() => {
-    if (cloudUserId && isSupabaseConfigured) {
-      saveUserCachedProjects(cloudUserId, projects);
-      saveUserDeletedCachedProjects(cloudUserId, deletedProjects);
+    if (isSupabaseConfigured) {
+      if (cloudUserId && !canViewAllUserProjects) {
+        saveUserCachedProjects(cloudUserId, projects);
+        saveUserDeletedCachedProjects(cloudUserId, deletedProjects);
+      }
     } else {
       projectStorage.saveAll(projects);
     }
-  }, [projects, deletedProjects, cloudUserId]);
+  }, [projects, deletedProjects, cloudUserId, canViewAllUserProjects]);
+
+  const refreshAuthoritativeCloudProjects = useCallback(async () => {
+    if (!cloudUserId || !isSupabaseConfigured) return;
+    const refreshed = await listCloudProjects(cloudUserId, {
+      includeDeleted: true,
+      allOwnersForSuperAdmin: canViewAllUserProjects,
+    });
+    if (refreshed.ok) {
+      for (const p of refreshed.activeProjects) {
+        lastSyncedHashRef.current.set(p.id, computeProjectContentHash(p));
+      }
+      dispatchWorkspace({
+        type: 'HYDRATE_CLOUD_PROJECTS',
+        activeProjects: refreshed.activeProjects,
+        deletedProjects: refreshed.deletedProjects,
+      });
+    }
+  }, [cloudUserId, canViewAllUserProjects]);
 
   const syncSingleProjectToCloud = useCallback(
     async (
@@ -529,6 +595,8 @@ export default function App() {
         setActiveConflict(res.conflict);
       } else if (res.project) {
         dispatchWorkspace({ type: 'UPDATE_PROJECT_SYNC_META', project: res.project });
+      } else if (res.error) {
+        setRouteNotice(res.error);
       }
     },
     [cloudUserId]
@@ -536,22 +604,34 @@ export default function App() {
 
   // Automatic Cloud Hydration, Verified localStorage Migration, Queue Flush & Realtime Cross-Device Sync
   useEffect(() => {
-    if (!cloudUserId || !isSupabaseConfigured) {
+    if (!isSupabaseConfigured) {
       cloudHydratedForUserRef.current = null;
+      return;
+    }
+
+    if (!cloudUserId) {
+      cloudHydratedForUserRef.current = null;
+      lastSyncedHashRef.current.clear();
+      setProjectOwners({});
+      setCloudModalProject(null);
+      setActiveConflict(null);
+      dispatchWorkspace({ type: 'RESET_FOR_SIGNED_OUT' });
       return;
     }
 
     let cancelled = false;
 
-    // 1. Immediately hydrate per-user offline cache for instant startup
-    const cachedActive = loadUserCachedProjects(cloudUserId);
-    const cachedDeleted = loadUserDeletedCachedProjects(cloudUserId);
-    if (cachedActive.length > 0 || cachedDeleted.length > 0) {
-      dispatchWorkspace({
-        type: 'HYDRATE_CLOUD_PROJECTS',
-        activeProjects: cachedActive,
-        deletedProjects: cachedDeleted,
-      });
+    // 1. Immediately hydrate per-user offline cache for instant startup (own-project scope only)
+    if (!canViewAllUserProjects) {
+      const cachedActive = loadUserCachedProjects(cloudUserId);
+      const cachedDeleted = loadUserDeletedCachedProjects(cloudUserId);
+      if (cachedActive.length > 0 || cachedDeleted.length > 0) {
+        dispatchWorkspace({
+          type: 'HYDRATE_CLOUD_PROJECTS',
+          activeProjects: cachedActive,
+          deletedProjects: cachedDeleted,
+        });
+      }
     }
 
     const runCloudBootstrap = async () => {
@@ -569,9 +649,17 @@ export default function App() {
         setActiveConflict(flushRes.conflicts[0]);
       }
 
-      // 4. Load authoritative projects from Supabase PostgreSQL
-      const listRes = await listCloudProjects(cloudUserId, { includeDeleted: true });
+      // 4. Load authoritative projects from Supabase PostgreSQL (RLS enforces SUPER_ADMIN all-users vs ADMIN/EMPLOYEE own-only)
+      const [listRes, ownerDirectory] = await Promise.all([
+        listCloudProjects(cloudUserId, {
+          includeDeleted: true,
+          allOwnersForSuperAdmin: canViewAllUserProjects,
+        }),
+        canViewAllUserProjects ? listProjectOwnerDirectory() : Promise.resolve({}),
+      ]);
       if (cancelled) return;
+
+      setProjectOwners(ownerDirectory);
 
       if (listRes.ok) {
         const hydratedActive = await Promise.all(
@@ -587,39 +675,45 @@ export default function App() {
           activeProjects: hydratedActive,
           deletedProjects: listRes.deletedProjects,
         });
+      } else if (listRes.error) {
+        setRouteNotice(listRes.error);
       }
     };
 
     void runCloudBootstrap();
 
-    // 5. Subscribe to Supabase Realtime for instant cross-device sync
-    const unsubscribeRealtime = subscribeToUserProjectsRealtime(cloudUserId, {
-      onUpsert: (remoteProj) => {
-        if (cancelled) return;
-        void hydrateProjectOverlayFromStorage(remoteProj).then((ready) => {
+    // 5. Subscribe to Supabase Realtime with role-appropriate scope
+    const unsubscribeRealtime = subscribeToUserProjectsRealtime(
+      cloudUserId,
+      {
+        onUpsert: (remoteProj) => {
           if (cancelled) return;
-          lastSyncedHashRef.current.set(ready.id, computeProjectContentHash(ready));
+          void hydrateProjectOverlayFromStorage(remoteProj).then((ready) => {
+            if (cancelled) return;
+            lastSyncedHashRef.current.set(ready.id, computeProjectContentHash(ready));
+            dispatchWorkspace({
+              type: 'APPLY_REMOTE_CHANGE',
+              change: { kind: 'upsert', project: ready },
+            });
+          });
+        },
+        onSoftDelete: (remoteProj) => {
+          if (cancelled) return;
           dispatchWorkspace({
             type: 'APPLY_REMOTE_CHANGE',
-            change: { kind: 'upsert', project: ready },
+            change: { kind: 'soft-delete', project: remoteProj },
           });
-        });
+        },
+        onHardDelete: (cloudId, clientProjectId) => {
+          if (cancelled) return;
+          dispatchWorkspace({
+            type: 'APPLY_REMOTE_CHANGE',
+            change: { kind: 'hard-delete', cloudId, clientProjectId },
+          });
+        },
       },
-      onSoftDelete: (remoteProj) => {
-        if (cancelled) return;
-        dispatchWorkspace({
-          type: 'APPLY_REMOTE_CHANGE',
-          change: { kind: 'soft-delete', project: remoteProj },
-        });
-      },
-      onHardDelete: (cloudId, clientProjectId) => {
-        if (cancelled) return;
-        dispatchWorkspace({
-          type: 'APPLY_REMOTE_CHANGE',
-          change: { kind: 'hard-delete', cloudId, clientProjectId },
-        });
-      },
-    });
+      { allOwnersForSuperAdmin: canViewAllUserProjects }
+    );
 
     // 6. Reconnect & tab-focus sync (flush offline queue + revalidate latest cloud state)
     const handleReconnect = () => {
@@ -629,7 +723,10 @@ export default function App() {
         if (flushed.conflicts.length > 0) {
           setActiveConflict(flushed.conflicts[0]);
         }
-        const refreshed = await listCloudProjects(cloudUserId, { includeDeleted: true });
+        const refreshed = await listCloudProjects(cloudUserId, {
+          includeDeleted: true,
+          allOwnersForSuperAdmin: canViewAllUserProjects,
+        });
         if (!cancelled && refreshed.ok) {
           for (const p of refreshed.activeProjects) {
             lastSyncedHashRef.current.set(p.id, computeProjectContentHash(p));
@@ -658,7 +755,7 @@ export default function App() {
       window.removeEventListener('online', handleReconnect);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [cloudUserId]);
+  }, [cloudUserId, canViewAllUserProjects]);
 
   // Debounced automatic cloud save for active project edits (1.5s)
   useEffect(() => {
@@ -948,11 +1045,14 @@ export default function App() {
             dispatchWorkspace({ type: 'UPDATE_PROJECT_SYNC_META', project: res.project });
           } else if (res.conflict) {
             setActiveConflict(res.conflict);
+          } else if (!res.queuedOffline && res.error) {
+            setRouteNotice(res.error);
+            void refreshAuthoritativeCloudProjects();
           }
         });
       }
     },
-    [projects, cloudUserId]
+    [projects, cloudUserId, refreshAuthoritativeCloudProjects]
   );
 
   const handleDuplicateProject = useCallback(
@@ -977,11 +1077,14 @@ export default function App() {
             const aligned: ProjectData = { ...res.project, id: duplicated.id };
             lastSyncedHashRef.current.set(aligned.id, computeProjectContentHash(aligned));
             dispatchWorkspace({ type: 'UPDATE_PROJECT_SYNC_META', project: aligned });
+          } else if (!res.queuedOffline && res.error) {
+            setRouteNotice(res.error);
+            void refreshAuthoritativeCloudProjects();
           }
         });
       }
     },
-    [projects, cloudUserId]
+    [projects, cloudUserId, refreshAuthoritativeCloudProjects]
   );
 
   const handleImportProject = useCallback(
@@ -1042,10 +1145,15 @@ export default function App() {
       const deletedAt = new Date().toISOString();
       dispatchWorkspace({ type: 'DELETE_PROJECT', projectId, deletedAt });
       if (target && cloudUserId && isSupabaseConfigured) {
-        void softDeleteCloudProject(cloudUserId, target);
+        void softDeleteCloudProject(cloudUserId, target).then((res) => {
+          if (!res.ok && !res.queuedOffline && res.error) {
+            setRouteNotice(res.error);
+            void refreshAuthoritativeCloudProjects();
+          }
+        });
       }
     },
-    [projects, cloudUserId]
+    [projects, cloudUserId, refreshAuthoritativeCloudProjects]
   );
 
   const handleRestoreProject = useCallback(
@@ -1058,11 +1166,14 @@ export default function App() {
           if (res.ok && res.project) {
             lastSyncedHashRef.current.set(res.project.id, computeProjectContentHash(res.project));
             dispatchWorkspace({ type: 'UPDATE_PROJECT_SYNC_META', project: res.project });
+          } else if (!res.queuedOffline && res.error) {
+            setRouteNotice(res.error);
+            void refreshAuthoritativeCloudProjects();
           }
         });
       }
     },
-    [deletedProjects, cloudUserId]
+    [deletedProjects, cloudUserId, refreshAuthoritativeCloudProjects]
   );
 
   const handlePermanentlyDeleteProject = useCallback(
@@ -1070,10 +1181,15 @@ export default function App() {
       const target = deletedProjects.find((p) => p.id === projectId);
       dispatchWorkspace({ type: 'PERMANENT_DELETE_PROJECT', projectId });
       if (target && cloudUserId && isSupabaseConfigured) {
-        void permanentlyDeleteCloudProject(cloudUserId, target);
+        void permanentlyDeleteCloudProject(cloudUserId, target).then((res) => {
+          if (!res.ok && res.error) {
+            setRouteNotice(res.error);
+            void refreshAuthoritativeCloudProjects();
+          }
+        });
       }
     },
-    [deletedProjects, cloudUserId]
+    [deletedProjects, cloudUserId, refreshAuthoritativeCloudProjects]
   );
 
   const handleResolveConflict = useCallback(
@@ -1107,6 +1223,16 @@ export default function App() {
     if (!cloudModalProject) return null;
     return projects.find((p) => p.id === cloudModalProject.projectId) ?? null;
   }, [cloudModalProject, projects]);
+
+  const cloudModalOwnerLabel = useMemo(() => {
+    if (!canViewAllUserProjects || !cloudModalTargetProject?.ownerUserId) return null;
+    if (cloudModalTargetProject.ownerUserId === cloudUserId) return 'My Project';
+    const owner = projectOwners[cloudModalTargetProject.ownerUserId];
+    if (owner) {
+      return `${owner.fullName}${owner.employeeId ? ` (${owner.employeeId})` : ''}${owner.email ? ` · ${owner.email}` : ''}`;
+    }
+    return `User ${cloudModalTargetProject.ownerUserId.slice(0, 8)}`;
+  }, [canViewAllUserProjects, cloudModalTargetProject, cloudUserId, projectOwners]);
 
   const isPublicRoute =
     route === 'login' ||
@@ -1220,6 +1346,9 @@ export default function App() {
         projects={projects}
         deletedProjects={deletedProjects}
         activeProjectId={activeProject.id}
+        isSuperAdmin={canViewAllUserProjects}
+        currentUserId={cloudUserId}
+        projectOwners={projectOwners}
         notice={routeNotice}
         onClearNotice={() => setRouteNotice(null)}
         onNavigate={handleNavigate}
@@ -1275,6 +1404,9 @@ export default function App() {
         projects={projects}
         deletedProjects={deletedProjects}
         activeProjectId={activeProject.id}
+        isSuperAdmin={canViewAllUserProjects}
+        currentUserId={cloudUserId}
+        projectOwners={projectOwners}
         onNavigate={handleNavigate}
         onOpenProject={handleOpenProject}
         onCreateProject={handleCreateProject}
@@ -1300,6 +1432,7 @@ export default function App() {
           isOpen={Boolean(cloudModalProject)}
           project={cloudModalTargetProject}
           userId={cloudUserId}
+          ownerLabel={cloudModalOwnerLabel}
           initialTab={cloudModalProject?.tab ?? 'attachments'}
           onClose={() => setCloudModalProject(null)}
           onVersionRestored={(restoredProj) => {

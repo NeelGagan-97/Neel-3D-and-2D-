@@ -3,14 +3,25 @@ import type { Session, SupabaseClient, User } from '@supabase/supabase-js';
 import {
   handleAdminDeleteEmployee,
   handleAdminUpdateEmployee,
+  handleSuperAdminSetEmployeeRole,
 } from '../src/server/adminEmployeeManagement';
 import {
   adminDeleteEmployee,
   adminUpdateEmployeeProfile,
+  adminUpdateEmployeeStatus,
+  superAdminSetEmployeeRole,
 } from '../src/services/authService';
 import type { EmployeeProfile } from '../src/types/auth';
-import { validateAdminEmployeeEditInput } from '../src/utils/authValidation';
+import {
+  canChangeTargetRole,
+  canManageTargetProfile,
+  isApprovedAdmin,
+  isApprovedSuperAdmin,
+  validateAdminEmployeeEditInput,
+} from '../src/utils/authValidation';
 
+const SUPER_ADMIN_AUTH_ID = '94fd4f13-09e4-4fa4-a83f-4900649b1ffc';
+const SUPER_ADMIN_PROFILE_ID = '10000000-0000-4000-8000-000000000000';
 const ADMIN_AUTH_ID = '00000000-0000-4000-8000-000000000001';
 const ADMIN_PROFILE_ID = '10000000-0000-4000-8000-000000000001';
 const OTHER_ADMIN_AUTH_ID = '00000000-0000-4000-8000-000000000002';
@@ -32,6 +43,10 @@ class MockServiceRoleSupabase {
   public profiles: EmployeeProfile[] = [];
   public authUsers = new Map<string, MockAuthRecord>();
   public failNextProfileUpdate = false;
+  public failAllProfileUpdates = false;
+  public failNextProfileInsert = false;
+  public failNextProfileDeleteEmpty = false;
+  public failNextAuthUpdate: { message: string; code?: string; status?: number } | null = null;
   public failNextAuthDelete: string | null = null;
 
   constructor() {
@@ -96,6 +111,21 @@ class MockServiceRoleSupabase {
         created_at: '2026-01-03T00:00:00.000Z',
         updated_at: '2026-01-03T00:00:00.000Z',
       },
+      {
+        id: SUPER_ADMIN_PROFILE_ID,
+        auth_user_id: SUPER_ADMIN_AUTH_ID,
+        full_name: 'Neelgagan Super Admin',
+        employee_id: 'SADM-001',
+        username: 'neelgagan.super',
+        email: 'neelgaganat97@gmail.com',
+        mobile: '+91 98765 00000',
+        role: 'SUPER_ADMIN',
+        account_status: 'APPROVED',
+        approved_at: '2026-01-01T00:00:00.000Z',
+        approved_by: SUPER_ADMIN_AUTH_ID,
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      },
     ];
 
     for (const p of this.profiles) {
@@ -127,6 +157,10 @@ class MockServiceRoleSupabase {
 
       const execute = async (singleMode: 'none' | 'maybeSingle' = 'none') => {
         if (op === 'insert' && insertRow) {
+          if (self.failNextProfileInsert) {
+            self.failNextProfileInsert = false;
+            return { data: null, error: { code: '500', message: 'Simulated profile insert failure' } };
+          }
           self.profiles.push({ ...insertRow });
           return { data: insertRow, error: null };
         }
@@ -134,7 +168,7 @@ class MockServiceRoleSupabase {
         const matched = self.profiles.filter((r) => filters.every((fn) => fn(r)));
 
         if (op === 'update' && updatePatch) {
-          if (self.failNextProfileUpdate) {
+          if (self.failNextProfileUpdate || self.failAllProfileUpdates) {
             self.failNextProfileUpdate = false;
             return {
               data: null,
@@ -151,8 +185,12 @@ class MockServiceRoleSupabase {
         }
 
         if (op === 'delete') {
+          if (self.failNextProfileDeleteEmpty) {
+            self.failNextProfileDeleteEmpty = false;
+            return { data: singleMode === 'maybeSingle' ? null : [], error: null };
+          }
           self.profiles = self.profiles.filter((r) => !filters.every((fn) => fn(r)));
-          return { data: null, error: null };
+          return { data: singleMode === 'maybeSingle' ? (matched[0] ?? null) : matched, error: null };
         }
 
         const sliced = maxRows !== null ? matched.slice(0, maxRows) : matched;
@@ -221,6 +259,11 @@ class MockServiceRoleSupabase {
             uid: string,
             attrs: { email?: string; email_confirm?: boolean; password?: string; user_metadata?: Record<string, unknown> }
           ) {
+            if (self.failNextAuthUpdate) {
+              const err = self.failNextAuthUpdate;
+              self.failNextAuthUpdate = null;
+              return { data: { user: null }, error: err };
+            }
             const u = self.authUsers.get(uid);
             if (!u) return { data: { user: null }, error: { message: 'User not found', status: 404 } };
             if (attrs.email) {
@@ -261,16 +304,23 @@ class MockServiceRoleSupabase {
   }
 }
 
-function buildAdminSessionClient(rpcImpl?: (fn: string, params: any) => Promise<any>): SupabaseClient {
+function buildAdminSessionClient(
+  rpcImpl?: (fn: string, params: any) => Promise<any>,
+  actor: { id: string; email: string; token?: string } = {
+    id: ADMIN_AUTH_ID,
+    email: 'admin@bluespace.in',
+    token: 'admin-jwt-token',
+  }
+): SupabaseClient {
   const session: Session = {
-    access_token: 'admin-jwt-token',
+    access_token: actor.token ?? 'admin-jwt-token',
     refresh_token: 'admin-refresh',
     token_type: 'bearer',
     expires_in: 3600,
     expires_at: Math.floor(Date.now() / 1000) + 3600,
     user: {
-      id: ADMIN_AUTH_ID,
-      email: 'admin@bluespace.in',
+      id: actor.id,
+      email: actor.email,
       aud: 'authenticated',
       app_metadata: {},
       user_metadata: {},
@@ -422,7 +472,7 @@ async function runTests() {
     assert.ok(res.fieldErrors?.username);
   });
 
-  await test('handleAdminUpdateEmployee rolls back auth.users email if DB profile update fails', async () => {
+  await test('handleAdminUpdateEmployee leaves auth email and password untouched if DB profile update fails', async () => {
     const mock = new MockServiceRoleSupabase();
     mock.failNextProfileUpdate = true;
 
@@ -432,11 +482,98 @@ async function runTests() {
       username: 'priya.sharma',
       email: 'priya.rollback@bluespace.in',
       mobile: '+91 98765 11111',
+      password: 'NewPassword9',
+      confirmPassword: 'NewPassword9',
     });
 
     assert.equal(res.ok, false);
     assert.equal(res.status, 409);
     assert.equal(mock.authUsers.get(EMP1_AUTH_ID)?.email, 'priya@bluespace.in');
+    assert.equal(mock.authUsers.get(EMP1_AUTH_ID)?.password, 'OldPassword1');
+  });
+
+  await test('handleAdminUpdateEmployee losslessly rolls back employee_profiles when Auth Admin API update fails', async () => {
+    const mock = new MockServiceRoleSupabase();
+    mock.failNextAuthUpdate = { message: 'Auth Admin API unavailable', status: 502 };
+
+    const res = await handleAdminUpdateEmployee(mock.asClient(), ADMIN_AUTH_ID, EMP1_PROFILE_ID, {
+      fullName: 'Priya Should Rollback',
+      employeeId: 'EMP-909',
+      username: 'priya.rb',
+      email: 'priya.rb@bluespace.in',
+      mobile: '+91 99999 00000',
+      password: 'NewPassword9',
+      confirmPassword: 'NewPassword9',
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 502);
+    assert.equal(res.code, 'AUTH_UPDATE_FAILED');
+    const profileAfter = mock.profiles.find((p) => p.id === EMP1_PROFILE_ID);
+    assert.equal(profileAfter?.full_name, 'Priya Sharma');
+    assert.equal(profileAfter?.employee_id, 'EMP-101');
+    assert.equal(profileAfter?.username, 'priya.sharma');
+    assert.equal(profileAfter?.email, 'priya@bluespace.in');
+    assert.equal(profileAfter?.mobile, '+91 98765 11111');
+    assert.equal(mock.authUsers.get(EMP1_AUTH_ID)?.email, 'priya@bluespace.in');
+    assert.equal(mock.authUsers.get(EMP1_AUTH_ID)?.password, 'OldPassword1');
+  });
+
+  await test('handleAdminUpdateEmployee protects SUPER_ADMIN immutability and enforces role hierarchy', async () => {
+    const mock = new MockServiceRoleSupabase();
+    const validBody = {
+      fullName: 'Updated Name',
+      employeeId: 'ADM-222',
+      username: 'updated.admin',
+      email: 'updated.admin@bluespace.in',
+      mobile: '+91 90000 11111',
+    };
+
+    // Even SUPER_ADMIN cannot edit SUPER_ADMIN profile (self or via impersonated caller)
+    const selfSuperEdit = await handleAdminUpdateEmployee(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      SUPER_ADMIN_PROFILE_ID,
+      validBody,
+      'SUPER_ADMIN'
+    );
+    assert.equal(selfSuperEdit.ok, false);
+    assert.equal(selfSuperEdit.status, 403);
+
+    const adminEditsSuper = await handleAdminUpdateEmployee(
+      mock.asClient(),
+      ADMIN_AUTH_ID,
+      SUPER_ADMIN_PROFILE_ID,
+      validBody,
+      'ADMIN'
+    );
+    assert.equal(adminEditsSuper.ok, false);
+    assert.equal(adminEditsSuper.status, 403);
+    assert.equal(adminEditsSuper.code, 'SUPER_ADMIN_PROTECTED');
+
+    // Cannot assign the sole Super Admin email to any other account
+    const reservedEmailEdit = await handleAdminUpdateEmployee(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      EMP1_PROFILE_ID,
+      { ...validBody, email: 'NEELGAGANAT97@GMAIL.COM' },
+      'SUPER_ADMIN'
+    );
+    assert.equal(reservedEmailEdit.ok, false);
+    assert.equal(reservedEmailEdit.status, 403);
+    assert.equal(reservedEmailEdit.code, 'SUPER_ADMIN_PROTECTED');
+
+    // SUPER_ADMIN can edit an ADMIN account
+    const superEditsAdmin = await handleAdminUpdateEmployee(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      OTHER_ADMIN_PROFILE_ID,
+      validBody,
+      'SUPER_ADMIN'
+    );
+    assert.equal(superEditsAdmin.ok, true);
+    assert.equal(superEditsAdmin.status, 200);
+    assert.equal(superEditsAdmin.data?.profile.email, 'updated.admin@bluespace.in');
   });
 
   await test('handleAdminDeleteEmployee deletes both employee_profiles row and auth.users account', async () => {
@@ -450,7 +587,7 @@ async function runTests() {
     assert.equal(mock.authUsers.has(EMP2_AUTH_ID), false);
   });
 
-  await test('handleAdminDeleteEmployee blocks deleting self and other ADMIN accounts', async () => {
+  await test('handleAdminDeleteEmployee blocks deleting self, SUPER_ADMIN, and ADMIN (for standard ADMIN)', async () => {
     const mock = new MockServiceRoleSupabase();
 
     const selfDel = await handleAdminDeleteEmployee(mock.asClient(), ADMIN_AUTH_ID, ADMIN_PROFILE_ID);
@@ -460,18 +597,117 @@ async function runTests() {
     const adminDel = await handleAdminDeleteEmployee(mock.asClient(), ADMIN_AUTH_ID, OTHER_ADMIN_PROFILE_ID);
     assert.equal(adminDel.ok, false);
     assert.equal(adminDel.status, 403);
-    assert.equal(mock.profiles.length, 4);
+
+    const superDelByAdmin = await handleAdminDeleteEmployee(
+      mock.asClient(),
+      ADMIN_AUTH_ID,
+      SUPER_ADMIN_PROFILE_ID,
+      'ADMIN'
+    );
+    assert.equal(superDelByAdmin.ok, false);
+    assert.equal(superDelByAdmin.status, 403);
+    assert.equal(superDelByAdmin.code, 'SUPER_ADMIN_PROTECTED');
+
+    const superSelfDel = await handleAdminDeleteEmployee(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      SUPER_ADMIN_PROFILE_ID,
+      'SUPER_ADMIN'
+    );
+    assert.equal(superSelfDel.ok, false);
+    assert.equal(superSelfDel.status, 403);
+
+    assert.equal(mock.profiles.length, 5);
+
+    // SUPER_ADMIN can delete an ADMIN account
+    const superDeletesAdmin = await handleAdminDeleteEmployee(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      OTHER_ADMIN_PROFILE_ID,
+      'SUPER_ADMIN'
+    );
+    assert.equal(superDeletesAdmin.ok, true);
+    assert.equal(mock.profiles.some((p) => p.id === OTHER_ADMIN_PROFILE_ID), false);
+    assert.equal(mock.authUsers.has(OTHER_ADMIN_AUTH_ID), false);
   });
 
-  await test('handleAdminDeleteEmployee restores profile row if auth deletion fails unexpectedly', async () => {
+  await test('handleAdminDeleteEmployee aborts before Auth deletion if 0 profile rows matched concurrently', async () => {
+    const mock = new MockServiceRoleSupabase();
+    mock.failNextProfileDeleteEmpty = true;
+
+    const res = await handleAdminDeleteEmployee(mock.asClient(), ADMIN_AUTH_ID, EMP2_PROFILE_ID);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 409);
+    assert.equal(res.code, 'TARGET_CHANGED');
+    assert.equal(mock.authUsers.has(EMP2_AUTH_ID), true);
+  });
+
+  await test('handleAdminDeleteEmployee restores profile row if auth deletion fails unexpectedly and reports rollback failure', async () => {
     const mock = new MockServiceRoleSupabase();
     mock.failNextAuthDelete = 'Auth service temporarily unavailable';
 
     const res = await handleAdminDeleteEmployee(mock.asClient(), ADMIN_AUTH_ID, EMP2_PROFILE_ID);
     assert.equal(res.ok, false);
     assert.equal(res.status, 500);
+    assert.equal(res.code, 'AUTH_DELETE_FAILED');
     assert.equal(mock.profiles.some((p) => p.id === EMP2_PROFILE_ID), true);
     assert.equal(mock.authUsers.has(EMP2_AUTH_ID), true);
+
+    // If rollback insert itself fails, return explicit AUTH_DELETE_ROLLBACK_FAILED
+    mock.failNextAuthDelete = 'Auth service down';
+    mock.failNextProfileInsert = true;
+    const rollbackFailRes = await handleAdminDeleteEmployee(mock.asClient(), ADMIN_AUTH_ID, EMP2_PROFILE_ID);
+    assert.equal(rollbackFailRes.ok, false);
+    assert.equal(rollbackFailRes.status, 500);
+    assert.equal(rollbackFailRes.code, 'AUTH_DELETE_ROLLBACK_FAILED');
+  });
+
+  await test('handleSuperAdminSetEmployeeRole enforces sole Super Admin identity and protects SUPER_ADMIN', async () => {
+    const mock = new MockServiceRoleSupabase();
+
+    // Non-Super-Admin blocked
+    const byAdmin = await handleSuperAdminSetEmployeeRole(
+      mock.asClient(),
+      ADMIN_AUTH_ID,
+      'ADMIN',
+      EMP1_PROFILE_ID,
+      { role: 'ADMIN' }
+    );
+    assert.equal(byAdmin.ok, false);
+    assert.equal(byAdmin.status, 403);
+
+    // Assigning SUPER_ADMIN blocked
+    const assignSuper = await handleSuperAdminSetEmployeeRole(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      'SUPER_ADMIN',
+      EMP1_PROFILE_ID,
+      { role: 'SUPER_ADMIN' }
+    );
+    assert.equal(assignSuper.ok, false);
+    assert.equal(assignSuper.status, 403);
+
+    // Demoting SUPER_ADMIN blocked
+    const demoteSuper = await handleSuperAdminSetEmployeeRole(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      'SUPER_ADMIN',
+      SUPER_ADMIN_PROFILE_ID,
+      { role: 'ADMIN' }
+    );
+    assert.equal(demoteSuper.ok, false);
+    assert.equal(demoteSuper.status, 403);
+
+    // Legitimate promotion EMPLOYEE -> ADMIN succeeds
+    const promoteEmp = await handleSuperAdminSetEmployeeRole(
+      mock.asClient(),
+      SUPER_ADMIN_AUTH_ID,
+      'SUPER_ADMIN',
+      EMP1_PROFILE_ID,
+      { role: 'ADMIN' }
+    );
+    assert.equal(promoteEmp.ok, true);
+    assert.equal(promoteEmp.data?.profile.role, 'ADMIN');
   });
 
   await test('adminUpdateEmployeeProfile uses authenticated PATCH API and falls back to RPC on 503', async () => {
@@ -592,6 +828,208 @@ async function runTests() {
     const rpcRes = await adminDeleteEmployee(emp1, adminProfile, rpcClient, htmlFetch);
     assert.equal(rpcRes.ok, true);
     assert.equal(deletedRpcId, emp1.id);
+  });
+
+  await test('Super Admin dashboard RBAC matrix (canManageTargetProfile & canChangeTargetRole) enforces strict hierarchy', () => {
+    const mock = new MockServiceRoleSupabase();
+    const admin1 = mock.profiles[0];
+    const admin2 = mock.profiles[1];
+    const approvedEmp = mock.profiles[2];
+    const pendingEmp = mock.profiles[3];
+    const superAdmin = mock.profiles[4];
+
+    // Both ADMIN and SUPER_ADMIN are recognized as approved admins; only SUPER_ADMIN passes isApprovedSuperAdmin
+    assert.equal(isApprovedAdmin(superAdmin, SUPER_ADMIN_AUTH_ID), true);
+    assert.equal(isApprovedSuperAdmin(superAdmin, SUPER_ADMIN_AUTH_ID), true);
+    assert.equal(isApprovedAdmin(admin1, ADMIN_AUTH_ID), true);
+    assert.equal(isApprovedSuperAdmin(admin1, ADMIN_AUTH_ID), false);
+    assert.equal(isApprovedSuperAdmin(superAdmin, ADMIN_AUTH_ID), false);
+
+    // SUPER_ADMIN can manage ADMIN and EMPLOYEE accounts, but NEVER self / SUPER_ADMIN
+    assert.equal(canManageTargetProfile(superAdmin, superAdmin, SUPER_ADMIN_AUTH_ID), false);
+    assert.equal(canManageTargetProfile(superAdmin, admin1, SUPER_ADMIN_AUTH_ID), true);
+    assert.equal(canManageTargetProfile(superAdmin, approvedEmp, SUPER_ADMIN_AUTH_ID), true);
+    assert.equal(canManageTargetProfile(superAdmin, pendingEmp, SUPER_ADMIN_AUTH_ID), true);
+
+    // SUPER_ADMIN can promote APPROVED EMPLOYEE -> ADMIN and demote ADMIN -> EMPLOYEE
+    assert.equal(canChangeTargetRole(superAdmin, approvedEmp, 'ADMIN', SUPER_ADMIN_AUTH_ID), true);
+    assert.equal(canChangeTargetRole(superAdmin, approvedEmp, 'EMPLOYEE', SUPER_ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(superAdmin, pendingEmp, 'ADMIN', SUPER_ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(superAdmin, admin1, 'EMPLOYEE', SUPER_ADMIN_AUTH_ID), true);
+    assert.equal(canChangeTargetRole(superAdmin, admin1, 'ADMIN', SUPER_ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(superAdmin, admin1, 'SUPER_ADMIN', SUPER_ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(superAdmin, superAdmin, 'ADMIN', SUPER_ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(superAdmin, superAdmin, 'EMPLOYEE', SUPER_ADMIN_AUTH_ID), false);
+
+    // Standard ADMIN can manage EMPLOYEE only, never other ADMINs, never SUPER_ADMIN, never change roles
+    assert.equal(canManageTargetProfile(admin1, approvedEmp, ADMIN_AUTH_ID), true);
+    assert.equal(canManageTargetProfile(admin1, pendingEmp, ADMIN_AUTH_ID), true);
+    assert.equal(canManageTargetProfile(admin1, admin1, ADMIN_AUTH_ID), false);
+    assert.equal(canManageTargetProfile(admin1, admin2, ADMIN_AUTH_ID), false);
+    assert.equal(canManageTargetProfile(admin1, superAdmin, ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(admin1, approvedEmp, 'ADMIN', ADMIN_AUTH_ID), false);
+    assert.equal(canChangeTargetRole(admin1, admin2, 'EMPLOYEE', ADMIN_AUTH_ID), false);
+  });
+
+  await test('superAdminSetEmployeeRole uses secure role endpoint, falls back to Migration 007 RPC, and blocks unauthorized callers', async () => {
+    const mock = new MockServiceRoleSupabase();
+    const adminProfile = mock.profiles[0];
+    const approvedEmp = mock.profiles[2];
+    const pendingEmp = mock.profiles[3];
+    const superAdminProfile = mock.profiles[4];
+
+    const superClient = (rpcImpl?: (fn: string, params: any) => Promise<any>) =>
+      buildAdminSessionClient(rpcImpl, {
+        id: SUPER_ADMIN_AUTH_ID,
+        email: 'neelgaganat97@gmail.com',
+        token: 'super-admin-jwt',
+      });
+
+    // Standard ADMIN cannot promote
+    const adminAttempt = await superAdminSetEmployeeRole(
+      approvedEmp,
+      'ADMIN',
+      adminProfile,
+      buildAdminSessionClient()
+    );
+    assert.equal(adminAttempt.ok, false);
+
+    // SUPER_ADMIN cannot demote self or promote pending employee
+    const selfAttempt = await superAdminSetEmployeeRole(
+      superAdminProfile,
+      'EMPLOYEE',
+      superAdminProfile,
+      superClient()
+    );
+    assert.equal(selfAttempt.ok, false);
+
+    const pendingAttempt = await superAdminSetEmployeeRole(
+      pendingEmp,
+      'ADMIN',
+      superAdminProfile,
+      superClient()
+    );
+    assert.equal(pendingAttempt.ok, false);
+
+    // Primary API path: PATCH /api/admin/employees/:profileId/role
+    let seenUrl = '';
+    let seenAuth = '';
+    let seenBody = '';
+    const promoteFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      seenUrl = String(url);
+      seenAuth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+      seenBody = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          previousRole: 'EMPLOYEE',
+          roleChanged: true,
+          profile: { ...approvedEmp, role: 'ADMIN' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const apiPromote = await superAdminSetEmployeeRole(
+      approvedEmp,
+      'ADMIN',
+      superAdminProfile,
+      superClient(),
+      promoteFetch
+    );
+    assert.equal(apiPromote.ok, true);
+    assert.equal(seenUrl, `/api/admin/employees/${approvedEmp.id}/role`);
+    assert.equal(seenAuth, 'Bearer super-admin-jwt');
+    assert.equal(seenBody, JSON.stringify({ role: 'ADMIN' }));
+    assert.equal(apiPromote.data?.profile.role, 'ADMIN');
+
+    // RPC fallback path when server returns 503 SERVER_ADMIN_NOT_CONFIGURED -> super_admin_set_employee_role
+    const unconfiguredFetch = (async () =>
+      new Response(
+        JSON.stringify({ ok: false, code: 'SERVER_ADMIN_NOT_CONFIGURED', error: 'Not configured' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    let calledRpc = '';
+    let calledRole = '';
+    const rpcRes = await superAdminSetEmployeeRole(
+      adminProfile,
+      'EMPLOYEE',
+      superAdminProfile,
+      superClient(async (fn, params) => {
+        calledRpc = fn;
+        calledRole = params.p_new_role;
+        return {
+          data: [{ ...adminProfile, role: 'EMPLOYEE' }],
+          error: null,
+          status: 200,
+        };
+      }),
+      unconfiguredFetch
+    );
+    assert.equal(rpcRes.ok, true);
+    assert.equal(calledRpc, 'super_admin_set_employee_role');
+    assert.equal(calledRole, 'EMPLOYEE');
+    assert.equal(rpcRes.data?.profile.role, 'EMPLOYEE');
+  });
+
+  await test('adminUpdateEmployeeStatus allows SUPER_ADMIN to suspend/reactivate ADMIN via RPC and blocks ADMIN from touching ADMIN/SUPER_ADMIN', async () => {
+    const mock = new MockServiceRoleSupabase();
+    const admin1 = mock.profiles[0];
+    const admin2 = mock.profiles[1];
+    const superAdmin = mock.profiles[4];
+
+    // Standard ADMIN blocked from suspending another ADMIN or SUPER_ADMIN
+    const adminSuspendsAdmin = await adminUpdateEmployeeStatus(
+      admin2,
+      'SUSPENDED',
+      admin1,
+      buildAdminSessionClient()
+    );
+    assert.equal(adminSuspendsAdmin.ok, false);
+
+    const adminSuspendsSuper = await adminUpdateEmployeeStatus(
+      superAdmin,
+      'SUSPENDED',
+      admin1,
+      buildAdminSessionClient()
+    );
+    assert.equal(adminSuspendsSuper.ok, false);
+
+    // SUPER_ADMIN blocked from suspending SUPER_ADMIN
+    const superSuspendsSelf = await adminUpdateEmployeeStatus(
+      superAdmin,
+      'SUSPENDED',
+      superAdmin,
+      buildAdminSessionClient(undefined, {
+        id: SUPER_ADMIN_AUTH_ID,
+        email: 'neelgaganat97@gmail.com',
+      })
+    );
+    assert.equal(superSuspendsSelf.ok, false);
+
+    // SUPER_ADMIN can suspend an ADMIN via admin_update_employee_status RPC
+    let calledRpc = '';
+    const superSuspendsAdmin = await adminUpdateEmployeeStatus(
+      admin2,
+      'SUSPENDED',
+      superAdmin,
+      buildAdminSessionClient(
+        async (fn, params) => {
+          calledRpc = fn;
+          assert.equal(params.p_profile_id, admin2.id);
+          assert.equal(params.p_new_status, 'SUSPENDED');
+          return { data: { ...admin2, account_status: 'SUSPENDED' }, error: null, status: 200 };
+        },
+        {
+          id: SUPER_ADMIN_AUTH_ID,
+          email: 'neelgaganat97@gmail.com',
+        }
+      )
+    );
+    assert.equal(superSuspendsAdmin.ok, true);
+    assert.equal(calledRpc, 'admin_update_employee_status');
+    assert.equal(superSuspendsAdmin.data?.account_status, 'SUSPENDED');
   });
 
   console.log(`\nAll ${passed} admin employee management tests passed!`);

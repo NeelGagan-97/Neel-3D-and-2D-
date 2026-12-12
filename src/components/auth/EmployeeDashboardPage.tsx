@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { computeProjectMetrics } from '../../data/presets';
+import type { ProjectOwnerSummary } from '../../services/cloudProjectStorage';
 import { AppRoute } from '../../types/auth';
 import { ProjectData, ScreenId, ViewMode } from '../../types/design';
 import { canViewAdminNavigation } from '../../utils/authValidation';
@@ -13,6 +14,9 @@ interface EmployeeDashboardPageProps {
   projects: ProjectData[];
   deletedProjects?: ProjectData[];
   activeProjectId: string;
+  isSuperAdmin?: boolean;
+  currentUserId?: string | null;
+  projectOwners?: Record<string, ProjectOwnerSummary>;
   notice?: string | null;
   onClearNotice?: () => void;
   onNavigate: (screen: ScreenId, initialView?: ViewMode) => void;
@@ -43,6 +47,9 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
   projects,
   deletedProjects = [],
   activeProjectId,
+  isSuperAdmin = false,
+  currentUserId = null,
+  projectOwners = {},
   notice,
   onClearNotice,
   onNavigate,
@@ -69,6 +76,72 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [projectSearch, setProjectSearch] = useState('');
+  const [ownerFilter, setOwnerFilter] = useState<string>('ALL');
+
+  const getOwnerDisplay = (ownerUserId?: string) => {
+    if (!ownerUserId) return 'Unassigned';
+    if (currentUserId && ownerUserId === currentUserId) return 'My Project';
+    const owner = projectOwners[ownerUserId];
+    if (owner) {
+      return `${owner.fullName}${owner.employeeId ? ` (${owner.employeeId})` : ''}`;
+    }
+    return `User ${ownerUserId.slice(0, 8)}`;
+  };
+
+  const ownerFilterOptions = useMemo(() => {
+    if (!isSuperAdmin) return [];
+    const ids = new Set<string>();
+    for (const p of [...projects, ...deletedProjects]) {
+      if (p.ownerUserId && p.ownerUserId !== currentUserId) {
+        ids.add(p.ownerUserId);
+      }
+    }
+    return Array.from(ids)
+      .map((id) => ({
+        id,
+        label: projectOwners[id]
+          ? `${projectOwners[id].fullName}${projectOwners[id].employeeId ? ` (${projectOwners[id].employeeId})` : ''}`
+          : `User ${id.slice(0, 8)}`,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [isSuperAdmin, projects, deletedProjects, currentUserId, projectOwners]);
+
+  const matchesProjectQuery = (proj: ProjectData) => {
+    if (isSuperAdmin && ownerFilter !== 'ALL') {
+      if (ownerFilter === 'MINE') {
+        if (proj.ownerUserId !== currentUserId) return false;
+      } else if (proj.ownerUserId !== ownerFilter) {
+        return false;
+      }
+    }
+    const q = projectSearch.trim().toLowerCase();
+    if (!q) return true;
+    const owner = proj.ownerUserId ? projectOwners[proj.ownerUserId] : undefined;
+    return (
+      proj.name.toLowerCase().includes(q) ||
+      (proj.refCode || '').toLowerCase().includes(q) ||
+      (proj.projectType || '').toLowerCase().includes(q) ||
+      (proj.description || '').toLowerCase().includes(q) ||
+      (isSuperAdmin &&
+        Boolean(
+          owner &&
+            (owner.fullName.toLowerCase().includes(q) ||
+              owner.email.toLowerCase().includes(q) ||
+              owner.employeeId.toLowerCase().includes(q))
+        ))
+    );
+  };
+
+  const filteredProjects = useMemo(
+    () => projects.filter(matchesProjectQuery),
+    [projects, projectSearch, ownerFilter, isSuperAdmin, currentUserId, projectOwners]
+  );
+
+  const filteredDeletedProjects = useMemo(
+    () => deletedProjects.filter(matchesProjectQuery),
+    [deletedProjects, projectSearch, ownerFilter, isSuperAdmin, currentUserId, projectOwners]
+  );
 
   const handleSignOut = async () => {
     await signOut();
@@ -250,11 +323,12 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm">
             <div>
               <h2 className="font-headline text-headline-sm text-on-surface">
-                Design Projects
+                {isSuperAdmin ? 'All Workspace Design Projects' : 'Design Projects'}
               </h2>
               <p className="font-body text-body-sm text-on-surface-variant">
-                Open any saved architectural floor plan directly in the 2D/3D Design Studio or
-                Project Summary.
+                {isSuperAdmin
+                  ? 'SUPER ADMIN · View, search, open, edit, delete, and restore projects belonging to all Blue Space users.'
+                  : 'Open any saved architectural floor plan directly in the 2D/3D Design Studio or Project Summary.'}
               </p>
             </div>
             <button
@@ -266,11 +340,51 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
             </button>
           </div>
 
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-gutter-sm">
+            <div className="relative flex-1">
+              <span
+                className="material-symbols-outlined text-[18px] text-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              >
+                search
+              </span>
+              <input
+                type="search"
+                value={projectSearch}
+                onChange={(e) => setProjectSearch(e.target.value)}
+                placeholder={
+                  isSuperAdmin
+                    ? 'Search projects by name, ref code, type, or owner name/email/ID...'
+                    : 'Search projects by name, ref code, or type...'
+                }
+                aria-label="Search design projects"
+                className="w-full pl-9 pr-3 py-2 rounded-md bg-surface-container border border-outline-variant text-on-surface font-body text-body-sm focus:outline-none focus:border-primary"
+              />
+            </div>
+            {isSuperAdmin && (
+              <select
+                value={ownerFilter}
+                onChange={(e) => setOwnerFilter(e.target.value)}
+                aria-label="Filter projects by owner"
+                className="px-3 py-2 rounded-md bg-surface-container border border-outline-variant text-on-surface font-body text-body-sm focus:outline-none focus:border-primary"
+              >
+                <option value="ALL">All Users ({projects.length})</option>
+                <option value="MINE">My Projects</option>
+                {ownerFilterOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
           <div className="bg-surface-container border border-outline-variant rounded-lg overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-outline-variant bg-surface-container-low text-label-sm font-label text-on-surface-variant">
                   <th className="py-gutter-sm px-gutter-lg">Project Name</th>
+                  {isSuperAdmin && <th className="py-gutter-sm px-gutter-md">Owner</th>}
                   <th className="py-gutter-sm px-gutter-md">Site Dimensions</th>
                   <th className="py-gutter-sm px-gutter-md text-right">Rooms</th>
                   <th className="py-gutter-sm px-gutter-md text-right">Load (kW)</th>
@@ -278,14 +392,19 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-outline-variant text-body-sm">
-                {projects.length === 0 ? (
+                {filteredProjects.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-gutter-xl px-gutter-lg text-center text-on-surface-variant">
-                      No projects saved yet. Click "Create New Space" to start your first floor plan.
+                    <td
+                      colSpan={isSuperAdmin ? 6 : 5}
+                      className="py-gutter-xl px-gutter-lg text-center text-on-surface-variant"
+                    >
+                      {projects.length === 0
+                        ? 'No projects saved yet. Click "Create New Space" to start your first floor plan.'
+                        : 'No projects match your current search or owner filter.'}
                     </td>
                   </tr>
                 ) : (
-                  projects.map((proj) => {
+                  filteredProjects.map((proj) => {
                     const metrics = computeProjectMetrics(proj);
                     const isCurrent = proj.id === activeProjectId;
                     return (
@@ -296,6 +415,11 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
                             {proj.refCode} {isCurrent ? '· Active' : ''}
                           </div>
                         </td>
+                        {isSuperAdmin && (
+                          <td className="py-gutter-sm px-gutter-md font-mono text-mono-sm text-primary whitespace-nowrap">
+                            {getOwnerDisplay(proj.ownerUserId)}
+                          </td>
+                        )}
                         <td className="py-gutter-sm px-gutter-md font-mono tabular-nums text-on-surface-variant">
                           {metrics.dimensionsDisplay}
                         </td>
@@ -465,13 +589,13 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
             </table>
           </div>
 
-          {deletedProjects.length > 0 && (
+          {filteredDeletedProjects.length > 0 && (
             <div className="p-gutter-md border-t border-outline-variant bg-surface-container-low flex flex-col gap-gutter-sm">
               <div className="font-title text-title-sm text-on-surface">
-                Recently Deleted Projects ({deletedProjects.length})
+                Recently Deleted Projects ({filteredDeletedProjects.length})
               </div>
               <div className="flex flex-col gap-gutter-xs">
-                {deletedProjects.map((delProj) => (
+                {filteredDeletedProjects.map((delProj) => (
                   <div
                     key={delProj.id}
                     className="px-gutter-md py-gutter-sm rounded-sm bg-surface-container border border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm"
@@ -480,6 +604,7 @@ export const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = ({
                       <span className="font-title text-title-sm text-on-surface">{delProj.name}</span>
                       <span className="ml-2 font-mono text-mono-sm text-on-surface-variant">
                         {delProj.refCode}
+                        {isSuperAdmin ? ` · Owner: ${getOwnerDisplay(delProj.ownerUserId)}` : ''}
                       </span>
                     </div>
                     <div className="flex items-center gap-gutter-xs">

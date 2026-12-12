@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { computeProjectMetrics } from '../data/presets';
+import type { ProjectOwnerSummary } from '../services/cloudProjectStorage';
 import { ParsedImportPreview, projectStorage } from '../services/projectStorage';
 import { ProjectData, ScreenId, ViewMode } from '../types/design';
 import { downloadProjectJson } from '../utils/exporters';
@@ -14,6 +15,9 @@ interface HomePageProps {
   projects: ProjectData[];
   deletedProjects?: ProjectData[];
   activeProjectId: string;
+  isSuperAdmin?: boolean;
+  currentUserId?: string | null;
+  projectOwners?: Record<string, ProjectOwnerSummary>;
   onNavigate: (screen: ScreenId, initialView?: ViewMode) => void;
   onOpenProject: (projectId: string, targetScreen: ScreenId, initialView?: ViewMode) => void;
   onCreateProject: (input: ProjectCreationInput) => void;
@@ -30,6 +34,9 @@ export const HomePage: React.FC<HomePageProps> = ({
   projects,
   deletedProjects = [],
   activeProjectId,
+  isSuperAdmin = false,
+  currentUserId = null,
+  projectOwners = {},
   onNavigate,
   onOpenProject,
   onCreateProject,
@@ -49,9 +56,75 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [showDeletedDrawer, setShowDeletedDrawer] = useState(false);
+  const [projectSearch, setProjectSearch] = useState('');
+  const [ownerFilter, setOwnerFilter] = useState<string>('ALL');
   const [importError, setImportError] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<ParsedImportPreview | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const getOwnerDisplay = (ownerUserId?: string) => {
+    if (!ownerUserId) return 'Unassigned';
+    if (currentUserId && ownerUserId === currentUserId) return 'My Project';
+    const owner = projectOwners[ownerUserId];
+    if (owner) {
+      return `${owner.fullName}${owner.employeeId ? ` (${owner.employeeId})` : ''}`;
+    }
+    return `User ${ownerUserId.slice(0, 8)}`;
+  };
+
+  const ownerFilterOptions = useMemo(() => {
+    if (!isSuperAdmin) return [];
+    const ids = new Set<string>();
+    for (const p of [...projects, ...deletedProjects]) {
+      if (p.ownerUserId && p.ownerUserId !== currentUserId) {
+        ids.add(p.ownerUserId);
+      }
+    }
+    return Array.from(ids)
+      .map((id) => ({
+        id,
+        label: projectOwners[id]
+          ? `${projectOwners[id].fullName}${projectOwners[id].employeeId ? ` (${projectOwners[id].employeeId})` : ''}`
+          : `User ${id.slice(0, 8)}`,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [isSuperAdmin, projects, deletedProjects, currentUserId, projectOwners]);
+
+  const matchesProjectQuery = (proj: ProjectData) => {
+    if (isSuperAdmin && ownerFilter !== 'ALL') {
+      if (ownerFilter === 'MINE') {
+        if (proj.ownerUserId !== currentUserId) return false;
+      } else if (proj.ownerUserId !== ownerFilter) {
+        return false;
+      }
+    }
+    const q = projectSearch.trim().toLowerCase();
+    if (!q) return true;
+    const owner = proj.ownerUserId ? projectOwners[proj.ownerUserId] : undefined;
+    return (
+      proj.name.toLowerCase().includes(q) ||
+      (proj.refCode || '').toLowerCase().includes(q) ||
+      (proj.projectType || '').toLowerCase().includes(q) ||
+      (proj.description || '').toLowerCase().includes(q) ||
+      (isSuperAdmin &&
+        Boolean(
+          owner &&
+            (owner.fullName.toLowerCase().includes(q) ||
+              owner.email.toLowerCase().includes(q) ||
+              owner.employeeId.toLowerCase().includes(q))
+        ))
+    );
+  };
+
+  const filteredProjects = useMemo(
+    () => projects.filter(matchesProjectQuery),
+    [projects, projectSearch, ownerFilter, isSuperAdmin, currentUserId, projectOwners]
+  );
+
+  const filteredDeletedProjects = useMemo(
+    () => deletedProjects.filter(matchesProjectQuery),
+    [deletedProjects, projectSearch, ownerFilter, isSuperAdmin, currentUserId, projectOwners]
+  );
 
   useEffect(() => {
     if (!showProjectsModal) return;
@@ -206,7 +279,7 @@ export const HomePage: React.FC<HomePageProps> = ({
               <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
                 folder_open
               </span>
-              <span>MY PROJECTS</span>
+              <span>{isSuperAdmin ? 'ALL PROJECTS' : 'MY PROJECTS'}</span>
               <span className="px-2 py-0.5 rounded-full bg-on-primary/15 font-mono text-mono-sm tabular-nums">
                 {projects.length}
               </span>
@@ -324,10 +397,12 @@ export const HomePage: React.FC<HomePageProps> = ({
                   id="my-projects-modal-title"
                   className="font-headline text-headline-md text-on-surface"
                 >
-                  My Saved Projects
+                  {isSuperAdmin ? 'All Workspace Projects' : 'My Saved Projects'}
                 </h2>
                 <p className="font-body text-body-md text-on-surface-variant">
-                  Resume active residential floor plans or inspect their engineering summaries.
+                  {isSuperAdmin
+                    ? 'SUPER ADMIN · View, search, edit, delete, and restore projects across all Blue Space users.'
+                    : 'Resume active residential floor plans or inspect their engineering summaries.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-gutter-sm self-start sm:self-auto">
@@ -378,7 +453,46 @@ export const HomePage: React.FC<HomePageProps> = ({
 
             {/* Modal Body */}
             <div className="flex-1 overflow-y-auto px-gutter-lg lg:px-gutter-xl py-gutter-xl">
-              {showDeletedDrawer && deletedProjects.length > 0 && (
+              <div className="mb-gutter-lg flex flex-col sm:flex-row items-stretch sm:items-center gap-gutter-sm">
+                <div className="relative flex-1">
+                  <span
+                    className="material-symbols-outlined text-[18px] text-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  >
+                    search
+                  </span>
+                  <input
+                    type="search"
+                    value={projectSearch}
+                    onChange={(e) => setProjectSearch(e.target.value)}
+                    placeholder={
+                      isSuperAdmin
+                        ? 'Search projects by name, ref code, type, or owner name/email/ID...'
+                        : 'Search projects by name, ref code, or type...'
+                    }
+                    aria-label="Search projects"
+                    className="w-full pl-9 pr-3 py-2 rounded-md bg-surface-container border border-outline-variant text-on-surface font-body text-body-sm focus:outline-none focus:border-primary"
+                  />
+                </div>
+                {isSuperAdmin && (
+                  <select
+                    value={ownerFilter}
+                    onChange={(e) => setOwnerFilter(e.target.value)}
+                    aria-label="Filter projects by owner"
+                    className="px-3 py-2 rounded-md bg-surface-container border border-outline-variant text-on-surface font-body text-body-sm focus:outline-none focus:border-primary"
+                  >
+                    <option value="ALL">All Users ({projects.length})</option>
+                    <option value="MINE">My Projects</option>
+                    {ownerFilterOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {showDeletedDrawer && filteredDeletedProjects.length > 0 && (
                 <div className="mb-gutter-lg p-gutter-md rounded-md bg-surface-container border border-outline-variant flex flex-col gap-gutter-sm">
                   <div className="flex items-center justify-between">
                     <h3 className="font-title text-title-sm text-on-surface">
@@ -393,7 +507,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                     </button>
                   </div>
                   <div className="flex flex-col gap-gutter-xs">
-                    {deletedProjects.map((delProj) => (
+                    {filteredDeletedProjects.map((delProj) => (
                       <div
                         key={delProj.id}
                         className="px-gutter-md py-gutter-sm rounded-sm bg-surface-container-low border border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm"
@@ -401,7 +515,8 @@ export const HomePage: React.FC<HomePageProps> = ({
                         <div>
                           <div className="font-title text-title-sm text-on-surface">{delProj.name}</div>
                           <div className="font-mono text-mono-sm text-on-surface-variant">
-                            {delProj.refCode} • Deleted{' '}
+                            {delProj.refCode}
+                            {isSuperAdmin ? ` • Owner: ${getOwnerDisplay(delProj.ownerUserId)}` : ''} • Deleted{' '}
                             {delProj.deletedAt ? new Date(delProj.deletedAt).toLocaleString() : 'recently'}
                           </div>
                         </div>
@@ -449,25 +564,29 @@ export const HomePage: React.FC<HomePageProps> = ({
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-lg items-stretch">
-                {projects.length === 0 ? (
+                {filteredProjects.length === 0 ? (
                   <div className="md:col-span-3 bg-surface-container border border-dashed border-outline rounded-lg p-gutter-2xl flex flex-col items-center justify-center text-center gap-gutter-md">
                     <span className="material-symbols-outlined text-on-surface-variant text-[36px]" aria-hidden="true">
                       folder_off
                     </span>
                     <p className="font-body text-body-md text-on-surface-variant">
-                      No saved projects yet. Create a new architectural space or import a project JSON file.
+                      {projects.length === 0
+                        ? 'No saved projects yet. Create a new architectural space or import a project JSON file.'
+                        : 'No projects match your current search or owner filter.'}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => setShowNewModal(true)}
-                      className="inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded-md bg-primary text-on-primary font-label text-label-md hover:bg-on-primary-container cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
-                      <span>Create New Project</span>
-                    </button>
+                    {projects.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNewModal(true)}
+                        className="inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded-md bg-primary text-on-primary font-label text-label-md hover:bg-on-primary-container cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+                        <span>Create New Project</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  projects.map((proj) => {
+                  filteredProjects.map((proj) => {
                     const metrics = computeProjectMetrics(proj);
                     const isCurrent = proj.id === activeProjectId;
                     const isConfirmingDelete = confirmDeleteId === proj.id;
@@ -546,6 +665,11 @@ export const HomePage: React.FC<HomePageProps> = ({
                               <p className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
                                 {metrics.dimensionsDisplay} • {metrics.totalKw.toFixed(2)} kW
                               </p>
+                              {isSuperAdmin && proj.ownerUserId && (
+                                <p className="font-mono text-mono-sm text-primary truncate mt-0.5">
+                                  Owner: {getOwnerDisplay(proj.ownerUserId)}
+                                </p>
+                              )}
                             </div>
                             <span
                               className={`px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm shrink-0 ${statusStyle}`}

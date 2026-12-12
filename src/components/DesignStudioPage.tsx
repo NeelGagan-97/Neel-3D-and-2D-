@@ -250,8 +250,7 @@ export const DesignStudioPage: React.FC<DesignStudioPageProps> = ({
   onOpenCloudFiles,
   onOpenVersionHistory,
 }) => {
-  const { profile, isAdmin: authIsAdmin } = useAuth();
-  const isAdmin = authIsAdmin || profile?.role === 'ADMIN';
+  const { isAdmin } = useAuth();
 
   const [viewMode, setViewMode] = useState<ViewMode>(
     project.siteConfigured === false ? '2d' : initialViewMode

@@ -2171,21 +2171,66 @@ export async function upsertCentralProduct(
     updatedAt: now,
   };
 
-  const idx = snap.products.findIndex((p) => p.id === id || (p.sourceKey && p.sourceKey === sourceKey));
+  const nextProducts = [...snap.products];
+  const idx = nextProducts.findIndex((p) => p.id === id || (p.sourceKey && p.sourceKey === sourceKey));
   if (idx >= 0) {
-    snap.products[idx] = saved;
+    nextProducts[idx] = saved;
   } else {
-    snap.products.unshift(saved);
+    nextProducts.unshift(saved);
   }
-  snap.manufacturers = buildManufacturersList(snap.products, snap.manufacturers);
-  snap.updatedAt = now;
-  await writeLocalSnapshot(snap);
+  const nextManufacturers = buildManufacturersList(nextProducts, snap.manufacturers);
 
   const sb = getServerSupabaseClient();
   if (sb) {
-    await syncSnapshotToSupabase([saved], snap.manufacturers, sb);
+    await syncSnapshotToSupabase([saved], nextManufacturers, sb);
   }
+
+  snap.products = nextProducts;
+  snap.manufacturers = nextManufacturers;
+  snap.updatedAt = now;
+  await writeLocalSnapshot(snap);
   return saved;
+}
+
+export async function batchUpsertCentralProducts(
+  items: Array<Omit<ProductCatalogueItem, 'id' | 'updatedAt'> & { id?: string }>
+): Promise<ProductCatalogueItem[]> {
+  if (items.length === 0) return [];
+  const snap = await readLocalSnapshot();
+  const now = new Date().toISOString();
+  const nextProducts = [...snap.products];
+  const savedItems: ProductCatalogueItem[] = [];
+
+  for (const product of items) {
+    const id = product.id?.trim() || `cat-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const sourceKey = product.sourceKey?.trim() || `admin:${id}`;
+    const saved: ProductCatalogueItem = {
+      ...product,
+      id,
+      sourceKey,
+      isActive: product.isActive !== false,
+      updatedAt: now,
+    };
+    savedItems.push(saved);
+    const idx = nextProducts.findIndex((p) => p.id === id || (p.sourceKey && p.sourceKey === sourceKey));
+    if (idx >= 0) {
+      nextProducts[idx] = saved;
+    } else {
+      nextProducts.unshift(saved);
+    }
+  }
+
+  const nextManufacturers = buildManufacturersList(nextProducts, snap.manufacturers);
+  const sb = getServerSupabaseClient();
+  if (sb) {
+    await syncSnapshotToSupabase(savedItems, nextManufacturers, sb);
+  }
+
+  snap.products = nextProducts;
+  snap.manufacturers = nextManufacturers;
+  snap.updatedAt = now;
+  await writeLocalSnapshot(snap);
+  return savedItems;
 }
 
 export async function deleteCentralProduct(id: string): Promise<boolean> {
@@ -2195,19 +2240,21 @@ export async function deleteCentralProduct(id: string): Promise<boolean> {
   if (next.length === snap.products.length && !isServerSupabaseConfigured()) {
     return false;
   }
+
+  const sb = getServerSupabaseClient();
+  if (sb) {
+    const deleteRes = target?.sourceKey
+      ? await sb.from('catalogue_products').delete().eq('source_key', target.sourceKey)
+      : await sb.from('catalogue_products').delete().eq('id', id);
+    if (deleteRes.error) {
+      throw new Error(`Failed to delete catalogue product in Supabase: ${deleteRes.error.message}`);
+    }
+  }
+
   snap.products = next;
   snap.manufacturers = buildManufacturersList(snap.products, snap.manufacturers);
   snap.updatedAt = new Date().toISOString();
   await writeLocalSnapshot(snap);
-
-  const sb = getServerSupabaseClient();
-  if (sb) {
-    if (target?.sourceKey) {
-      await sb.from('catalogue_products').delete().eq('source_key', target.sourceKey);
-    } else {
-      await sb.from('catalogue_products').delete().eq('id', id);
-    }
-  }
   return true;
 }
 
@@ -2228,19 +2275,9 @@ export async function upsertCentralManufacturer(
     isActive: mfr.isActive !== false,
   };
 
-  const idx = snap.manufacturers.findIndex((x) => (x.slug || slugify(x.name)) === slug);
-  if (idx >= 0) {
-    snap.manufacturers[idx] = { ...snap.manufacturers[idx], ...saved };
-  } else {
-    snap.manufacturers.push(saved);
-  }
-  snap.manufacturers = buildManufacturersList(snap.products, snap.manufacturers);
-  snap.updatedAt = new Date().toISOString();
-  await writeLocalSnapshot(snap);
-
   const sb = getServerSupabaseClient();
   if (sb) {
-    await sb.from('catalogue_manufacturers').upsert(
+    const upsertRes = await sb.from('catalogue_manufacturers').upsert(
       {
         slug: saved.slug,
         name: saved.name,
@@ -2254,7 +2291,21 @@ export async function upsertCentralManufacturer(
       },
       { onConflict: 'slug' }
     );
+    if (upsertRes.error) {
+      throw new Error(`Failed to save manufacturer in Supabase: ${upsertRes.error.message}`);
+    }
   }
+
+  const idx = snap.manufacturers.findIndex((x) => (x.slug || slugify(x.name)) === slug);
+  if (idx >= 0) {
+    snap.manufacturers[idx] = { ...snap.manufacturers[idx], ...saved };
+  } else {
+    snap.manufacturers.push(saved);
+  }
+  snap.manufacturers = buildManufacturersList(snap.products, snap.manufacturers);
+  snap.updatedAt = new Date().toISOString();
+  await writeLocalSnapshot(snap);
+
   return snap.manufacturers.find((x) => x.slug === slug) ?? saved;
 }
 
@@ -2262,14 +2313,18 @@ export async function deleteCentralManufacturer(slugOrId: string): Promise<boole
   const snap = await readLocalSnapshot();
   const target = snap.manufacturers.find((m) => m.slug === slugOrId || m.id === slugOrId);
   const slug = target?.slug || slugify(slugOrId);
-  snap.manufacturers = snap.manufacturers.filter((m) => m.slug !== slug && m.id !== slugOrId);
-  snap.updatedAt = new Date().toISOString();
-  await writeLocalSnapshot(snap);
 
   const sb = getServerSupabaseClient();
   if (sb) {
-    await sb.from('catalogue_manufacturers').delete().eq('slug', slug);
+    const deleteRes = await sb.from('catalogue_manufacturers').delete().eq('slug', slug);
+    if (deleteRes.error) {
+      throw new Error(`Failed to delete manufacturer in Supabase: ${deleteRes.error.message}`);
+    }
   }
+
+  snap.manufacturers = snap.manufacturers.filter((m) => m.slug !== slug && m.id !== slugOrId);
+  snap.updatedAt = new Date().toISOString();
+  await writeLocalSnapshot(snap);
   return true;
 }
 

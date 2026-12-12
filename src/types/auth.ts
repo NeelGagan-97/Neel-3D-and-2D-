@@ -1,4 +1,6 @@
-export type EmployeeRole = 'ADMIN' | 'EMPLOYEE';
+export type EmployeeRole = 'SUPER_ADMIN' | 'ADMIN' | 'EMPLOYEE';
+
+export type ManageableEmployeeRole = 'ADMIN' | 'EMPLOYEE';
 
 export type AccountStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
 
@@ -56,6 +58,12 @@ export interface AdminUpdateEmployeeInput {
 export interface AdminUpdateEmployeeResult {
   profile: EmployeeProfile;
   passwordUpdated: boolean;
+}
+
+export interface SuperAdminSetRoleResult {
+  profile: EmployeeProfile;
+  previousRole: EmployeeRole;
+  roleChanged: boolean;
 }
 
 export interface RegistrationAvailability {

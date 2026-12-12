@@ -16,6 +16,7 @@ import {
   ensureOwnEmployeeProfile,
   fetchEmployeeProfile,
   LoginResult,
+  normalizeEmployeeProfileRow,
   registerEmployee,
   RegisterResult,
   requestPasswordReset,
@@ -30,7 +31,11 @@ import {
   ProfileErrorKind,
   ProfileRecoveryInput,
 } from '../types/auth';
-import { isApprovedAdmin, isApprovedUser } from '../utils/authValidation';
+import {
+  isApprovedAdmin,
+  isApprovedSuperAdmin,
+  isApprovedUser,
+} from '../utils/authValidation';
 import {
   clearAuthUrlParams,
   isEmailConfirmationUrl,
@@ -60,6 +65,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isApproved: boolean;
   isAdmin: boolean;
+  isSuperAdmin: boolean;
   signIn: (email: string, password: string) => Promise<AuthActionResult<LoginResult>>;
   register: (input: EmployeeRegistrationInput) => Promise<AuthActionResult<RegisterResult>>;
   signOut: () => Promise<void>;
@@ -798,6 +804,99 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [user]);
 
   /**
+   * Real-time subscription on the signed-in user's own public.employee_profiles row
+   * so status revocations (SUSPENDED / REJECTED / PENDING), account deletion, or role
+   * changes take effect immediately without waiting for a manual refresh.
+   * Requires `employee_profiles` to be included in the `supabase_realtime` publication
+   * (with REPLICA IDENTITY FULL for DELETE events); gracefully degrades if unavailable.
+   */
+  useEffect(() => {
+    const client = supabase;
+    const activeUserId = session && user && session.user?.id === user.id ? user.id : null;
+    if (!client || !activeUserId || isRecoveryMode || typeof client.channel !== 'function') {
+      return;
+    }
+
+    let active = true;
+    let channel: ReturnType<typeof client.channel> | null = null;
+
+    try {
+      channel = client
+        .channel(`employee-profile-watch:${activeUserId}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'employee_profiles',
+            filter: `auth_user_id=eq.${activeUserId}`,
+          },
+          (payload) => {
+            if (!active || isRecoveryModeRef.current) return;
+
+            if (payload.eventType === 'DELETE') {
+              loadedUserIdRef.current = null;
+              profileRef.current = null;
+              setProfile(null);
+              setSessionNotice(
+                'Your account access has been revoked by an administrator.'
+              );
+              return;
+            }
+
+            const nextProfile = normalizeEmployeeProfileRow(payload.new);
+            if (!nextProfile || nextProfile.auth_user_id !== activeUserId) {
+              // Fail closed and re-verify directly against Supabase if payload is malformed
+              void handleVerifyProfile();
+              return;
+            }
+
+            const prevProfile = profileRef.current;
+            loadedUserIdRef.current = activeUserId;
+            profileRef.current = nextProfile;
+            profileErrorRef.current = null;
+            setProfile(nextProfile);
+            setProfileError(null);
+            setProfileErrorKind(null);
+
+            const statusRevoked =
+              prevProfile?.account_status === 'APPROVED' &&
+              nextProfile.account_status !== 'APPROVED';
+            const roleChanged = Boolean(prevProfile && prevProfile.role !== nextProfile.role);
+
+            if (statusRevoked) {
+              setSessionNotice(
+                nextProfile.account_status === 'SUSPENDED'
+                  ? 'Your account has been suspended by an administrator.'
+                  : nextProfile.account_status === 'REJECTED'
+                    ? 'Your account access has been revoked by an administrator.'
+                    : 'Your account status has changed and requires administrator approval.'
+              );
+            }
+
+            if (statusRevoked || roleChanged) {
+              void handleVerifyProfile();
+            }
+          }
+        )
+        .subscribe();
+    } catch {
+      // Realtime publication may not yet include employee_profiles; keep existing auth behavior intact.
+    }
+
+    return () => {
+      active = false;
+      if (channel && typeof client.removeChannel === 'function') {
+        try {
+          void client.removeChannel(channel);
+        } catch {
+          // Ignore channel teardown errors
+        }
+      }
+    };
+  }, [session, user, isRecoveryMode, handleVerifyProfile]);
+
+  /**
    * Securely provisions or recovers the authenticated user's own EMPLOYEE + PENDING
    * profile via the server-side SECURITY DEFINER RPC `ensure_own_employee_profile(...)`.
    * Never modifies existing profiles (including Super Admin) and never performs a direct table INSERT.
@@ -931,6 +1030,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isAuthenticated,
       isApproved: isAuthenticated && !isBusy && isApprovedUser(profile, verifiedUserId),
       isAdmin: isAuthenticated && !isBusy && isApprovedAdmin(profile, verifiedUserId),
+      isSuperAdmin: isAuthenticated && !isBusy && isApprovedSuperAdmin(profile, verifiedUserId),
       signIn: handleSignIn,
       register: handleRegister,
       signOut: handleSignOut,

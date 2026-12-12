@@ -17,8 +17,8 @@ interface AdminRouteGuardProps {
  *   entry to `/admin` never causes `App.tsx` to unmount/remount this guard in a loop.
  * - Enforces a bounded timeout so an infinite loading spinner can never occur.
  * - Displays an actionable error screen on session, RLS, database, or network failures.
- * - Grants access ONLY when `auth_user_id === user.id`, `role === 'ADMIN'`, and
- *   `account_status === 'APPROVED'`.
+ * - Grants access ONLY when `auth_user_id === user.id`, `role` is `'ADMIN'` or
+ *   `'SUPER_ADMIN'`, and `account_status === 'APPROVED'`.
  */
 export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({
   onUnauthorized,
@@ -169,6 +169,35 @@ export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({
       active = false;
     };
   }, [authLoading, isAuthenticated, user?.id, retryCount]);
+
+  // Immediately evict if an already-verified administrator is demoted, suspended, rejected, or deleted live
+  useEffect(() => {
+    if (authLoading || profileLoading || verifying || verificationError) return;
+    if (!isAuthenticated || !user || verifiedUserId !== user.id) return;
+    if (isApprovedAdmin(profile, user.id)) return;
+
+    setVerifiedUserId(null);
+    if (!profile) {
+      onUnauthorizedRef.current('profile-missing');
+      return;
+    }
+    if (profile.account_status === 'PENDING') {
+      onUnauthorizedRef.current('pending-approval');
+      return;
+    }
+    if (profile.account_status === 'REJECTED') {
+      onUnauthorizedRef.current('account-rejected');
+      return;
+    }
+    if (profile.account_status === 'SUSPENDED') {
+      onUnauthorizedRef.current('account-suspended');
+      return;
+    }
+    onUnauthorizedRef.current(
+      'employee-dashboard',
+      'Access denied: Administrator privileges are required to view the Admin Dashboard.'
+    );
+  }, [authLoading, profileLoading, verifying, verificationError, isAuthenticated, user, verifiedUserId, profile]);
 
   if (verificationError) {
     return (

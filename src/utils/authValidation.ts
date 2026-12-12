@@ -5,6 +5,7 @@ import {
   AuthValidationResult,
   EmployeeProfile,
   EmployeeRegistrationInput,
+  EmployeeRole,
 } from '../types/auth';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -238,9 +239,29 @@ export function validateResetPasswordInput(
 }
 
 /**
+ * Grants Super Admin access ONLY when:
+ *   1. profile exists,
+ *   2. profile.role === 'SUPER_ADMIN' AND profile.account_status === 'APPROVED', and
+ *   3. when authUserId is supplied, profile.auth_user_id strictly matches authUserId.
+ * Never trusts email, username, localStorage, or hardcoded roles.
+ */
+export function isApprovedSuperAdmin(
+  profile: EmployeeProfile | null,
+  authUserId?: string | null
+): boolean {
+  if (!profile) return false;
+  if (authUserId !== undefined) {
+    if (!authUserId || profile.auth_user_id !== authUserId) {
+      return false;
+    }
+  }
+  return profile.role === 'SUPER_ADMIN' && profile.account_status === 'APPROVED';
+}
+
+/**
  * Grants administrator access ONLY when:
  *   1. profile exists,
- *   2. profile.role === 'ADMIN' AND profile.account_status === 'APPROVED', and
+ *   2. profile.role is 'ADMIN' or 'SUPER_ADMIN' AND profile.account_status === 'APPROVED', and
  *   3. when authUserId is supplied, profile.auth_user_id strictly matches authUserId.
  * Never trusts email, username, localStorage, or hardcoded roles.
  */
@@ -254,7 +275,10 @@ export function isApprovedAdmin(
       return false;
     }
   }
-  return profile.role === 'ADMIN' && profile.account_status === 'APPROVED';
+  return (
+    (profile.role === 'SUPER_ADMIN' || profile.role === 'ADMIN') &&
+    profile.account_status === 'APPROVED'
+  );
 }
 
 export function isApprovedUser(
@@ -268,15 +292,66 @@ export function isApprovedUser(
     }
   }
   return (
-    (profile.role === 'ADMIN' || profile.role === 'EMPLOYEE') &&
+    (profile.role === 'SUPER_ADMIN' ||
+      profile.role === 'ADMIN' ||
+      profile.role === 'EMPLOYEE') &&
     profile.account_status === 'APPROVED'
   );
 }
 
 /**
+ * Centralized role-hierarchy check for administrative profile mutations:
+ * - Never allows self-modification or self-deletion.
+ * - Never allows modifying or deleting any SUPER_ADMIN account.
+ * - Approved SUPER_ADMIN may manage ADMIN and EMPLOYEE accounts.
+ * - Approved ADMIN may manage EMPLOYEE accounts only.
+ */
+export function canManageTargetProfile(
+  actor: EmployeeProfile | null,
+  target: EmployeeProfile | null,
+  actorAuthUserId?: string | null
+): boolean {
+  if (!actor || !target) return false;
+  if (!isApprovedAdmin(actor, actorAuthUserId)) return false;
+  if (target.auth_user_id === actor.auth_user_id) return false;
+  if (actorAuthUserId && target.auth_user_id === actorAuthUserId) return false;
+  if (target.role === 'SUPER_ADMIN') return false;
+  if (target.role === 'ADMIN') {
+    return isApprovedSuperAdmin(actor, actorAuthUserId);
+  }
+  return target.role === 'EMPLOYEE';
+}
+
+/**
+ * Centralized role-hierarchy check for role promotion/demotion:
+ * - Only approved SUPER_ADMIN may change roles.
+ * - Never allows self-promotion/self-demotion.
+ * - Never allows modifying or assigning SUPER_ADMIN.
+ * - Allows transitions strictly between EMPLOYEE and ADMIN (no-ops return false).
+ * - Requires target account_status === 'APPROVED' before promoting EMPLOYEE to ADMIN.
+ */
+export function canChangeTargetRole(
+  actor: EmployeeProfile | null,
+  target: EmployeeProfile | null,
+  nextRole: EmployeeRole,
+  actorAuthUserId?: string | null
+): boolean {
+  if (!actor || !target) return false;
+  if (!isApprovedSuperAdmin(actor, actorAuthUserId)) return false;
+  if (target.auth_user_id === actor.auth_user_id) return false;
+  if (actorAuthUserId && target.auth_user_id === actorAuthUserId) return false;
+  if (target.role === 'SUPER_ADMIN') return false;
+  if (target.role !== 'EMPLOYEE' && target.role !== 'ADMIN') return false;
+  if (nextRole !== 'ADMIN' && nextRole !== 'EMPLOYEE') return false;
+  if (target.role === nextRole) return false;
+  if (nextRole === 'ADMIN' && target.account_status !== 'APPROVED') return false;
+  return true;
+}
+
+/**
  * Authoritative predicate for rendering Admin navigation links, buttons, or tabs.
  * Always returns false while loading, when unauthenticated, when identity does not match,
- * or for any non-ADMIN / non-APPROVED account.
+ * or for any non-ADMIN/non-SUPER_ADMIN or non-APPROVED account.
  */
 export function canViewAdminNavigation(ctx: {
   isAuthenticated: boolean;
@@ -321,7 +396,7 @@ export function resolvePostLoginRoute(
     return 'pending-approval';
   }
 
-  if (profile.role === 'ADMIN' && profile.account_status === 'APPROVED') {
+  if (isApprovedAdmin(profile, authUserId)) {
     return 'admin';
   }
   if (profile.role === 'EMPLOYEE' && profile.account_status === 'APPROVED') {
@@ -491,14 +566,16 @@ export function evaluateRouteAccess(
     };
   }
 
-  // Admin dashboard strictly requires ADMIN + APPROVED + verified auth_user_id match
+  // Admin dashboard strictly requires APPROVED ADMIN or SUPER_ADMIN + verified auth_user_id match
   if (route === 'admin') {
     if (isApprovedAdmin(ctx.profile, ctx.authUserId)) {
       return { allowed: true };
     }
     return {
       allowed: false,
-      redirectTo: 'employee-dashboard',
+      redirectTo: isApprovedUser(ctx.profile, ctx.authUserId)
+        ? 'employee-dashboard'
+        : resolvePostLoginRoute(ctx.profile, ctx.authUserId),
       reason: 'unauthorized-admin',
     };
   }

@@ -7,11 +7,14 @@ import {
   EmployeeProfile,
   EmployeeRegistrationInput,
   EmployeeRole,
+  ManageableEmployeeRole,
   ProfileErrorKind,
   ProfileRecoveryInput,
+  SuperAdminSetRoleResult,
 } from '../types/auth';
 import {
   isApprovedAdmin,
+  isApprovedSuperAdmin,
   normalizeEmail,
   normalizeEmployeeId,
   normalizeUsername,
@@ -203,7 +206,7 @@ function mapAuthError(message: string): string {
   return message || 'Authentication request failed. Please try again.';
 }
 
-function normalizeEmployeeProfileRow(raw: unknown): EmployeeProfile | null {
+export function normalizeEmployeeProfileRow(raw: unknown): EmployeeProfile | null {
   if (!raw || typeof raw !== 'object') return null;
   const row = raw as Record<string, unknown>;
   const authUserId = typeof row.auth_user_id === 'string' ? row.auth_user_id.trim() : '';
@@ -213,15 +216,21 @@ function normalizeEmployeeProfileRow(raw: unknown): EmployeeProfile | null {
   const rawStatus =
     typeof row.account_status === 'string' ? row.account_status.trim().toUpperCase() : '';
 
-  const role: EmployeeRole =
-    rawRole === 'ADMIN' || rawRole === 'EMPLOYEE' ? rawRole : 'EMPLOYEE';
-  const accountStatus: AccountStatus =
+  // Strictly validate known roles; never silently downgrade unknown roles into EMPLOYEE.
+  const role: EmployeeRole | null =
+    rawRole === 'SUPER_ADMIN' || rawRole === 'ADMIN' || rawRole === 'EMPLOYEE'
+      ? rawRole
+      : null;
+  if (!role) return null;
+
+  const accountStatus: AccountStatus | null =
     rawStatus === 'APPROVED' ||
     rawStatus === 'PENDING' ||
     rawStatus === 'REJECTED' ||
     rawStatus === 'SUSPENDED'
       ? rawStatus
-      : 'PENDING';
+      : null;
+  if (!accountStatus) return null;
 
   const hasEmailConfirmedField = Object.prototype.hasOwnProperty.call(row, 'email_confirmed_at');
 
@@ -1567,10 +1576,17 @@ export async function adminUpdateEmployeeStatus(
     };
   }
 
-  if (targetProfile.role === 'ADMIN') {
+  if (targetProfile.role === 'SUPER_ADMIN') {
     return {
       ok: false,
-      error: 'Administrator accounts cannot be modified through employee management actions.',
+      error: 'The Super Admin account cannot be modified through employee management actions.',
+    };
+  }
+
+  if (targetProfile.role === 'ADMIN' && !isApprovedSuperAdmin(actingAdmin)) {
+    return {
+      ok: false,
+      error: 'Only the Super Admin can modify Administrator accounts.',
     };
   }
 
@@ -1707,10 +1723,17 @@ export async function adminUpdateEmployeeProfile(
     };
   }
 
-  if (targetProfile.role === 'ADMIN') {
+  if (targetProfile.role === 'SUPER_ADMIN') {
     return {
       ok: false,
-      error: 'Administrator accounts cannot be modified through employee management actions.',
+      error: 'The Super Admin account cannot be modified through employee management actions.',
+    };
+  }
+
+  if (targetProfile.role === 'ADMIN' && !isApprovedSuperAdmin(actingAdmin)) {
+    return {
+      ok: false,
+      error: 'Only the Super Admin can modify Administrator accounts.',
     };
   }
 
@@ -1956,10 +1979,17 @@ export async function adminDeleteEmployee(
     };
   }
 
-  if (targetProfile.role === 'ADMIN') {
+  if (targetProfile.role === 'SUPER_ADMIN') {
     return {
       ok: false,
-      error: 'Administrator accounts cannot be deleted through employee management.',
+      error: 'The Super Admin account cannot be deleted.',
+    };
+  }
+
+  if (targetProfile.role === 'ADMIN' && !isApprovedSuperAdmin(actingAdmin)) {
+    return {
+      ok: false,
+      error: 'Only the Super Admin can delete Administrator accounts.',
     };
   }
 
@@ -2097,6 +2127,246 @@ export async function adminDeleteEmployee(
     return {
       ok: true,
       data: { deletedProfileId: targetProfile.id },
+    };
+  } catch (err) {
+    const classified = classifyProfileFetchError(err);
+    return {
+      ok: false,
+      error: classified.error,
+      errorKind: classified.errorKind,
+      errorCode: classified.errorCode,
+    };
+  }
+}
+
+/**
+ * Super-Admin-only role transition (EMPLOYEE <-> ADMIN).
+ * Enforces:
+ * - Active authenticated Supabase session with matching auth_user_id
+ * - Acting user must be SUPER_ADMIN + APPROVED
+ * - Never allows self-promotion/self-demotion
+ * - Never allows modifying or assigning SUPER_ADMIN
+ * - Requires target to be APPROVED before promoting to ADMIN
+ * Primary path: authenticated server endpoint PATCH /api/admin/employees/:profileId/role.
+ * Fallback path: SECURITY DEFINER RPC `super_admin_set_employee_role` once installed.
+ */
+export async function superAdminSetEmployeeRole(
+  targetProfile: EmployeeProfile,
+  newRole: ManageableEmployeeRole,
+  actingSuperAdmin: EmployeeProfile | null,
+  client?: SupabaseClient | null,
+  fetchImpl?: typeof fetch
+): Promise<AuthActionResult<SuperAdminSetRoleResult>> {
+  if (!isApprovedSuperAdmin(actingSuperAdmin) || !actingSuperAdmin) {
+    return {
+      ok: false,
+      error: 'Forbidden: Only the approved Super Admin can change user roles.',
+      errorKind: 'rls',
+    };
+  }
+
+  const normalizedRole = String(newRole || '').trim().toUpperCase();
+  if (normalizedRole === 'SUPER_ADMIN') {
+    return {
+      ok: false,
+      error: 'The Super Admin role cannot be assigned or transferred.',
+      errorKind: 'rls',
+    };
+  }
+  if (normalizedRole !== 'ADMIN' && normalizedRole !== 'EMPLOYEE') {
+    return {
+      ok: false,
+      error: 'Role must be either ADMIN or EMPLOYEE.',
+    };
+  }
+  const targetNextRole: ManageableEmployeeRole = normalizedRole;
+
+  if (targetProfile.auth_user_id === actingSuperAdmin.auth_user_id) {
+    return {
+      ok: false,
+      error: 'Super Admin cannot promote or demote their own account.',
+    };
+  }
+
+  if (targetProfile.role === 'SUPER_ADMIN') {
+    return {
+      ok: false,
+      error: 'The Super Admin account role cannot be modified or demoted.',
+    };
+  }
+
+  if (targetNextRole === 'ADMIN' && targetProfile.account_status !== 'APPROVED') {
+    return {
+      ok: false,
+      error: 'Only approved employee accounts can be promoted to Administrator.',
+    };
+  }
+
+  const sb = getClient(client);
+  if (!sb) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY).',
+    };
+  }
+
+  const sessionCheck = await ensureActiveSession(sb);
+  if (!sessionCheck.session) {
+    return {
+      ok: false,
+      error:
+        sessionCheck.error ??
+        'Your authentication session is missing or expired. Please sign in again.',
+      errorKind: sessionCheck.errorKind ?? 'auth',
+    };
+  }
+
+  const sessionUserId = sessionCheck.session.user.id;
+  if (!isApprovedSuperAdmin(actingSuperAdmin, sessionUserId)) {
+    return {
+      ok: false,
+      error: 'Forbidden: Active session does not match the approved Super Admin profile.',
+      errorKind: 'rls',
+    };
+  }
+
+  if (targetProfile.auth_user_id === sessionUserId) {
+    return {
+      ok: false,
+      error: 'Super Admin cannot promote or demote their own account.',
+    };
+  }
+
+  let shouldFallbackToRpc = false;
+  const activeFetch =
+    fetchImpl ??
+    (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+
+  if (activeFetch && (fetchImpl || typeof window !== 'undefined')) {
+    try {
+      const apiBase = resolveAdminEmployeeApiBaseUrl();
+      const resp = await withTimeout(
+        activeFetch(`${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}/role`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${sessionCheck.session.access_token}`,
+          },
+          body: JSON.stringify({ role: targetNextRole }),
+        }),
+        AUTH_TIMEOUT_MS,
+        'Super Admin role update'
+      );
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          code?: string;
+          error?: string;
+          profile?: unknown;
+          previousRole?: EmployeeRole;
+          roleChanged?: boolean;
+        };
+
+        if (resp.ok && json.ok && json.profile) {
+          const normalized = normalizeEmployeeProfileRow(json.profile);
+          if (!normalized) {
+            return {
+              ok: false,
+              error: 'Role update did not return a valid profile record.',
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              profile: normalized,
+              previousRole: json.previousRole ?? targetProfile.role,
+              roleChanged: Boolean(json.roleChanged ?? normalized.role !== targetProfile.role),
+            },
+          };
+        }
+
+        if (resp.status === 503 && json.code === 'SERVER_ADMIN_NOT_CONFIGURED') {
+          shouldFallbackToRpc = true;
+        } else {
+          return {
+            ok: false,
+            error: json.error || 'Failed to update user role.',
+            errorCode: json.code,
+            httpStatus: resp.status,
+          };
+        }
+      } else {
+        shouldFallbackToRpc = true;
+      }
+    } catch {
+      shouldFallbackToRpc = true;
+    }
+  } else {
+    shouldFallbackToRpc = true;
+  }
+
+  if (!shouldFallbackToRpc) {
+    return {
+      ok: false,
+      error: 'Unable to update user role.',
+    };
+  }
+
+  if (typeof sb.rpc !== 'function') {
+    return {
+      ok: false,
+      error:
+        'Role management requires server-side SUPABASE_SERVICE_ROLE_KEY or the super_admin_set_employee_role Supabase migration.',
+    };
+  }
+
+  try {
+    const rpcRes = await withTimeout(
+      sb.rpc('super_admin_set_employee_role', {
+        p_profile_id: targetProfile.id,
+        p_new_role: targetNextRole,
+      }),
+      AUTH_TIMEOUT_MS,
+      'Super Admin role update'
+    );
+
+    if (rpcRes.error) {
+      if (isMissingRpcError(rpcRes.error)) {
+        return {
+          ok: false,
+          error:
+            'The super_admin_set_employee_role database function is unavailable. Apply the Super Admin Supabase migration before changing user roles.',
+        };
+      }
+
+      return {
+        ok: false,
+        error: rpcRes.error.message || 'Super Admin role update failed.',
+        errorCode: rpcRes.error.code,
+        httpStatus: rpcRes.status,
+      };
+    }
+
+    const updatedRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+    const normalized = normalizeEmployeeProfileRow(updatedRow);
+    if (!normalized) {
+      return {
+        ok: false,
+        error: 'Super Admin role update did not return a valid employee profile.',
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        profile: normalized,
+        previousRole: targetProfile.role,
+        roleChanged: normalized.role !== targetProfile.role,
+      },
     };
   } catch (err) {
     const classified = classifyProfileFetchError(err);

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   deleteProjectAttachment,
+  deleteProjectVersion,
   getAttachmentSignedUrl,
   listProjectAttachments,
   listProjectVersions,
@@ -19,6 +20,7 @@ interface ProjectCloudModalProps {
   isOpen: boolean;
   project: ProjectData;
   userId: string | null;
+  ownerLabel?: string | null;
   initialTab?: 'attachments' | 'versions';
   onClose: () => void;
   onVersionRestored: (restoredProject: ProjectData) => void;
@@ -42,6 +44,7 @@ export const ProjectCloudDrawerModal: React.FC<ProjectCloudModalProps> = ({
   isOpen,
   project,
   userId,
+  ownerLabel,
   initialTab = 'attachments',
   onClose,
   onVersionRestored,
@@ -52,6 +55,8 @@ export const ProjectCloudDrawerModal: React.FC<ProjectCloudModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [confirmDeleteVersionId, setConfirmDeleteVersionId] = useState<string | null>(null);
+  const [deletingVersionId, setDeletingVersionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -157,6 +162,21 @@ export const ProjectCloudDrawerModal: React.FC<ProjectCloudModalProps> = ({
     void loadData();
   };
 
+  const handleDeleteVersion = async (ver: ProjectVersionRecord) => {
+    setDeletingVersionId(ver.id);
+    setConfirmDeleteVersionId(null);
+    setError(null);
+    setNotice(null);
+    const res = await deleteProjectVersion(ver.id);
+    setDeletingVersionId(null);
+    if (!res.ok) {
+      setError(res.error || 'Failed to delete version snapshot.');
+      return;
+    }
+    setVersions((prev) => prev.filter((item) => item.id !== ver.id));
+    setNotice(`Deleted snapshot v${ver.versionNumber}.`);
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-gutter-md"
@@ -170,10 +190,11 @@ export const ProjectCloudDrawerModal: React.FC<ProjectCloudModalProps> = ({
             <h2 className="font-headline text-title-md text-on-surface truncate">
               Cloud Storage — {project.name}
             </h2>
-            <p className="font-mono text-mono-sm text-on-surface-variant">
+            <p className="font-mono text-mono-sm text-on-surface-variant truncate">
               {project.cloudId
                 ? `Cloud Revision v${project.cloudVersion ?? 1}`
                 : 'Local offline cache (will sync once Supabase cloud is connected)'}
+              {ownerLabel ? ` · Owner: ${ownerLabel}` : ''}
             </p>
           </div>
           <button
@@ -338,14 +359,56 @@ export const ProjectCloudDrawerModal: React.FC<ProjectCloudModalProps> = ({
                       {formatDateTime(ver.createdAt)}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={restoringId === ver.id}
-                    onClick={() => void handleRestoreVersion(ver)}
-                    className="px-gutter-sm py-1 rounded-sm bg-primary-container border border-primary text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm disabled:opacity-50 cursor-pointer shrink-0"
-                  >
-                    {restoringId === ver.id ? 'Restoring...' : 'Restore Version'}
-                  </button>
+                  <div className="flex items-center gap-gutter-xs shrink-0">
+                    <button
+                      type="button"
+                      disabled={restoringId === ver.id || deletingVersionId === ver.id}
+                      onClick={() => void handleRestoreVersion(ver)}
+                      className="px-gutter-sm py-1 rounded-sm bg-primary-container border border-primary text-primary hover:bg-primary hover:text-on-primary font-label text-label-sm disabled:opacity-50 cursor-pointer"
+                    >
+                      {restoringId === ver.id ? 'Restoring...' : 'Restore Version'}
+                    </button>
+                    {confirmDeleteVersionId === ver.id ? (
+                      <span className="inline-flex items-center gap-1 bg-error/15 border border-error rounded-sm p-0.5">
+                        <button
+                          type="button"
+                          disabled={deletingVersionId === ver.id}
+                          onClick={() => void handleDeleteVersion(ver)}
+                          title="Confirm Delete Snapshot"
+                          aria-label={`Confirm delete version v${ver.versionNumber}`}
+                          className="p-1 rounded-sm bg-error text-on-primary cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                            check
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteVersionId(null)}
+                          title="Cancel Delete"
+                          aria-label="Cancel version delete"
+                          className="p-1 rounded-sm bg-surface-container text-on-surface-variant cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                            close
+                          </span>
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={deletingVersionId === ver.id || restoringId === ver.id}
+                        onClick={() => setConfirmDeleteVersionId(ver.id)}
+                        title="Delete Version Snapshot"
+                        aria-label={`Delete version v${ver.versionNumber}`}
+                        className="p-1.5 rounded-sm bg-surface-container border border-outline-variant text-error hover:border-error disabled:opacity-50 cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          delete
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
