@@ -152,7 +152,18 @@ export const Navbar: React.FC<NavbarProps> = ({
           {isAuthenticated && isApproved && (
             <button
               type="button"
-              onClick={() => goRoute('studio')}
+              onClick={() => {
+                if (currentRoute === 'studio') {
+                  window.dispatchEvent(new Event('bluespace:open-cable-catalogue'));
+                  return;
+                }
+                goRoute('studio');
+                window.history.replaceState(
+                  window.history.state,
+                  '',
+                  `${window.location.pathname}?openCatalogue=cables`
+                );
+              }}
               className="px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm font-label text-label-md transition-colors duration-state-change whitespace-nowrap shrink-0 cursor-pointer text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high border border-transparent"
             >
               Catalogue
