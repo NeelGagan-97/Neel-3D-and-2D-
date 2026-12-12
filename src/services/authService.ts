@@ -1,5 +1,8 @@
 import type { Session, SupabaseClient, User } from '@supabase/supabase-js';
-import { supabase as defaultSupabaseClient } from '../lib/supabase';
+import {
+  getSupabaseConfigStatus,
+  supabase as defaultSupabaseClient,
+} from '../lib/supabase';
 import {
   AccountStatus,
   AdminUpdateEmployeeInput,
@@ -156,29 +159,49 @@ export function mapSignUpError(
   };
 }
 
-function mapAuthError(message: string): string {
-  const lower = message.toLowerCase();
+function classifyAuthError(
+  message: string,
+  httpStatus?: number | null
+): { message: string; errorKind: ProfileErrorKind } {
+  const lower = (message || '').toLowerCase();
+  const status = typeof httpStatus === 'number' && Number.isFinite(httpStatus) ? httpStatus : null;
+
   if (
     lower.includes('invalid login credentials') ||
     lower.includes('invalid credentials')
   ) {
-    return 'Invalid email or password. Please verify your credentials and try again.';
+    return {
+      message: 'Invalid email or password. Please verify your credentials and try again.',
+      errorKind: 'auth',
+    };
   }
   if (lower.includes('email not confirmed')) {
-    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
+    return {
+      message: 'Please verify your email address using the confirmation link sent to your inbox before signing in.',
+      errorKind: 'auth',
+    };
   }
   if (lower.includes('user already registered') || lower.includes('already been registered')) {
-    return 'An account with this email address already exists.';
+    return {
+      message: 'An account with this email address already exists.',
+      errorKind: 'auth',
+    };
   }
   if (lower.includes('database error saving new user')) {
-    return 'Registration could not be completed because the email address, username, or Employee ID may already be registered. Please check your details and try again.';
+    return {
+      message: 'Registration could not be completed because the email address, username, or Employee ID may already be registered. Please check your details and try again.',
+      errorKind: 'database',
+    };
   }
   if (
     lower.includes('different from the old password') ||
     lower.includes('same password') ||
     lower.includes('same_password')
   ) {
-    return 'Your new password must be different from your previous password.';
+    return {
+      message: 'Your new password must be different from your previous password.',
+      errorKind: 'auth',
+    };
   }
   if (
     lower.includes('weak password') ||
@@ -186,24 +209,79 @@ function mapAuthError(message: string): string {
     lower.includes('password should be at least') ||
     lower.includes('password is too weak')
   ) {
-    return 'Your password is too weak. Choose a stronger password with at least 8 characters.';
+    return {
+      message: 'Your password is too weak. Choose a stronger password with at least 8 characters.',
+      errorKind: 'auth',
+    };
   }
   if (lower.includes('auth session missing') || lower.includes('session missing')) {
-    return 'Your password recovery session is missing or expired. Please request a new password reset link.';
+    return {
+      message: 'Your password recovery session is missing or expired. Please request a new password reset link.',
+      errorKind: 'auth',
+    };
   }
   if (lower.includes('otp_expired') || lower.includes('expired')) {
-    return 'Your recovery link or session has expired. Please request a new reset link or sign in again.';
+    return {
+      message: 'Your recovery link or session has expired. Please request a new reset link or sign in again.',
+      errorKind: 'auth',
+    };
   }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
-    return 'Too many attempts. Please wait a moment before trying again.';
+  if (status === 429 || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return {
+      message: 'Too many attempts. Please wait a moment before trying again.',
+      errorKind: 'auth',
+    };
+  }
+  if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('aborterror')) {
+    return {
+      message: 'Sign-in request timed out while waiting for the authentication server. Please check your connection and try again.',
+      errorKind: 'network',
+    };
+  }
+  if (
+    (status !== null && status >= 500) ||
+    lower.includes('internal server error') ||
+    lower.includes('bad gateway') ||
+    lower.includes('service unavailable') ||
+    lower.includes('gateway timeout')
+  ) {
+    return {
+      message: status
+        ? `Authentication server returned an error (HTTP ${status}). Please try again shortly.`
+        : 'Authentication server encountered an error. Please try again shortly.',
+      errorKind: 'database',
+    };
   }
   if (lower.includes('jwt expired') || lower.includes('session')) {
-    return 'Your session has expired. Please sign in again.';
+    return {
+      message: 'Your session has expired. Please sign in again.',
+      errorKind: 'auth',
+    };
   }
-  if (lower.includes('failed to fetch') || lower.includes('network')) {
-    return 'Network error while contacting authentication server. Please check your connection and try again.';
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
+    lower.includes('networkerror') ||
+    lower.includes('enotfound') ||
+    lower.includes('err_name_not_resolved') ||
+    lower.includes('network')
+  ) {
+    const host = getSupabaseConfigStatus().supabaseHost;
+    return {
+      message: host
+        ? `Unable to reach authentication server (${host}). Check your connection or verify that VITE_SUPABASE_URL points to an active Supabase project.`
+        : 'Network error while contacting authentication server. Please check your connection and try again.',
+      errorKind: 'network',
+    };
   }
-  return message || 'Authentication request failed. Please try again.';
+  return {
+    message: message || 'Authentication request failed. Please try again.',
+    errorKind: 'auth',
+  };
+}
+
+function mapAuthError(message: string, httpStatus?: number | null): string {
+  return classifyAuthError(message, httpStatus).message;
 }
 
 export function normalizeEmployeeProfileRow(raw: unknown): EmployeeProfile | null {
@@ -1013,7 +1091,10 @@ export async function signInWithEmail(
     };
   }
 
-  let signInResult: { data: { user: User | null; session: Session | null }; error: { message: string } | null };
+  let signInResult: {
+    data: { user: User | null; session: Session | null };
+    error: { message: string; status?: number; code?: string } | null;
+  };
   try {
     signInResult = await withTimeout(
       sb.auth.signInWithPassword({
@@ -1024,21 +1105,44 @@ export async function signInWithEmail(
       'Sign in'
     );
   } catch (err) {
-    const isTimeout = err instanceof AuthTimeoutError;
+    const isTimeout =
+      err instanceof AuthTimeoutError ||
+      (err instanceof Error && err.name === 'SupabaseTimeoutError');
+    if (isTimeout) {
+      return {
+        ok: false,
+        errorKind: 'network',
+        error:
+          'Sign-in request timed out while waiting for the authentication server. Please check your connection and try again.',
+      };
+    }
+    const rawMsg = err instanceof Error ? err.message : 'Sign in failed';
+    const rawStatus =
+      err && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : undefined;
+    const classified = classifyAuthError(rawMsg, rawStatus);
     return {
       ok: false,
-      error: isTimeout
-        ? 'Sign-in request timed out. Please check your connection and try again.'
-        : mapAuthError(err instanceof Error ? err.message : 'Sign in failed'),
+      errorKind: classified.errorKind,
+      httpStatus: rawStatus,
+      error: classified.message,
     };
   }
 
   const { data, error } = signInResult;
 
   if (error || !data.user || !data.session) {
+    const classified = classifyAuthError(
+      error?.message ?? 'Invalid login credentials',
+      error?.status
+    );
     return {
       ok: false,
-      error: mapAuthError(error?.message ?? 'Invalid login credentials'),
+      errorKind: classified.errorKind,
+      errorCode: error?.code,
+      httpStatus: error?.status,
+      error: classified.message,
     };
   }
 

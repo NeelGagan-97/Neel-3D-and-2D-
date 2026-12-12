@@ -5,16 +5,20 @@ export interface SupabaseConfigStatus {
   hasUrl: boolean;
   hasKey: boolean;
   keySource: 'VITE_SUPABASE_ANON_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'none';
+  supabaseHost: string | null;
   missingVars: string[];
   validationError: string | null;
 }
 
-function isValidHttpUrl(value: string): boolean {
+function parseHttpUrlHost(value: string): string | null {
   try {
     const parsed = new URL(value);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.hostname || null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -49,7 +53,7 @@ export function validateSupabaseConfig(env: {
   anonKey?: string;
   publishableKey?: string;
 }): SupabaseConfigStatus {
-  const url = env.url?.trim() ?? '';
+  const url = (env.url?.trim() ?? '').replace(/\/+$/, '');
   const anonKey = env.anonKey?.trim() ?? '';
   const publishableKey = env.publishableKey?.trim() ?? '';
   const key = anonKey || publishableKey || '';
@@ -61,6 +65,7 @@ export function validateSupabaseConfig(env: {
 
   const hasUrl = Boolean(url);
   const hasKey = Boolean(key);
+  const supabaseHost = hasUrl ? parseHttpUrlHost(url) : null;
   const missingVars: string[] = [];
 
   if (!hasUrl) {
@@ -76,17 +81,19 @@ export function validateSupabaseConfig(env: {
       hasUrl,
       hasKey,
       keySource,
+      supabaseHost,
       missingVars,
       validationError: `Missing required environment variable${missingVars.length > 1 ? 's' : ''}: ${missingVars.join(' and ')}. Add ${missingVars.length > 1 ? 'them' : 'it'} to your build environment and rebuild the frontend.`,
     };
   }
 
-  if (!isValidHttpUrl(url)) {
+  if (!supabaseHost) {
     return {
       configured: false,
       hasUrl,
       hasKey,
       keySource,
+      supabaseHost: null,
       missingVars: [],
       validationError:
         'VITE_SUPABASE_URL is invalid. Expected a full Supabase project URL starting with https:// (for example, https://<project-ref>.supabase.co).',
@@ -99,6 +106,7 @@ export function validateSupabaseConfig(env: {
       hasUrl,
       hasKey,
       keySource,
+      supabaseHost,
       missingVars: [],
       validationError:
         'Invalid browser key detected: never use a Supabase service_role or secret key in frontend environment variables. Use the public anon/publishable key instead.',
@@ -110,16 +118,18 @@ export function validateSupabaseConfig(env: {
     hasUrl: true,
     hasKey: true,
     keySource,
+    supabaseHost,
     missingVars: [],
     validationError: null,
   };
 }
 
-const supabaseUrl =
+const supabaseUrl = (
   (typeof import.meta !== 'undefined' && import.meta.env
     ? import.meta.env.VITE_SUPABASE_URL
     : undefined
-  )?.trim() ?? '';
+  )?.trim() ?? ''
+).replace(/\/+$/, '');
 
 const supabaseAnonKeyRaw =
   (typeof import.meta !== 'undefined' && import.meta.env
@@ -225,7 +235,11 @@ function createTimeoutFetch(timeoutMs = SUPABASE_FETCH_TIMEOUT_MS): typeof fetch
       return await fetch(input, { ...init, signal: controller.signal });
     } catch (err) {
       if (controller.signal.aborted && !externalSignal?.aborted) {
-        throw new Error(`Supabase network request timed out after ${Math.round(timeoutMs / 1000)}s.`);
+        const timeoutErr = new Error(
+          `Supabase request timed out after ${Math.round(timeoutMs / 1000)}s.`
+        );
+        timeoutErr.name = 'SupabaseTimeoutError';
+        throw timeoutErr;
       }
       throw err;
     } finally {
@@ -238,15 +252,18 @@ function createTimeoutFetch(timeoutMs = SUPABASE_FETCH_TIMEOUT_MS): typeof fetch
 }
 
 const SINGLETON_KEY = '__neel3dSpaceSupabaseClient__';
+const SINGLETON_SIG_KEY = '__neel3dSpaceSupabaseClientSig__';
 
 function getOrCreateSupabaseClient(): SupabaseClient | null {
   if (!configStatus.configured) {
     return null;
   }
 
+  const configSignature = `${supabaseUrl}|${configStatus.keySource}|${supabasePublicKey.length}`;
   const globalScope = globalThis as Record<string, unknown>;
   const existing = globalScope[SINGLETON_KEY] as SupabaseClient | undefined;
-  if (existing) {
+  const existingSig = globalScope[SINGLETON_SIG_KEY] as string | undefined;
+  if (existing && existingSig === configSignature) {
     return existing;
   }
 
@@ -267,6 +284,7 @@ function getOrCreateSupabaseClient(): SupabaseClient | null {
   });
 
   globalScope[SINGLETON_KEY] = created;
+  globalScope[SINGLETON_SIG_KEY] = configSignature;
   return created;
 }
 

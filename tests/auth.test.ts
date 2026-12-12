@@ -2030,7 +2030,86 @@ async function runTests() {
     assert.equal(dbProfiles[0].account_status, 'APPROVED');
   });
 
-  console.log(`\nALL ${passed}/27 AUTHENTICATION & AUTHORIZATION SCENARIOS PASSED.`);
+  await test('28. Supabase URL normalization and sign-in error classification (credentials, timeout, unreachable host, rate limit, 5xx)', async () => {
+    const validWithTrailingSlash = validateSupabaseConfig({
+      url: 'https://example-project.supabase.co///',
+      anonKey: 'sb_publishable_example_public_key_123456',
+    });
+    assert.equal(validWithTrailingSlash.configured, true);
+    assert.equal(validWithTrailingSlash.supabaseHost, 'example-project.supabase.co');
+    assert.equal(validWithTrailingSlash.keySource, 'VITE_SUPABASE_ANON_KEY');
+
+    const invalidProtocol = validateSupabaseConfig({
+      url: 'ftp://example-project.supabase.co',
+      anonKey: 'sb_publishable_example_public_key_123456',
+    });
+    assert.equal(invalidProtocol.configured, false);
+    assert.equal(invalidProtocol.supabaseHost, null);
+
+    const makeAuthErrorClient = (err: { message: string; status?: number; code?: string }): SupabaseClient =>
+      ({
+        auth: {
+          async signInWithPassword() {
+            return { data: { user: null, session: null }, error: err };
+          },
+        },
+      }) as unknown as SupabaseClient;
+
+    // Invalid credentials
+    const badCreds = await signInWithEmail(
+      'employee@bluespace.test',
+      'WrongPassword123',
+      makeAuthErrorClient({ message: 'Invalid login credentials', status: 400, code: 'invalid_credentials' })
+    );
+    assert.equal(badCreds.ok, false);
+    assert.equal(badCreds.errorKind, 'auth');
+    assert.equal(badCreds.httpStatus, 400);
+    assert.match(badCreds.error || '', /invalid email or password/i);
+
+    // Request timeout (must NOT be misclassified as generic unreachable network error)
+    const timeoutRes = await signInWithEmail(
+      'employee@bluespace.test',
+      'Password123',
+      makeAuthErrorClient({ message: 'Supabase request timed out after 12s.' })
+    );
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.errorKind, 'network');
+    assert.match(timeoutRes.error || '', /timed out/i);
+
+    // Unreachable host / DNS failure
+    const networkRes = await signInWithEmail(
+      'employee@bluespace.test',
+      'Password123',
+      makeAuthErrorClient({ message: 'TypeError: Failed to fetch' })
+    );
+    assert.equal(networkRes.ok, false);
+    assert.equal(networkRes.errorKind, 'network');
+    assert.match(networkRes.error || '', /cannot reach authentication server|network error/i);
+
+    // Rate limit (HTTP 429)
+    const rateLimitRes = await signInWithEmail(
+      'employee@bluespace.test',
+      'Password123',
+      makeAuthErrorClient({ message: 'Request rate limit reached', status: 429 })
+    );
+    assert.equal(rateLimitRes.ok, false);
+    assert.equal(rateLimitRes.errorKind, 'auth');
+    assert.equal(rateLimitRes.httpStatus, 429);
+    assert.match(rateLimitRes.error || '', /too many attempts/i);
+
+    // 5xx server failure
+    const serverErrRes = await signInWithEmail(
+      'employee@bluespace.test',
+      'Password123',
+      makeAuthErrorClient({ message: 'Service Unavailable', status: 503 })
+    );
+    assert.equal(serverErrRes.ok, false);
+    assert.equal(serverErrRes.errorKind, 'database');
+    assert.equal(serverErrRes.httpStatus, 503);
+    assert.match(serverErrRes.error || '', /HTTP 503/i);
+  });
+
+  console.log(`\nALL ${passed}/28 AUTHENTICATION & AUTHORIZATION SCENARIOS PASSED.`);
 }
 
 runTests().catch((err) => {
