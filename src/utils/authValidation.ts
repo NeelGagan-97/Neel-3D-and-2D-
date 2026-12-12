@@ -396,11 +396,13 @@ export function resolvePostLoginRoute(
     return 'pending-approval';
   }
 
-  if (isApprovedAdmin(profile, authUserId)) {
-    return 'admin';
-  }
-  if (profile.role === 'EMPLOYEE' && profile.account_status === 'APPROVED') {
-    return 'employee-dashboard';
+  // All approved users land on the public Home page after sign-in.
+  // Admin and employee dashboards remain available through their explicit navigation links.
+  if (
+    isApprovedAdmin(profile, authUserId) ||
+    (profile.role === 'EMPLOYEE' && profile.account_status === 'APPROVED')
+  ) {
+    return 'home';
   }
 
   return 'profile-missing';
