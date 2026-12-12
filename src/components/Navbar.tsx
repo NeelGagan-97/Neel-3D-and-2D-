@@ -114,7 +114,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </button>
 
-        <nav aria-label="Primary Navigation" className="flex items-center gap-gutter-xs min-w-0">
+        <nav aria-label="Primary Navigation" className="flex items-center gap-gutter-xs min-w-0 flex-1 justify-center">
           {navItems.map((item) => {
             const isActive = currentRoute === item.id;
             return (
@@ -149,6 +149,15 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
+          {isAuthenticated && isApproved && (
+            <button
+              type="button"
+              onClick={() => goRoute('studio')}
+              className="px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm font-label text-label-md transition-colors duration-state-change whitespace-nowrap shrink-0 cursor-pointer text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high border border-transparent"
+            >
+              Catalogue
+            </button>
+          )}
           {isAuthenticated && isApproved && !showAdminNav && (
             <button
               type="button"
@@ -165,7 +174,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
         </nav>
 
-        <div className="flex items-center gap-gutter-xs sm:gap-gutter-sm shrink-0">
+        <div className="flex items-center gap-gutter-xs sm:gap-gutter-sm shrink-0 ml-auto">
           {rightSlot && (
             <div className={compact ? 'hidden lg:flex items-center gap-gutter-sm shrink-0' : 'hidden md:flex items-center gap-gutter-sm shrink-0'}>
               {rightSlot}
