@@ -43,6 +43,7 @@ import {
 interface ProductCatalogueModalProps {
   open: boolean;
   onClose: () => void;
+  initialCategory?: CatalogueCategory | 'ALL';
   isAdmin?: boolean;
   activeCircuit?: CircuitId;
   onAddProductToProject: (product: ProductCatalogueItem) => void;
@@ -118,6 +119,7 @@ const PAGE_SIZE = 24;
 export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   open,
   onClose,
+  initialCategory = 'ALL',
   isAdmin,
   activeCircuit = 'CKT-L1 (Lighting)',
   onAddProductToProject,
@@ -160,6 +162,12 @@ export const ProductCatalogueModal: React.FC<ProductCatalogueModalProps> = ({
   const [tab, setTab] = useState<'browse' | 'directory' | 'compare' | 'admin'>('browse');
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<CatalogueCategory | 'ALL'>('ALL');
+  useEffect(() => {
+    if (!open) return;
+    setSelectedCategory(initialCategory);
+    setSelectedSubcategory('ALL');
+    setPage(1);
+  }, [open, initialCategory]);
   const [selectedSubcategory, setSelectedSubcategory] = useState<string>('ALL');
   const [selectedManufacturer, setSelectedManufacturer] = useState<string>('ALL');
   const [page, setPage] = useState<number>(1);
