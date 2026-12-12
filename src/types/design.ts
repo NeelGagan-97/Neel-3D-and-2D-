@@ -470,6 +470,7 @@ export interface BoqRowOverride {
   priceCapturedAt?: string;
   quantityDelta?: number;
   unitPrice?: number;
+  installationUnitPrice?: number;
   wattageDelta?: number;
   costDelta?: number;
 }
@@ -666,6 +667,7 @@ export interface BoqRow {
   category: string;
   quantity: number;
   unitPrice?: number;
+  installationUnitPrice?: number;
   totalWattage: number;
   estimatedCost: number;
   /** IDs of linked 2D/3D Canvas ElectricalPoint records aggregated into this BOQ row */

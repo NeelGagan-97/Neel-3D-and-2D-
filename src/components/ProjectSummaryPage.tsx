@@ -69,6 +69,7 @@ const DEFAULT_INSTALLATION_PER_UNIT = 1;
 
 interface MergedBoqRow extends BoqRow {
   key: string;
+  installationUnitPrice: number;
   unitPrice: number;
   isCustom?: boolean;
   live?: BoqRow;
@@ -208,6 +209,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             ed?.manufacturer !== undefined ? ed.manufacturer : live.manufacturer,
           quantity,
           unitPrice,
+          installationUnitPrice: Math.max(0, ed?.installationUnitPrice ?? live.installationUnitPrice ?? DEFAULT_INSTALLATION_PER_UNIT),
           totalWattage: Math.max(0, live.totalWattage + (ed?.wattageDelta ?? 0)),
           estimatedCost,
           live,
@@ -228,6 +230,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
         key: b.id ?? `custom-boq-${idx}`,
         quantity,
         unitPrice,
+        installationUnitPrice: Math.max(0, b.installationUnitPrice ?? DEFAULT_INSTALLATION_PER_UNIT),
         estimatedCost,
         isCustom: true,
       };
@@ -269,7 +272,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
     const totalWatts = boqRows.reduce((s, r) => s + (Number(r.totalWattage) || 0), 0);
     const materialCost = boqRows.reduce((s, r) => s + (Number(r.estimatedCost) || 0), 0);
     const installationCost = boqRows.reduce(
-      (sum, row) => sum + (Number(row.quantity) || 0) * DEFAULT_INSTALLATION_PER_UNIT,
+      (sum, row) => sum + (Number(row.quantity) || 0) * row.installationUnitPrice,
       0
     );
     const totalCost = Number((materialCost + installationCost).toFixed(2));
@@ -432,7 +435,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
   // --- Bill of Quantities (BOQ) Row Handlers (live delta-synced with 2D/3D) ---
   const handleUpdateBoqRow = (
     row: MergedBoqRow,
-    field: 'productName' | 'category' | 'quantity' | 'unitPrice' | 'totalWattage',
+    field: 'productName' | 'category' | 'quantity' | 'unitPrice' | 'installationUnitPrice' | 'totalWattage',
     value: string | number
   ) => {
     const safeNum = Math.max(0, Number.isFinite(Number(value)) ? Number(value) : 0);
@@ -458,6 +461,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                     unitPrice,
                     estimatedCost: Number((nextQty * unitPrice).toFixed(2)),
                   };
+                }
+                if (field === 'installationUnitPrice') {
+                  return { ...b, installationUnitPrice: safeNum };
                 }
                 if (field === 'unitPrice') {
                   const nextUnitPrice = Number(safeNum.toFixed(2));
@@ -486,6 +492,8 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
             nextEdit.unitPrice = row.unitPrice;
             delete nextEdit.costDelta;
           }
+        } else if (field === 'installationUnitPrice') {
+          nextEdit.installationUnitPrice = safeNum;
         } else if (field === 'unitPrice') {
           nextEdit.unitPrice = Number(safeNum.toFixed(2));
           delete nextEdit.costDelta;
@@ -787,9 +795,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           b.manufacturer?.trim() || GENERIC_COMPANY_LABEL,
           b.quantity,
           b.unitPrice,
-          DEFAULT_INSTALLATION_PER_UNIT,
+          b.installationUnitPrice,
           b.totalWattage,
-          b.estimatedCost,
+          Number((b.estimatedCost + b.quantity * b.installationUnitPrice).toFixed(2)),
         ])
       );
     });
@@ -1789,8 +1797,22 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                             />
                           </div>
                         </td>
-                        <td className="px-gutter-sm py-2 font-mono text-mono-md text-on-surface text-right tabular-nums whitespace-nowrap">
-                          {formatINR(DEFAULT_INSTALLATION_PER_UNIT)}
+                        <td className="px-gutter-sm py-2">
+                          <div className="flex items-center justify-end gap-1">
+                            <span className="font-mono text-mono-sm text-on-surface-variant">₹</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={0.5}
+                              aria-label={`Installation per unit for ${row.productName}`}
+                              value={row.installationUnitPrice}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onChange={(e) =>
+                                handleUpdateBoqRow(row, 'installationUnitPrice', e.target.value === '' ? 0 : Number(e.target.value))
+                              }
+                              className="w-24 bg-surface/70 border border-outline-variant/60 hover:border-outline focus:border-primary focus:outline-none rounded-sm px-2 py-1 font-mono text-mono-md text-on-surface text-right tabular-nums"
+                            />
+                          </div>
                         </td>
                         <td className="px-gutter-sm py-2">
                           <div className="flex items-center justify-end gap-1">
@@ -1813,9 +1835,9 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                         </td>
                         <td
                           className="px-gutter-md py-2 font-mono text-mono-md text-on-surface text-right tabular-nums whitespace-nowrap"
-                          title={`${row.quantity} × ${formatINR(row.unitPrice)}`}
+                          title={`Material: ${row.quantity} × ${formatINR(row.unitPrice)}; Installation: ${row.quantity} × ${formatINR(row.installationUnitPrice)}`}
                         >
-                          {formatINR(row.estimatedCost)}
+                          {formatINR(row.estimatedCost + row.quantity * row.installationUnitPrice)}
                         </td>
                         <td className="px-gutter-sm py-2 text-center no-print">
                           <button
