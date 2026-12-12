@@ -846,7 +846,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         <td className="py-2.5 px-2.5 font-mono text-xs tabular-nums text-on-surface-variant whitespace-nowrap">
                           {formatDateTime(emp.created_at)}
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-mono-sm whitespace-nowrap min-w-[150px]">
+                        <td className="py-2.5 px-2.5 font-mono text-mono-sm whitespace-nowrap">
                           {emp.email_confirmed_at === undefined ? (
                             <span className="text-on-surface-variant">—</span>
                           ) : emp.email_confirmed_at ? (
@@ -862,7 +862,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         >
                           {emp.account_status}
                         </td>
-                        <td className="py-2.5 px-2.5 font-mono text-mono-sm whitespace-nowrap">
+                        <td className="py-2.5 px-3 font-mono text-mono-sm whitespace-nowrap min-w-[150px]">
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm font-semibold ${roleBadgeClass(
                               emp.role
