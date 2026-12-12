@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: bluespace-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install && npm run build
+    startCommand: npx tsx server.ts
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: APP_URL
+        value: https://neel-3d-and-2d.neelgaganat97.workers.dev
+      - key: ALLOWED_CORS_ORIGINS
+        value: https://neel-3d-and-2d.neelgaganat97.workers.dev
+      - key: SKIP_STARTUP_PROVISIONING
+        value: "true"

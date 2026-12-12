@@ -507,7 +507,7 @@ function applyAiDrawingCorsHeaders(req: Request, res: Response): void {
     }
   })();
 
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
 
@@ -1012,7 +1012,20 @@ function buildAnalysisPrompt(
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
+  // Apply the configured origin allow-list to every API route, including admin endpoints.
+  app.use((req: Request, res: Response, next) => {
+    applyAiDrawingCorsHeaders(req, res);
+    if (req.path.startsWith('/api/') && req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '38mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true, service: 'bluespace-api' });
+  });
 
   app.use('/api/ai-drawing', (req: Request, res: Response, next) => {
     applyAiDrawingCorsHeaders(req, res);
@@ -2308,27 +2321,31 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Blue Space server running on http://0.0.0.0:${PORT}`);
-    void ensureCloudProjectStorageProvisioned()
-      .then((status) => {
-        if (status.provisioned) {
-          console.log('[Cloud Projects] Supabase tables, RLS policies, and project-assets bucket verified.');
-        } else if (status.missingEnvVars.length > 0) {
-          console.log(
-            `[Cloud Projects] Auto-provisioning waiting on env vars: ${status.missingEnvVars.join(', ')}`
-          );
-        }
-      })
-      .catch((err) => {
-        console.warn('[Cloud Projects] Auto-provisioning check deferred:', err instanceof Error ? err.message : err);
-      });
+    if (process.env.SKIP_STARTUP_PROVISIONING !== 'true') {
+      void ensureCloudProjectStorageProvisioned()
+        .then((status) => {
+          if (status.provisioned) {
+            console.log('[Cloud Projects] Supabase tables, RLS policies, and project-assets bucket verified.');
+          } else if (status.missingEnvVars.length > 0) {
+            console.log(
+              `[Cloud Projects] Auto-provisioning waiting on env vars: ${status.missingEnvVars.join(', ')}`
+            );
+          }
+        })
+        .catch((err) => {
+          console.warn('[Cloud Projects] Auto-provisioning check deferred:', err instanceof Error ? err.message : err);
+        });
 
-    void ensureCatalogueMigratedToSupabaseOnStartup()
-      .then((migration) => {
-        console.log(`[Catalogue Sync] Startup status: ${migration.state} — ${migration.reason ?? ''}`);
-      })
-      .catch((err) => {
-        console.warn('[Catalogue Sync] Startup migration check failed:', err instanceof Error ? err.message : err);
-      });
+      void ensureCatalogueMigratedToSupabaseOnStartup()
+        .then((migration) => {
+          console.log(`[Catalogue Sync] Startup status: ${migration.state} — ${migration.reason ?? ''}`);
+        })
+        .catch((err) => {
+          console.warn('[Catalogue Sync] Startup migration check failed:', err instanceof Error ? err.message : err);
+        });
+    } else {
+      console.log('[Startup] Supabase provisioning and catalogue migration are disabled for this API instance.');
+    }
   });
 }
 
