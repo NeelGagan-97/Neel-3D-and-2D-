@@ -1263,7 +1263,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           </datalist>
 
           <div className="w-full overflow-x-auto bg-surface-container border border-outline-variant rounded-lg">
-            <table className="w-full text-left border-collapse">
+            <table className="w-full min-w-[1400px] text-left border-collapse">
               <thead>
                 <tr className="border-b border-outline bg-surface-container-high">
                   <th scope="col" className="px-gutter-md py-gutter-md font-label text-label-md text-on-surface-variant">Room</th>
