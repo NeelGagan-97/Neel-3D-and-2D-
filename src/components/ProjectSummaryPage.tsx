@@ -210,7 +210,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           quantity,
           unitPrice,
           installationUnitPrice: Math.max(0, ed?.installationUnitPrice ?? live.installationUnitPrice ?? DEFAULT_INSTALLATION_PER_UNIT),
-          totalWattage: Math.max(0, live.totalWattage + (ed?.wattageDelta ?? 0)),
+          totalWattage: Math.max(0, live.totalWattage + (ed?.wattageDelta ?? 0)) * quantity,
           estimatedCost,
           live,
         };
@@ -231,6 +231,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
         quantity,
         unitPrice,
         installationUnitPrice: Math.max(0, b.installationUnitPrice ?? DEFAULT_INSTALLATION_PER_UNIT),
+        totalWattage: Math.max(0, Number(b.totalWattage) || 0) * quantity,
         estimatedCost,
         isCustom: true,
       };
@@ -473,7 +474,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
                     estimatedCost: Number((row.quantity * nextUnitPrice).toFixed(2)),
                   };
                 }
-                return { ...b, totalWattage: safeNum };
+                return { ...b, totalWattage: row.quantity > 0 ? safeNum / row.quantity : safeNum };
               }),
             },
           };
@@ -498,7 +499,7 @@ export const ProjectSummaryPage: React.FC<ProjectSummaryPageProps> = ({
           nextEdit.unitPrice = Number(safeNum.toFixed(2));
           delete nextEdit.costDelta;
         } else if (field === 'totalWattage') {
-          nextEdit.wattageDelta = safeNum - live.totalWattage;
+          nextEdit.wattageDelta = (row.quantity > 0 ? safeNum / row.quantity : safeNum) - live.totalWattage;
         }
         return {
           ...prev,
