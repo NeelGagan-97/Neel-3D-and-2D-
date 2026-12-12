@@ -54,10 +54,75 @@ function isAuthUserNotFoundError(err: { message?: string; status?: number; code?
   return lower.includes('user not found') || err.status === 404 || err.code === 'user_not_found';
 }
 
-function readServerSupabaseEnv(): { supabaseUrl: string; serviceRoleKey: string } {
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+function normalizeSupabaseUrl(raw: string | undefined): string {
+  return (raw || '').trim().replace(/\/+$/, '');
+}
+
+function extractHostname(rawUrl: string | undefined): string | null {
+  const normalized = normalizeSupabaseUrl(rawUrl);
+  if (!normalized) return null;
+  try {
+    return new URL(normalized).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts only the non-secret `iss` hostname from a JWT payload for diagnostic
+ * mismatch reporting. NEVER used for authorization — user identity is always
+ * verified via Supabase Auth (`sb.auth.getUser(token)`).
+ */
+function extractJwtIssuerHost(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      iss?: unknown;
+    };
+    if (typeof payload?.iss === 'string') {
+      return extractHostname(payload.iss);
+    }
+  } catch {
+    // Ignore malformed/non-JWT tokens
+  }
+  return null;
+}
+
+function isUpstreamAuthConnectivityError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { name?: unknown; status?: unknown; message?: unknown };
+  const name = typeof record.name === 'string' ? record.name.toLowerCase() : '';
+  const message = typeof record.message === 'string' ? record.message.toLowerCase() : '';
+  const status = typeof record.status === 'number' && Number.isFinite(record.status) ? record.status : null;
+
+  if (name === 'authretryablefetcherror') return true;
+  if (status !== null && (status === 0 || status >= 500)) return true;
+
+  return (
+    message.includes('fetch failed') ||
+    message.includes('failed to fetch') ||
+    message.includes('enotfound') ||
+    message.includes('econnrefused') ||
+    message.includes('econnreset') ||
+    message.includes('etimedout') ||
+    message.includes('timed out') ||
+    message.includes('network') ||
+    message.includes('bad gateway') ||
+    message.includes('service unavailable') ||
+    message.includes('gateway timeout')
+  );
+}
+
+function readServerSupabaseEnv(): {
+  supabaseUrl: string;
+  frontendSupabaseUrl: string;
+  serviceRoleKey: string;
+} {
+  const frontendSupabaseUrl = normalizeSupabaseUrl(process.env.VITE_SUPABASE_URL);
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL) || frontendSupabaseUrl;
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  return { supabaseUrl, serviceRoleKey };
+  return { supabaseUrl, frontendSupabaseUrl, serviceRoleKey };
 }
 
 /**
@@ -69,9 +134,12 @@ function readServerSupabaseEnv(): { supabaseUrl: string; serviceRoleKey: string 
  * Never allows header-spoofed bypasses.
  */
 export async function verifyStrictSupabaseAdminRequest(
-  req: Request
+  req: Pick<Request, 'headers'>,
+  options?: {
+    createSupabaseClient?: (url: string, key: string) => SupabaseClient;
+  }
 ): Promise<StrictAdminAuthResult> {
-  const { supabaseUrl, serviceRoleKey } = readServerSupabaseEnv();
+  const { supabaseUrl, frontendSupabaseUrl, serviceRoleKey } = readServerSupabaseEnv();
   if (!supabaseUrl || !serviceRoleKey) {
     return {
       ok: false,
@@ -83,7 +151,8 @@ export async function verifyStrictSupabaseAdminRequest(
   }
 
   const authHeader = String(req.headers.authorization || '').trim();
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  const token = bearerMatch ? bearerMatch[1].trim() : '';
   if (!token) {
     return {
       ok: false,
@@ -93,12 +162,50 @@ export async function verifyStrictSupabaseAdminRequest(
     };
   }
 
-  const sb = createClient(supabaseUrl, serviceRoleKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+  const sb = options?.createSupabaseClient
+    ? options.createSupabaseClient(supabaseUrl, serviceRoleKey)
+    : createClient(supabaseUrl, serviceRoleKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
 
-  const { data: userData, error: userErr } = await sb.auth.getUser(token);
+  const serverHost = extractHostname(supabaseUrl);
+  const expectedClientHost = extractJwtIssuerHost(token) ?? extractHostname(frontendSupabaseUrl);
+  const hasProjectMismatch = Boolean(
+    serverHost && expectedClientHost && serverHost !== expectedClientHost
+  );
+
+  let userData: { user: { id: string } | null } | null = null;
+  let userErr: unknown = null;
+
+  try {
+    const res = await sb.auth.getUser(token);
+    userData = res.data;
+    userErr = res.error;
+  } catch (err) {
+    userErr = err;
+  }
+
   if (userErr || !userData?.user?.id) {
+    if (hasProjectMismatch) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SERVER_SUPABASE_PROJECT_MISMATCH',
+        error: `Server Supabase configuration (${serverHost}) does not match the active sign-in project (${expectedClientHost}). Update server SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to match.`,
+      };
+    }
+
+    if (isUpstreamAuthConnectivityError(userErr)) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SERVER_AUTH_UNREACHABLE',
+        error: serverHost
+          ? `Unable to reach the configured Supabase authentication server (${serverHost}). Verify server SUPABASE_URL and connectivity.`
+          : 'Unable to reach the configured Supabase authentication server. Verify server SUPABASE_URL and connectivity.',
+      };
+    }
+
     return {
       ok: false,
       status: 401,

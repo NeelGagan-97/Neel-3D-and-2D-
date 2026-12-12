@@ -4,6 +4,7 @@ import {
   handleAdminDeleteEmployee,
   handleAdminUpdateEmployee,
   handleSuperAdminSetEmployeeRole,
+  verifyStrictSupabaseAdminRequest,
 } from '../src/server/adminEmployeeManagement';
 import {
   adminDeleteEmployee,
@@ -1030,6 +1031,232 @@ async function runTests() {
     assert.equal(superSuspendsAdmin.ok, true);
     assert.equal(calledRpc, 'admin_update_employee_status');
     assert.equal(superSuspendsAdmin.data?.account_status, 'SUSPENDED');
+  });
+
+  await test('verifyStrictSupabaseAdminRequest classifies project mismatch, unreachable auth, invalid session, and valid Super Admin cleanly', async () => {
+    const savedEnv = {
+      SUPABASE_URL: process.env.SUPABASE_URL,
+      VITE_SUPABASE_URL: process.env.VITE_SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    };
+
+    const makeJwtWithIss = (iss: string): string => {
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const payload = Buffer.from(JSON.stringify({ sub: SUPER_ADMIN_AUTH_ID, iss })).toString('base64url');
+      return `${header}.${payload}.sig`;
+    };
+
+    try {
+      process.env.SUPABASE_URL = 'https://sandbox-ref.supabase.co';
+      process.env.VITE_SUPABASE_URL = 'https://prod-ref.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+
+      const prodJwt = makeJwtWithIss('https://prod-ref.supabase.co/auth/v1');
+
+      // 1) Cross-project mismatch when backend SUPABASE_URL differs from token issuer / frontend URL
+      const mismatchRes = await verifyStrictSupabaseAdminRequest(
+        { headers: { authorization: `Bearer ${prodJwt}` } },
+        {
+          createSupabaseClient: () =>
+            ({
+              auth: {
+                async getUser() {
+                  return {
+                    data: { user: null },
+                    error: { name: 'AuthRetryableFetchError', status: 0, message: 'fetch failed' },
+                  };
+                },
+              },
+            }) as unknown as SupabaseClient,
+        }
+      );
+      assert.equal(mismatchRes.ok, false);
+      assert.equal(mismatchRes.status, 503);
+      assert.equal(mismatchRes.code, 'SERVER_SUPABASE_PROJECT_MISMATCH');
+      assert.match(mismatchRes.error || '', /sandbox-ref\.supabase\.co.*prod-ref\.supabase\.co/i);
+
+      // 2) Same project but upstream Auth server is unreachable -> 503 SERVER_AUTH_UNREACHABLE (NOT 401)
+      process.env.SUPABASE_URL = 'https://prod-ref.supabase.co';
+      const unreachableRes = await verifyStrictSupabaseAdminRequest(
+        { headers: { authorization: `Bearer ${prodJwt}` } },
+        {
+          createSupabaseClient: () =>
+            ({
+              auth: {
+                async getUser() {
+                  return {
+                    data: { user: null },
+                    error: { name: 'AuthRetryableFetchError', status: 0, message: 'fetch failed' },
+                  };
+                },
+              },
+            }) as unknown as SupabaseClient,
+        }
+      );
+      assert.equal(unreachableRes.ok, false);
+      assert.equal(unreachableRes.status, 503);
+      assert.equal(unreachableRes.code, 'SERVER_AUTH_UNREACHABLE');
+
+      // 3) Same project and genuine invalid/expired JWT -> 401 INVALID_SESSION
+      const invalidRes = await verifyStrictSupabaseAdminRequest(
+        { headers: { authorization: `Bearer ${prodJwt}` } },
+        {
+          createSupabaseClient: () =>
+            ({
+              auth: {
+                async getUser() {
+                  return {
+                    data: { user: null },
+                    error: { name: 'AuthApiError', status: 401, message: 'invalid JWT: token is expired' },
+                  };
+                },
+              },
+            }) as unknown as SupabaseClient,
+        }
+      );
+      assert.equal(invalidRes.ok, false);
+      assert.equal(invalidRes.status, 401);
+      assert.equal(invalidRes.code, 'INVALID_SESSION');
+
+      // 4) Valid Super Admin token + approved SUPER_ADMIN profile -> 200 ok
+      const validRes = await verifyStrictSupabaseAdminRequest(
+        { headers: { authorization: `bearer ${prodJwt}` } },
+        {
+          createSupabaseClient: () =>
+            ({
+              auth: {
+                async getUser(tok: string) {
+                  assert.equal(tok, prodJwt);
+                  return { data: { user: { id: SUPER_ADMIN_AUTH_ID } }, error: null };
+                },
+              },
+              from() {
+                return {
+                  select() {
+                    return {
+                      eq() {
+                        return {
+                          async maybeSingle() {
+                            return {
+                              data: {
+                                id: SUPER_ADMIN_PROFILE_ID,
+                                auth_user_id: SUPER_ADMIN_AUTH_ID,
+                                email: 'neelgaganat97@gmail.com',
+                                role: 'SUPER_ADMIN',
+                                account_status: 'APPROVED',
+                              },
+                              error: null,
+                            };
+                          },
+                        };
+                      },
+                    };
+                  },
+                };
+              },
+            }) as unknown as SupabaseClient,
+        }
+      );
+      assert.equal(validRes.ok, true);
+      assert.equal(validRes.status, 200);
+      assert.equal(validRes.adminRole, 'SUPER_ADMIN');
+      assert.equal(validRes.isSuperAdmin, true);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  await test('adminDeleteEmployee refreshes session and retries once on 401 INVALID_SESSION, and surfaces 503 project mismatch directly', async () => {
+    const mock = new MockServiceRoleSupabase();
+    const superAdmin = mock.profiles[4];
+    const emp1 = mock.profiles[2];
+
+    let refreshCount = 0;
+    const authHeadersSent: string[] = [];
+
+    const refreshingClient = {
+      auth: {
+        async getSession() {
+          return {
+            data: {
+              session: {
+                access_token: 'stale-access-token',
+                expires_at: Math.floor(Date.now() / 1000) + 3600,
+                user: { id: SUPER_ADMIN_AUTH_ID, email: 'neelgaganat97@gmail.com' } as User,
+              } as Session,
+            },
+            error: null,
+          };
+        },
+        async refreshSession() {
+          refreshCount += 1;
+          return {
+            data: {
+              session: {
+                access_token: 'fresh-refreshed-token',
+                expires_at: Math.floor(Date.now() / 1000) + 3600,
+                user: { id: SUPER_ADMIN_AUTH_ID, email: 'neelgaganat97@gmail.com' } as User,
+              } as Session,
+            },
+            error: null,
+          };
+        },
+      },
+    } as unknown as SupabaseClient;
+
+    const retryFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      authHeadersSent.push(headers.Authorization || '');
+      if (authHeadersSent.length === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: 'INVALID_SESSION',
+            error: 'Invalid or expired authentication session.',
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, deletedProfileId: emp1.id }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const retryRes = await adminDeleteEmployee(emp1, superAdmin, refreshingClient, retryFetch);
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.data?.deletedProfileId, emp1.id);
+    assert.equal(refreshCount, 1);
+    assert.deepEqual(authHeadersSent, ['Bearer stale-access-token', 'Bearer fresh-refreshed-token']);
+
+    // 503 SERVER_SUPABASE_PROJECT_MISMATCH must NOT fall back to retired RPC and must surface the error directly
+    let rpcCalledOnMismatch = false;
+    const mismatchClient = {
+      ...refreshingClient,
+      async rpc() {
+        rpcCalledOnMismatch = true;
+        return { data: null, error: { message: 'Should not be called' }, status: 404 };
+      },
+    } as unknown as SupabaseClient;
+
+    const mismatchFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'SERVER_SUPABASE_PROJECT_MISMATCH',
+          error: 'Server Supabase configuration (sandbox) does not match the active sign-in project (prod).',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const mismatchRes = await adminDeleteEmployee(emp1, superAdmin, mismatchClient, mismatchFetch);
+    assert.equal(mismatchRes.ok, false);
+    assert.equal(mismatchRes.httpStatus, 503);
+    assert.equal(mismatchRes.errorCode, 'SERVER_SUPABASE_PROJECT_MISMATCH');
+    assert.equal(rpcCalledOnMismatch, false);
   });
 
   console.log(`\nAll ${passed} admin employee management tests passed!`);
