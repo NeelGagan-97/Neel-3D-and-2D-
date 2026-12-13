@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "neel-3d-and-2d",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-08",
+  "observability": { "enabled": true },
+  "vars": {
+    "SUPABASE_URL": "https://dfsezdrniwsqvpglxnyh.supabase.co"
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/admin/employees/*"]
+  }
+}

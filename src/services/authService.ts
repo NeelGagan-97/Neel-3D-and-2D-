@@ -2070,237 +2070,85 @@ export async function adminDeleteEmployee(
   fetchImpl?: typeof fetch
 ): Promise<AuthActionResult<{ deletedProfileId: string }>> {
   if (!isApprovedAdmin(actingAdmin) || !actingAdmin) {
-    return {
-      ok: false,
-      error: 'Forbidden: Only an approved administrator can delete employee accounts.',
-      errorKind: 'rls',
-    };
+    return { ok: false, error: 'Forbidden: Only an approved administrator can delete employee accounts.', errorKind: 'rls' };
   }
-
-  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) {
-    return {
-      ok: false,
-      error: 'Administrators cannot delete their own account.',
-    };
-  }
-
-  if (targetProfile.role === 'SUPER_ADMIN') {
-    return {
-      ok: false,
-      error: 'The Super Admin account cannot be deleted.',
-    };
-  }
-
+  if (targetProfile.auth_user_id === actingAdmin.auth_user_id) return { ok: false, error: 'Administrators cannot delete their own account.' };
+  if (targetProfile.role === 'SUPER_ADMIN') return { ok: false, error: 'The Super Admin account cannot be deleted.' };
   if (targetProfile.role === 'ADMIN' && !isApprovedSuperAdmin(actingAdmin)) {
-    return {
-      ok: false,
-      error: 'Only the Super Admin can delete Administrator accounts.',
-    };
+    return { ok: false, error: 'Only the Super Admin can delete Administrator accounts.' };
   }
 
   const sb = getClient(client);
-  if (!sb) {
-    return {
-      ok: false,
-      error:
-        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY).',
-    };
-  }
+  if (!sb) return { ok: false, error: 'Supabase is not configured. Set VITE_SUPABASE_URL and a publishable browser key.' };
 
   const sessionCheck = await ensureActiveSession(sb);
   if (!sessionCheck.session) {
     return {
       ok: false,
-      error:
-        sessionCheck.error ??
-        'Your authentication session is missing or expired. Please sign in again.',
+      error: sessionCheck.error ?? 'Your authentication session is missing or expired. Please sign in again.',
       errorKind: sessionCheck.errorKind ?? 'auth',
     };
   }
 
   const sessionUserId = sessionCheck.session.user.id;
-  if (!isApprovedAdmin(actingAdmin, sessionUserId)) {
-    return {
-      ok: false,
-      error: 'Forbidden: Active session does not match an approved administrator profile.',
-      errorKind: 'rls',
-    };
+  if (!isApprovedAdmin(actingAdmin, sessionUserId) || targetProfile.auth_user_id === sessionUserId) {
+    return { ok: false, error: 'Forbidden: Active session does not match an eligible administrator account.', errorKind: 'rls' };
   }
 
-  if (targetProfile.auth_user_id === sessionUserId) {
-    return {
-      ok: false,
-      error: 'Administrators cannot delete their own account.',
-    };
-  }
-
-  let shouldFallbackToRpc = false;
   const activeFetch = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
-
-  if (activeFetch && (fetchImpl || typeof window !== 'undefined')) {
-    const apiBase = resolveAdminEmployeeApiBaseUrl();
-    const endpointUrl = `${apiBase}/api/admin/employees/${encodeURIComponent(targetProfile.id)}`;
-
-    const executeDeleteRequest = async (accessToken: string) =>
-      withTimeout(
-        activeFetch(endpointUrl, {
-          method: 'DELETE',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${accessToken.trim()}`,
-          },
-        }),
-        AUTH_TIMEOUT_MS,
-        'Employee deletion'
-      );
-
-    try {
-      let resp = await executeDeleteRequest(sessionCheck.session.access_token);
-      let contentType = resp.headers.get('content-type') || '';
-
-      if (contentType.includes('application/json')) {
-        let json = (await resp.json()) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-          deletedProfileId?: string;
-        };
-
-        // If the server rejected the token with 401 INVALID_SESSION / AUTH_REQUIRED,
-        // force a single Supabase session refresh and retry with the fresh access token.
-        if (
-          resp.status === 401 &&
-          (json.code === 'INVALID_SESSION' || json.code === 'AUTH_REQUIRED')
-        ) {
-          const refreshedCheck = await ensureActiveSession(sb, AUTH_TIMEOUT_MS, {
-            forceRefresh: true,
-          });
-          const refreshedToken = refreshedCheck.session?.access_token?.trim();
-          const refreshedUserId = refreshedCheck.session?.user?.id;
-
-          if (
-            refreshedCheck.session &&
-            refreshedToken &&
-            refreshedUserId &&
-            isApprovedAdmin(actingAdmin, refreshedUserId) &&
-            targetProfile.auth_user_id !== refreshedUserId
-          ) {
-            resp = await executeDeleteRequest(refreshedToken);
-            contentType = resp.headers.get('content-type') || '';
-            if (contentType.includes('application/json')) {
-              json = (await resp.json()) as {
-                ok?: boolean;
-                code?: string;
-                error?: string;
-                deletedProfileId?: string;
-              };
-            } else {
-              shouldFallbackToRpc = true;
-            }
-          } else {
-            return {
-              ok: false,
-              error:
-                refreshedCheck.error ??
-                json.error ??
-                'Your authentication session has expired. Please sign in again.',
-              errorKind: refreshedCheck.errorKind ?? 'auth',
-              errorCode: json.code ?? 'INVALID_SESSION',
-              httpStatus: 401,
-            };
-          }
-        }
-
-        if (!shouldFallbackToRpc) {
-          if (resp.ok && json.ok) {
-            return {
-              ok: true,
-              data: { deletedProfileId: json.deletedProfileId ?? targetProfile.id },
-            };
-          }
-
-          if (resp.status === 503 && json.code === 'SERVER_ADMIN_NOT_CONFIGURED') {
-            shouldFallbackToRpc = true;
-          } else {
-            return {
-              ok: false,
-              error: json.error || 'Failed to delete employee account.',
-              errorKind:
-                resp.status === 401
-                  ? 'auth'
-                  : resp.status === 403
-                    ? 'rls'
-                    : resp.status >= 500
-                      ? 'network'
-                      : undefined,
-              errorCode: json.code,
-              httpStatus: resp.status,
-            };
-          }
-        }
-      } else {
-        shouldFallbackToRpc = true;
-      }
-    } catch {
-      shouldFallbackToRpc = true;
-    }
-  } else {
-    shouldFallbackToRpc = true;
+  if (!activeFetch || (!fetchImpl && typeof window === 'undefined')) {
+    return { ok: false, error: 'Employee deletion requires the authenticated BlueSpace Worker API.', errorKind: 'network' };
   }
 
-  if (!shouldFallbackToRpc) {
-    return {
-      ok: false,
-      error: 'Unable to delete employee account.',
-    };
-  }
-
-  if (typeof sb.rpc !== 'function') {
-    return {
-      ok: false,
-      error:
-        'Deleting employee accounts requires server-side SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY configured for the active Supabase project.',
-    };
-  }
+  const endpointUrl = `${resolveAdminEmployeeApiBaseUrl()}/api/admin/employees/${encodeURIComponent(targetProfile.id)}`;
+  const executeDeleteRequest = async (accessToken: string) =>
+    withTimeout(activeFetch(endpointUrl, {
+      method: 'DELETE',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken.trim()}` },
+    }), AUTH_TIMEOUT_MS, 'Employee deletion');
 
   try {
-    const rpcRes = await withTimeout(
-      sb.rpc('admin_delete_employee_profile', {
-        p_profile_id: targetProfile.id,
-      }),
-      AUTH_TIMEOUT_MS,
-      'Admin employee deletion'
-    );
+    let response = await executeDeleteRequest(sessionCheck.session.access_token);
+    let payload = response.headers.get('content-type')?.includes('application/json')
+      ? await response.json() as { ok?: boolean; code?: string; error?: string; deletedProfileId?: string }
+      : null;
 
-    if (rpcRes.error) {
-      if (isMissingRpcError(rpcRes.error)) {
+    if (response.status === 401 && payload && (payload.code === 'INVALID_SESSION' || payload.code === 'AUTH_REQUIRED')) {
+      const refreshed = await ensureActiveSession(sb, AUTH_TIMEOUT_MS, { forceRefresh: true });
+      const freshToken = refreshed.session?.access_token?.trim();
+      const freshUserId = refreshed.session?.user?.id;
+      if (!refreshed.session || !freshToken || !freshUserId ||
+          !isApprovedAdmin(actingAdmin, freshUserId) || targetProfile.auth_user_id === freshUserId) {
         return {
           ok: false,
-          error:
-            'Deleting employee accounts requires server-side SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY matching the active Supabase project (the legacy SQL delete RPC was retired in migration 007).',
+          error: refreshed.error ?? payload.error ?? 'Your session expired. Please sign in again.',
+          errorKind: refreshed.errorKind ?? 'auth',
+          errorCode: payload.code ?? 'INVALID_SESSION',
+          httpStatus: 401,
         };
       }
-
-      return {
-        ok: false,
-        error: rpcRes.error.message || 'Administrative employee deletion failed.',
-        errorCode: rpcRes.error.code,
-        httpStatus: rpcRes.status,
-      };
+      response = await executeDeleteRequest(freshToken);
+      payload = response.headers.get('content-type')?.includes('application/json')
+        ? await response.json() as { ok?: boolean; code?: string; error?: string; deletedProfileId?: string }
+        : null;
     }
 
-    return {
-      ok: true,
-      data: { deletedProfileId: targetProfile.id },
-    };
-  } catch (err) {
-    const classified = classifyProfileFetchError(err);
-    return {
-      ok: false,
-      error: classified.error,
-      errorKind: classified.errorKind,
-      errorCode: classified.errorCode,
-    };
+    if (!response.ok || !payload?.ok) {
+      return {
+        ok: false,
+        error: payload?.error ?? 'The Worker did not confirm employee account deletion.',
+        errorKind: response.status === 401 ? 'auth' : response.status === 403 ? 'rls' : response.status >= 500 ? 'network' : undefined,
+        errorCode: payload?.code,
+        httpStatus: response.status,
+      };
+    }
+    if (payload.deletedProfileId !== targetProfile.id) {
+      return { ok: false, error: 'The server response did not confirm deletion of the selected employee.', errorCode: 'DELETE_CONFIRMATION_MISMATCH', httpStatus: 502 };
+    }
+    return { ok: true, data: { deletedProfileId: payload.deletedProfileId } };
+  } catch (error) {
+    const classified = classifyProfileFetchError(error);
+    return { ok: false, error: classified.error, errorKind: classified.errorKind, errorCode: classified.errorCode };
   }
 }
 
