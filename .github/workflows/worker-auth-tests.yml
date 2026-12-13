@@ -1,0 +1,29 @@
+name: Worker Auth Tests
+
+on:
+  push:
+    branches:
+      - cloudflare-backend-migration
+  pull_request:
+    branches:
+      - main
+      - cloudflare-backend-migration
+
+permissions:
+  contents: read
+
+jobs:
+  worker-auth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Run Cloudflare Worker auth tests
+        run: npm run test:worker
