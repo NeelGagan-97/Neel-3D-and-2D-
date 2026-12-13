@@ -3,7 +3,7 @@ export type WorkerAccessLevel = 'approved_user' | 'approved_admin' | 'strict_adm
 
 export interface WorkerAuthEnv {
   SUPABASE_URL?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
+  SUPABASE_SECRET_KEY?: string;
 }
 
 export interface WorkerAuthResult {
@@ -50,7 +50,7 @@ function failure(status: number, code: string, error: string): WorkerAuthResult 
  *
  * The access token is validated by Supabase Auth's /auth/v1/user endpoint;
  * decoded JWT claims and client-supplied role headers are never trusted.
- * The employee profile is read server-side with the service-role key, which
+ * The employee profile is read server-side with the secret API key, which
  * must exist only as a Worker secret and must never be sent to a browser.
  */
 export async function verifyWorkerAccess(
@@ -60,13 +60,13 @@ export async function verifyWorkerAccess(
   fetcher: FetchLike = fetch
 ): Promise<WorkerAuthResult> {
   const baseUrl = (env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const serviceKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const serviceKey = (env.SUPABASE_SECRET_KEY || '').trim();
 
   if (!baseUrl || !serviceKey) {
     return failure(
       503,
       'SERVER_AUTH_NOT_CONFIGURED',
-      'Server authentication is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY as Worker secrets.'
+      'Server authentication is not configured. Set SUPABASE_URL and SUPABASE_SECRET_KEY as Worker secrets.'
     );
   }
 

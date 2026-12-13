@@ -46,7 +46,7 @@ function harness(options: Options = {}) {
     if (url.pathname === '/rest/v1/employee_profiles' && method === 'POST') return new Response(null, { status: 201 });
     return Response.json({ error: `Unexpected mock request: ${method} ${url.pathname}` }, { status: 500 });
   };
-  const env = { SUPABASE_URL: BASE, SUPABASE_SERVICE_ROLE_KEY: KEY };
+  const env = { SUPABASE_URL: BASE, SUPABASE_SECRET_KEY: KEY };
   const request = (id = PROFILE) => new Request(`https://bluespace.example/api/admin/employees/${id}`, {
     method: 'DELETE', headers: { Authorization: 'Bearer admin-access-token' },
   });

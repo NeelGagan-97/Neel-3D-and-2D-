@@ -12,7 +12,7 @@ function json(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
 }
 function headers(key: string, extra?: Record<string, string>): Headers {
-  const out = new Headers({ apikey: key, Authorization: `Bearer ${key}`, Accept: 'application/json' });
+  const out = new Headers({ apikey: key, Accept: 'application/json' });
   for (const [name, value] of Object.entries(extra ?? {})) out.set(name, value);
   return out;
 }
@@ -44,7 +44,7 @@ export async function handleAdminEmployeeDelete(
   if (!access.ok) return json({ ok: false, code: access.code, error: access.error }, access.status);
 
   const base = (env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const key = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const key = (env.SUPABASE_SECRET_KEY || '').trim();
   if (!base || !key) {
     return json({ ok: false, code: 'SERVER_AUTH_NOT_CONFIGURED', error: 'Production Supabase server credentials are not configured as Worker bindings.' }, 503);
   }
