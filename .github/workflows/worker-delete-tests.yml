@@ -21,3 +21,5 @@ jobs:
         run: bun run test:worker
       - name: Build frontend
         run: bun run build
+      - name: Validate Cloudflare Worker bundle
+        run: bunx wrangler@4.173.1 deploy --dry-run
