@@ -20,6 +20,8 @@ function profile(overrides: Record<string, unknown> = {}) {
 }
 function harness(options: Options = {}) {
   const calls: Array<{ method: string; path: string }> = [];
+  let authUserDeleted = false;
+  let profileLookupBearer: string | null = null;
   const target = profile({ role: options.targetRole ?? 'EMPLOYEE', auth_user_id: options.targetAuthId ?? USER, email: options.targetEmail ?? 'sample@example.com' });
   const fetcher = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
@@ -27,13 +29,17 @@ function harness(options: Options = {}) {
     calls.push({ method, path: url.pathname });
     if (url.pathname === '/auth/v1/user' && method === 'GET') return Response.json({ id: ADMIN });
     if (url.pathname === '/rest/v1/employee_profiles' && method === 'GET') {
-      if (url.searchParams.has('auth_user_id')) return Response.json([{
+      if (url.searchParams.has('auth_user_id')) {
+        profileLookupBearer = new Headers(init.headers).get('Authorization');
+        return Response.json([{
         id: '44444444-4444-4444-8444-444444444444', auth_user_id: ADMIN,
         email: 'admin@example.com', role: options.actorRole ?? 'ADMIN', account_status: 'APPROVED',
       }]);
+      }
       return Response.json([target]);
     }
     if (url.pathname === `/auth/v1/admin/users/${USER}` && method === 'GET') {
+      if (authUserDeleted) return Response.json({ code: 'user_not_found', message: 'User not found' }, { status: 404 });
       const status = options.authLookupStatus ?? 200;
       return status === 404 ? Response.json({ code: 'user_not_found', message: 'User not found' }, { status })
         : Response.json({ user: { id: USER } }, { status });
@@ -41,7 +47,9 @@ function harness(options: Options = {}) {
     if (url.pathname === '/rest/v1/employee_profiles' && method === 'DELETE') return Response.json([{ id: PROFILE }]);
     if (url.pathname === `/auth/v1/admin/users/${USER}` && method === 'DELETE') {
       const status = options.authDeleteStatus ?? 200;
-      return status >= 400 ? Response.json({ message: 'Auth deletion failed' }, { status }) : Response.json({ id: USER });
+      if (status >= 400) return Response.json({ message: 'Auth deletion failed' }, { status });
+      authUserDeleted = true;
+      return new Response(null, { status: 204 });
     }
     if (url.pathname === '/rest/v1/employee_profiles' && method === 'POST') return new Response(null, { status: 201 });
     return Response.json({ error: `Unexpected mock request: ${method} ${url.pathname}` }, { status: 500 });
@@ -50,7 +58,7 @@ function harness(options: Options = {}) {
   const request = (id = PROFILE) => new Request(`https://bluespace.example/api/admin/employees/${id}`, {
     method: 'DELETE', headers: { Authorization: 'Bearer admin-access-token' },
   });
-  return { calls, fetcher, env, request };
+  return { calls, fetcher, env, request, getProfileLookupBearer: () => profileLookupBearer };
 }
 
 test('approved Admin can delete Employee profile and linked Auth user', async () => {
@@ -63,6 +71,8 @@ test('approved Admin can delete Employee profile and linked Auth user', async ()
   assert.equal(body.deletedAuthUserId, USER);
   assert.ok(h.calls.some((c) => c.method === 'DELETE' && c.path === '/rest/v1/employee_profiles'));
   assert.ok(h.calls.some((c) => c.method === 'DELETE' && c.path === `/auth/v1/admin/users/${USER}`));
+  assert.equal(h.getProfileLookupBearer(), null, 'new secret API key must not be sent as an Authorization bearer');
+  assert.ok(h.calls.filter((c) => c.path === `/auth/v1/admin/users/${USER}`).some((c) => c.method === 'GET'), 'Auth user is re-queried after DELETE');
 });
 
 test('Admin cannot delete another Admin', async () => {

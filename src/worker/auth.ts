@@ -127,7 +127,6 @@ export async function verifyWorkerAccess(
       method: 'GET',
       headers: {
         apikey: serviceKey,
-        Authorization: `Bearer ${serviceKey}`,
         Accept: 'application/json',
       },
     });

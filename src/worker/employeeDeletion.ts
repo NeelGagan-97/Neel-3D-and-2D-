@@ -120,6 +120,24 @@ export async function handleAdminEmployeeDelete(
         error: restored ? 'Supabase Auth rejected account deletion. The employee profile was restored.' : 'Auth deletion failed and profile restoration also failed. Immediate administrator review is required.',
       }, 502);
     }
+
+    let authVerify: Response;
+    try {
+      authVerify = await fetcher(authUrl, { headers: headers(key) });
+    } catch {
+      const restored = await restoreProfile(base, key, target, fetcher);
+      return json({
+        ok: false, code: restored ? 'AUTH_VERIFY_FAILED' : 'AUTH_DELETE_ROLLBACK_FAILED',
+        error: restored ? 'Could not verify Auth account deletion. The employee profile was restored.' : 'Auth deletion verification and profile restoration both failed. Immediate administrator review is required.',
+      }, 502);
+    }
+    if (!authMissing(authVerify.status, authVerify.ok ? null : await bodyJson(authVerify))) {
+      const restored = await restoreProfile(base, key, target, fetcher);
+      return json({
+        ok: false, code: restored ? 'AUTH_VERIFY_FAILED' : 'AUTH_DELETE_ROLLBACK_FAILED',
+        error: restored ? 'Supabase Auth still reports the login account. The employee profile was restored.' : 'Auth deletion could not be verified and profile restoration failed. Immediate administrator review is required.',
+      }, 502);
+    }
   }
 
   return json({
